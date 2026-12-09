@@ -29,7 +29,7 @@ from drivecycle_gen import (
 )
 from drivecycle_gen.cli import parse_location
 from drivecycle_gen.models import GeoPoint, Route, RouteSegment, RoutingCostConfig, SoakEventRecord, TripEventRecord
-from drivecycle_gen.routing import _signed_turn_deg, parse_maxspeed_mps
+from drivecycle_gen.routing import _signed_turn_deg, _turn_and_signal_penalty_components, parse_maxspeed_mps
 
 
 def _build_synthetic_detroit_graph() -> nx.MultiDiGraph:
@@ -481,3 +481,40 @@ def test_signal_delay_and_directional_turn_penalties() -> None:
         right_delays.append(float(c_r.metadata["signal_delay_s"]))
 
     assert float(np.mean(left_delays)) > float(np.mean(right_delays)) + 40.0
+
+    # 4. Stochastic routing penalty distributions: each turn/signal gets a distinct draw around target mean
+    cfg_st = RoutingCostConfig(stochastic=True, signal_delay_cv=0.45, turn_penalty_cv=0.40)
+    rng_dist = np.random.default_rng(1234)
+    sig_draws = []
+    left_draws = []
+    right_draws = []
+    for _ in range(1000):
+        sp, lp = _turn_and_signal_penalty_components(-90.0, True, False, "primary", "primary", cfg_st, rng=rng_dist)
+        _, rp = _turn_and_signal_penalty_components(+90.0, False, False, "primary", "primary", cfg_st, rng=rng_dist)
+        sig_draws.append(sp)
+        left_draws.append(lp)
+        right_draws.append(rp)
+
+    assert len(set(round(x, 3) for x in left_draws[:20])) >= 15
+    assert float(np.std(sig_draws)) > 5.0 and float(np.std(left_draws)) > 3.0
+    # Empirical means stay close to configured targets (22 s signal+left, 14 s left, 5 s right)
+    assert 19.0 <= float(np.mean(sig_draws)) <= 25.0
+    assert 12.0 <= float(np.mean(left_draws)) <= 16.0
+    assert 4.0 <= float(np.mean(right_draws)) <= 6.0
+
+    # Deterministic per-intersection variation on a multi-signal arterial graph
+    r_art1 = OSMnxRouteProvider(graph=G, use_turn_and_signal_penalties=False).route(p_orig, p_dest, METRO_DETROIT_NORTH)
+    # Force arterial path by removing motorway edge and check each signal gets a distinct penalty draw
+    G_art = G.copy()
+    G_art.remove_node(20)
+    prov_art = OSMnxRouteProvider(graph=G_art, cost_config=cfg_st)
+    r_a = prov_art.route(p_orig, p_dest, METRO_DETROIT_NORTH, rng=np.random.default_rng(77))
+    r_b = prov_art.route(p_orig, p_dest, METRO_DETROIT_NORTH, rng=np.random.default_rng(77))
+    r_c = prov_art.route(p_orig, p_dest, METRO_DETROIT_NORTH, rng=np.random.default_rng(88))
+    sig_pens_a = [s.routing_signal_penalty_s for s in r_a.segments if s.has_signal]
+    sig_pens_b = [s.routing_signal_penalty_s for s in r_b.segments if s.has_signal]
+    sig_pens_c = [s.routing_signal_penalty_s for s in r_c.segments if s.has_signal]
+    assert len(sig_pens_a) == 5 and len(set(sig_pens_a)) >= 4
+    assert sig_pens_a == sig_pens_b  # Exact reproducibility for same seed
+    assert sig_pens_a != sig_pens_c  # Fresh draws for different seed
+    assert len(r_art1.segments) == 6

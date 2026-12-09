@@ -54,7 +54,12 @@ class RegionSpec(BaseModel):
 
 
 class RoutingCostConfig(BaseModel):
-    """Intersection signal delay and turn-penalty impedance parameters for routing."""
+    """Stochastic intersection signal delay and turn-penalty impedance parameters for routing.
+
+    When `stochastic=True`, each signalized intersection and turn draws its penalty from a
+    right-skewed lognormal distribution anchored to the configured mean and coefficient of
+    variation (`cv`), rather than applying an identical constant penalty to every turn.
+    """
 
     signal_delay_s: float = Field(default=15.0, ge=0.0)
     signal_left_extra_s: float = Field(default=7.0, ge=0.0)
@@ -63,6 +68,9 @@ class RoutingCostConfig(BaseModel):
     left_turn_penalty_s: float = Field(default=14.0, ge=0.0)
     uturn_penalty_s: float = Field(default=25.0, ge=0.0)
     freeway_bonus_factor: float = Field(default=0.96, gt=0.5, le=1.2)
+    signal_delay_cv: float = Field(default=0.45, ge=0.0, le=1.5)
+    turn_penalty_cv: float = Field(default=0.40, ge=0.0, le=1.5)
+    stochastic: bool = True
 
 
 class RouteSegment(BaseModel):
@@ -79,6 +87,9 @@ class RouteSegment(BaseModel):
     turn_angle_deg: float = 0.0
     # Signed turn angle at segment end in (-180, +180]: negative = left turn, positive = right turn
     signed_turn_deg: float = 0.0
+    # Sampled routing impedance penalties at the end of this segment (seconds)
+    routing_signal_penalty_s: float = 0.0
+    routing_turn_penalty_s: float = 0.0
     road_name: str = ""
     start_lat: float = 0.0
     start_lon: float = 0.0

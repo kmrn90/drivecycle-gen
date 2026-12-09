@@ -117,6 +117,60 @@ def _edge_entry_exit_bearings(
 _FREEWAY_ROUTING_CLASSES = {"motorway", "motorway_link"}
 
 
+def _sample_lognormal(mean: float, cv: float, rng: np.random.Generator | None) -> float:
+    """Sample a positive right-skewed lognormal penalty with exact target `mean` and `cv`."""
+    if mean <= 0.0:
+        return 0.0
+    if rng is None or cv <= 0.0:
+        return mean
+    sigma2 = math.log(1.0 + cv * cv)
+    sigma = math.sqrt(sigma2)
+    mu = math.log(mean) - 0.5 * sigma2
+    val = float(rng.lognormal(mu, sigma))
+    return float(np.clip(val, 0.25 * mean, 3.0 * mean))
+
+
+def _turn_and_signal_penalty_components(
+    signed_turn_deg: float,
+    has_signal: bool,
+    has_stop_sign: bool,
+    in_hw: str,
+    out_hw: str,
+    cfg: RoutingCostConfig,
+    rng: np.random.Generator | None = None,
+) -> tuple[float, float]:
+    """Return `(signal_penalty_s, turn_penalty_s)` sampled from distributions when `cfg.stochastic`."""
+    sig_mean = 0.0
+    turn_mean = 0.0
+    on_freeway = (in_hw in _FREEWAY_ROUTING_CLASSES) and (out_hw in _FREEWAY_ROUTING_CLASSES)
+    abs_turn = abs(signed_turn_deg)
+
+    # Traffic signal / stop-sign expected delay (not applied when continuing on a motorway)
+    if out_hw != "motorway":
+        if has_signal:
+            sig_mean = cfg.signal_delay_s
+            if signed_turn_deg <= -35.0 and not on_freeway:
+                sig_mean += cfg.signal_left_extra_s
+        elif has_stop_sign:
+            sig_mean = cfg.stop_sign_delay_s
+
+    # Directional turn penalty (reduced for freeway ramp geometry curves)
+    ramp_scale = 0.25 if on_freeway else 1.0
+    if abs_turn > 145.0:
+        turn_mean = cfg.uturn_penalty_s
+    elif signed_turn_deg <= -35.0:
+        mag = min(1.0, (abs_turn - 35.0) / 35.0)
+        turn_mean = cfg.left_turn_penalty_s * (0.45 + 0.55 * mag) * ramp_scale
+    elif signed_turn_deg >= 35.0:
+        mag = min(1.0, (abs_turn - 35.0) / 35.0)
+        turn_mean = cfg.right_turn_penalty_s * (0.45 + 0.55 * mag) * ramp_scale
+
+    use_rng = rng if cfg.stochastic else None
+    sig_pen = _sample_lognormal(sig_mean, cfg.signal_delay_cv, use_rng)
+    turn_pen = _sample_lognormal(turn_mean, cfg.turn_penalty_cv, use_rng)
+    return sig_pen, turn_pen
+
+
 def _turn_and_signal_penalty_s(
     signed_turn_deg: float,
     has_signal: bool,
@@ -124,33 +178,13 @@ def _turn_and_signal_penalty_s(
     in_hw: str,
     out_hw: str,
     cfg: RoutingCostConfig,
+    rng: np.random.Generator | None = None,
 ) -> float:
     """Compute realistic expected intersection signal delay + directional turn penalty (seconds)."""
-    penalty = 0.0
-    on_freeway = (in_hw in _FREEWAY_ROUTING_CLASSES) and (out_hw in _FREEWAY_ROUTING_CLASSES)
-    abs_turn = abs(signed_turn_deg)
-
-    # Traffic signal / stop-sign expected delay (not applied when continuing on a motorway)
-    if out_hw != "motorway":
-        if has_signal:
-            penalty += cfg.signal_delay_s
-            if signed_turn_deg <= -35.0 and not on_freeway:
-                penalty += cfg.signal_left_extra_s
-        elif has_stop_sign:
-            penalty += cfg.stop_sign_delay_s
-
-    # Directional turn penalty (reduced for freeway ramp geometry curves)
-    ramp_scale = 0.25 if on_freeway else 1.0
-    if abs_turn > 145.0:
-        penalty += cfg.uturn_penalty_s
-    elif signed_turn_deg <= -35.0:
-        mag = min(1.0, (abs_turn - 35.0) / 35.0)
-        penalty += cfg.left_turn_penalty_s * (0.45 + 0.55 * mag) * ramp_scale
-    elif signed_turn_deg >= 35.0:
-        mag = min(1.0, (abs_turn - 35.0) / 35.0)
-        penalty += cfg.right_turn_penalty_s * (0.45 + 0.55 * mag) * ramp_scale
-
-    return penalty
+    sig_p, turn_p = _turn_and_signal_penalty_components(
+        signed_turn_deg, has_signal, has_stop_sign, in_hw, out_hw, cfg, rng=rng
+    )
+    return sig_p + turn_p
 
 
 class RouteProvider(ABC):
@@ -165,6 +199,7 @@ class RouteProvider(ABC):
         destination: GeoPoint,
         region: RegionSpec,
         weight: str = "travel_time",
+        rng: np.random.Generator | None = None,
     ) -> Route:
         """Compute a routed path between two geographic anchor points."""
 
@@ -291,8 +326,14 @@ class OSMnxRouteProvider(RouteProvider):
         self._adj_cache[gid] = (nodes_info, adj)
         return nodes_info, adj
 
-    def _shortest_path_with_penalties(self, G: nx.MultiDiGraph, orig_node: Any, dest_node: Any) -> list[Any]:
-        """Edge-state A* shortest path incorporating realistic signal delays and turn penalties."""
+    def _shortest_path_with_penalties(
+        self,
+        G: nx.MultiDiGraph,
+        orig_node: Any,
+        dest_node: Any,
+        route_rng: np.random.Generator | None = None,
+    ) -> tuple[list[Any], dict[tuple[Any, Any, Any], tuple[float, float]]]:
+        """Edge-state A* shortest path with stochastic per-intersection signal delays & turn penalties."""
         nodes_info, adj = self._build_fast_adjacency(G)
         dest_lat, dest_lon, _, _ = nodes_info[dest_node]
         cos_ref = math.cos(math.radians(dest_lat))
@@ -304,6 +345,9 @@ class OSMnxRouteProvider(RouteProvider):
             dy = (la - dest_lat) * 111_132.0
             dx = (lo - dest_lon) * 111_320.0 * cos_ref
             return math.hypot(dx, dy) * inv_vmax
+
+        # Cache sampled (sig_pen_s, turn_pen_s) per (prev_n, u, v) transition for A* weight consistency
+        pen_cache: dict[tuple[Any, Any, Any], tuple[float, float]] = {}
 
         # State key = (prev_node, curr_node); start state = (None, orig_node)
         start_state = (None, orig_node)
@@ -327,11 +371,17 @@ class OSMnxRouteProvider(RouteProvider):
 
             _, _, u_sig, u_stop = nodes_info[u]
             for v, tt, hw, b_in, b_out in adj.get(u, ()):
-                # Avoid trivial immediate U-turn back to prev_n unless it's a dead-end
                 step_cost = tt * (cfg.freeway_bonus_factor if hw == "motorway" else 1.0)
                 if prev_n is not None:
-                    signed = _signed_turn_deg(prev_exit_brg, b_in)
-                    step_cost += _turn_and_signal_penalty_s(signed, u_sig, u_stop, prev_hw, hw, cfg)
+                    tkey = (prev_n, u, v)
+                    pens = pen_cache.get(tkey)
+                    if pens is None:
+                        signed = _signed_turn_deg(prev_exit_brg, b_in)
+                        pens = _turn_and_signal_penalty_components(
+                            signed, u_sig, u_stop, prev_hw, hw, cfg, rng=route_rng
+                        )
+                        pen_cache[tkey] = pens
+                    step_cost += pens[0] + pens[1]
                 ng = g_cur + step_cost
                 nxt_state = (u, v)
                 if ng < g_score.get(nxt_state, float("inf")):
@@ -349,7 +399,7 @@ class OSMnxRouteProvider(RouteProvider):
             path.append(cur[1])
             cur = parent[cur]
         path.reverse()
-        return path
+        return path, pen_cache
 
     def route(
         self,
@@ -357,10 +407,19 @@ class OSMnxRouteProvider(RouteProvider):
         destination: GeoPoint,
         region: RegionSpec,
         weight: str = "travel_time",
+        rng: np.random.Generator | None = None,
     ) -> Route:
-        key = (region.name, origin.id, destination.id, f"{weight}|pen={self.use_turn_and_signal_penalties}")
-        if key in self._route_cache:
-            return self._route_cache[key]
+        use_stochastic = self.use_turn_and_signal_penalties and self.cost_config.stochastic and weight == "travel_time"
+        cache_key: tuple[str, str, str, str] | None = None
+        if rng is None or not use_stochastic:
+            cache_key = (
+                region.name,
+                origin.id,
+                destination.id,
+                f"{weight}|pen={self.use_turn_and_signal_penalties}|st={self.cost_config.stochastic}",
+            )
+            if cache_key in self._route_cache:
+                return self._route_cache[cache_key]
 
         G = self.ensure_graph(region)
         orig_node = self._nearest_node(G, origin.lat, origin.lon)
@@ -368,8 +427,17 @@ class OSMnxRouteProvider(RouteProvider):
         if orig_node == dest_node:
             raise ValueError(f"Origin {origin.id!r} and destination {destination.id!r} snapped to the same node.")
 
+        pen_cache: dict[tuple[Any, Any, Any], tuple[float, float]] = {}
+        route_rng: np.random.Generator | None = None
         if self.use_turn_and_signal_penalties and weight == "travel_time":
-            node_path = self._shortest_path_with_penalties(G, orig_node, dest_node)
+            if self.cost_config.stochastic:
+                if rng is not None:
+                    route_seed = int(rng.integers(0, 2**31 - 1))
+                else:
+                    h = hashlib.sha256(f"{region.name}|{origin.id}|{destination.id}".encode()).digest()
+                    route_seed = int.from_bytes(h[:4], "little")
+                route_rng = np.random.default_rng(route_seed)
+            node_path, pen_cache = self._shortest_path_with_penalties(G, orig_node, dest_node, route_rng=route_rng)
         else:
             node_path = nx.shortest_path(G, orig_node, dest_node, weight=weight)
         coords = [(float(G.nodes[n]["y"]), float(G.nodes[n]["x"])) for n in node_path]
@@ -408,13 +476,21 @@ class OSMnxRouteProvider(RouteProvider):
             end_node_hw = str(G.nodes[v].get("highway", "")).lower()
             has_signal = "traffic_signals" in end_node_hw
             has_stop_sign = "stop" in end_node_hw
+            sig_pen_s = 0.0
+            turn_pen_s = 0.0
             if i + 1 < len(entry_bearings):
                 signed_turn = _signed_turn_deg(exit_bearings[i], entry_bearings[i + 1])
                 turn_angle = abs(signed_turn)
                 next_hw = normalize_highway_type(raw_edges[i + 1].get("highway"))
-                est_time += _turn_and_signal_penalty_s(
-                    signed_turn, has_signal, has_stop_sign, hw, next_hw, self.cost_config
-                )
+                nxt_node = node_path[i + 2]
+                cached_p = pen_cache.get((u, v, nxt_node))
+                if cached_p is not None:
+                    sig_pen_s, turn_pen_s = cached_p
+                else:
+                    sig_pen_s, turn_pen_s = _turn_and_signal_penalty_components(
+                        signed_turn, has_signal, has_stop_sign, hw, next_hw, self.cost_config, rng=route_rng
+                    )
+                est_time += sig_pen_s + turn_pen_s
             else:
                 signed_turn = 0.0
                 turn_angle = 0.0
@@ -444,6 +520,8 @@ class OSMnxRouteProvider(RouteProvider):
                     has_stop_sign=has_stop_sign,
                     turn_angle_deg=round(turn_angle, 2),
                     signed_turn_deg=round(signed_turn, 2),
+                    routing_signal_penalty_s=round(sig_pen_s, 2),
+                    routing_turn_penalty_s=round(turn_pen_s, 2),
                     road_name=road_name,
                     start_lat=coords[i][0],
                     start_lon=coords[i][1],
@@ -462,7 +540,8 @@ class OSMnxRouteProvider(RouteProvider):
             estimated_duration_s=round(est_time, 2),
             segments=segments,
         )
-        self._route_cache[key] = route
+        if cache_key is not None:
+            self._route_cache[cache_key] = route
         return route
 
 
@@ -609,6 +688,7 @@ class ValhallaRouteProvider(RouteProvider):
         destination: GeoPoint,
         region: RegionSpec,
         weight: str = "travel_time",
+        rng: np.random.Generator | None = None,
     ) -> Route:
         key = hashlib.sha256(
             f"v3|{origin.lat:.5f},{origin.lon:.5f}->{destination.lat:.5f},{destination.lon:.5f}".encode()

@@ -221,7 +221,7 @@ def generate_schedule(
             # Route & synthesize drive cycle
             orig_pt = region.anchors[orig_id]
             dest_pt = region.anchors[dest_id]
-            route = route_provider.route(orig_pt, dest_pt, region)
+            route = route_provider.route(orig_pt, dest_pt, region, rng=rng)
 
             trip_num += 1
             trip_id = f"d{day_idx + 1:02d}_t{trip_num:03d}"
@@ -398,7 +398,7 @@ def generate_road_trip(
     event_idx = 0
 
     for leg_idx, (orig_pt, dest_pt) in enumerate(zip(waypoints[:-1], waypoints[1:]), start=1):
-        route = route_provider.route(orig_pt, dest_pt, region)
+        route = route_provider.route(orig_pt, dest_pt, region, rng=rng)
         trip_id = f"rt_leg{leg_idx:02d}"
         cycle = synthesize_drive_cycle(
             route=route,

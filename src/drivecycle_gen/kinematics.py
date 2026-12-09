@@ -236,6 +236,22 @@ def _corner_speed_mps(turn_angle_deg: float, max_lat_accel_mps2: float) -> float
     return max(3.5, math.sqrt(max_lat_accel_mps2 * radius_m))
 
 
+def _sample_dwell_lognormal(
+    mean_s: float,
+    cv: float,
+    lo_s: float,
+    hi_s: float,
+    rng: np.random.Generator,
+) -> float:
+    """Sample a right-skewed lognormal intersection/turn dwell time (seconds)."""
+    if mean_s <= 0.0:
+        return lo_s
+    sigma2 = math.log(1.0 + cv * cv)
+    sigma = math.sqrt(sigma2)
+    mu = math.log(mean_s) - 0.5 * sigma2
+    return float(np.clip(rng.lognormal(mu, sigma), lo_s, hi_s))
+
+
 def _segment_freeflow_speed_mps(highway_type: str, speed_limit_mps: float, style: DrivingStyle) -> float:
     """Compute free-flow target speed using road-class additive speed offsets."""
     if highway_type in FREEWAY_CLASSES:
@@ -389,7 +405,9 @@ def synthesize_drive_cycle(
             is_right = (not is_hwy) and (seg.signed_turn_deg >= 45.0)
 
             if seg.turn_angle_deg >= 22.0:
-                lat_comfort = style.max_lat_accel_mps2 * (0.90 if is_left else 1.0)
+                # Per-turn stochastic lateral-comfort jitter so identical-angle turns vary realistically
+                turn_jitter = float(np.clip(rng.normal(1.0, 0.09), 0.78, 1.22))
+                lat_comfort = style.max_lat_accel_mps2 * (0.90 if is_left else 1.0) * turn_jitter
                 v_turn = _corner_speed_mps(seg.turn_angle_deg, lat_comfort)
                 c0 = max(0, j_idx - 2)
                 c1 = min(n_grid, j_idx + 3)
@@ -397,34 +415,34 @@ def synthesize_drive_cycle(
 
             can_stop = (s_end - last_stop_s) >= min_stop_spacing_m and (total_len - s_end) >= 40.0
             if can_stop:
-                # Signal stop likelihood & queue dwell increase in congested corridors
+                # Signal stop likelihood & right-skewed queue dwell increase in congested corridors
                 sig_mult = 0.75 + 0.90 * j_cong
                 if seg.has_stop_sign:
-                    dwell = float(rng.uniform(2.5, 5.5))
+                    dwell = _sample_dwell_lognormal(3.8, 0.35, 2.0, 9.0, rng)
                     if is_left:
-                        dwell += float(rng.uniform(2.5, 6.0))
+                        dwell += _sample_dwell_lognormal(4.2, 0.50, 1.5, 14.0, rng)
                     if j_cong > 0.35:
-                        dwell += float(rng.uniform(1.0, 4.0))
+                        dwell += _sample_dwell_lognormal(2.5 * j_cong, 0.45, 0.8, 8.0, rng)
                     stops.append((s_end, dwell))
                     last_stop_s = s_end
                     turn_stops += 1
                     turn_delay_s += dwell
                 elif seg.has_signal:
-                    queue_lag = float(rng.uniform(1.5, 6.0)) * j_cong
+                    queue_lag = _sample_dwell_lognormal(3.8 * j_cong, 0.45, 0.0, 14.0, rng) if j_cong > 0.08 else 0.0
                     if is_left:
-                        # Protected left-turn phases have shorter green share -> higher stop prob & longer wait
+                        # Protected left-turn phases have shorter green share -> higher stop prob & longer right-skewed wait
                         p_stop = min(0.95, style.signal_stop_prob * sig_mult + 0.22)
                         if rng.random() < p_stop:
-                            dwell = float(np.clip(rng.normal(style.stop_dwell_mean_s + 10.0, style.stop_dwell_std_s), 8.0, 75.0)) + queue_lag
+                            dwell = _sample_dwell_lognormal(style.stop_dwell_mean_s + 11.0, 0.42, 7.0, 85.0, rng) + queue_lag
                             stops.append((s_end, dwell))
                             last_stop_s = s_end
                             signal_stops += 1
                             signal_delay_s += dwell
                     elif is_right:
-                        # Right-turn-on-red (RTOR): shorter gap-acceptance yield instead of full red cycle
+                        # Right-turn-on-red (RTOR): right-skewed gap-acceptance yield instead of full red cycle
                         p_stop = min(0.90, style.signal_stop_prob * sig_mult)
                         if rng.random() < p_stop:
-                            dwell = float(rng.uniform(4.5, 13.5)) + queue_lag * 0.6
+                            dwell = _sample_dwell_lognormal(7.5 + 3.5 * j_cong, 0.45, 3.0, 22.0, rng) + queue_lag * 0.5
                             stops.append((s_end, dwell))
                             last_stop_s = s_end
                             signal_stops += 1
@@ -432,26 +450,27 @@ def synthesize_drive_cycle(
                     else:
                         p_stop = min(0.95, style.signal_stop_prob * sig_mult)
                         if rng.random() < p_stop:
-                            dwell = float(np.clip(rng.normal(style.stop_dwell_mean_s, style.stop_dwell_std_s), 6.0, 65.0)) + queue_lag
+                            cv_sig = max(0.25, style.stop_dwell_std_s / max(style.stop_dwell_mean_s, 1.0))
+                            dwell = _sample_dwell_lognormal(style.stop_dwell_mean_s, cv_sig, 5.0, 75.0, rng) + queue_lag
                             stops.append((s_end, dwell))
                             last_stop_s = s_end
                             signal_stops += 1
                             signal_delay_s += dwell
                 elif is_left and rng.random() < min(0.85, 0.55 * sig_mult):
-                    # Unsignalized left turn across opposing traffic
-                    dwell = float(rng.uniform(4.0, 14.0)) + 4.0 * j_cong
+                    # Unsignalized left turn across opposing traffic (right-skewed gap acceptance)
+                    dwell = _sample_dwell_lognormal(8.5 + 5.5 * j_cong, 0.50, 3.0, 28.0, rng)
                     stops.append((s_end, dwell))
                     last_stop_s = s_end
                     turn_stops += 1
                     turn_delay_s += dwell
                 elif is_right and rng.random() < min(0.45, 0.18 * sig_mult):
-                    dwell = float(rng.uniform(2.0, 6.0))
+                    dwell = _sample_dwell_lognormal(3.5 + 1.5 * j_cong, 0.45, 1.5, 11.0, rng)
                     stops.append((s_end, dwell))
                     last_stop_s = s_end
                     turn_stops += 1
                     turn_delay_s += dwell
                 elif (not is_hwy) and seg.signed_turn_deg == 0.0 and seg.turn_angle_deg >= 60.0 and rng.random() < 0.22 * sig_mult:
-                    dwell = float(rng.uniform(3.0, 12.0))
+                    dwell = _sample_dwell_lognormal(6.0, 0.45, 2.5, 16.0, rng)
                     stops.append((s_end, dwell))
                     last_stop_s = s_end
                     turn_stops += 1

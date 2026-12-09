@@ -209,7 +209,7 @@ def main(argv: list[str] | None = None) -> int:
             elevation=args.elevation,
             valhalla_url=args.valhalla_url,
         )
-        route = provider.route(orig_pt, dest_pt, region)
+        route = provider.route(orig_pt, dest_pt, region, rng=rng)
         trip_id = f"trip_{depart_dt.strftime('%Y%m%d_%H%M')}"
         cycle = synthesize_drive_cycle(
             route=route,
