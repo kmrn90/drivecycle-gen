@@ -16,7 +16,7 @@ from datetime import datetime
 
 import numpy as np
 
-from drivecycle_gen.models import BottleneckZone, DrivingStyle, TrafficProfile
+from drivecycle_gen.models import BottleneckZone, DrivingStyle, TrafficProfile, WeatherCondition
 
 
 def _haversine_m(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
@@ -82,6 +82,45 @@ def time_of_day_weights(dt: datetime, traffic: TrafficProfile | None = None) -> 
     return 0.0, 0.0, weekend_mid
 
 
+def seasonal_corridor_surge(
+    dt: datetime,
+    region_name: str = "",
+) -> tuple[float, float | None]:
+    """Return `(surge_weight, peak_bearing_deg)` for real seasonal weekend recreation surges.
+
+    Models:
+    - Colorado I-70 winter ski traffic (Dec-Mar): Sat/Sun AM westbound (06:00-10:30, bearing 270 deg)
+      heading to Summit/Vail resorts and Sun PM eastbound (13:30-18:30, bearing 90 deg) returning to Denver.
+    - Great Lakes summer vacation traffic (Jun-Aug): Fri PM northbound (14:30-19:30, bearing 350 deg)
+      and Sun PM southbound (13:30-18:30, bearing 170 deg).
+    """
+    hour = dt.hour + dt.minute / 60.0
+    wd = dt.weekday()  # 0=Mon .. 4=Fri, 5=Sat, 6=Sun
+    month = dt.month
+
+    if "colorado" in region_name or "i70" in region_name:
+        if month in (12, 1, 2, 3):
+            if wd in (5, 6) and 5.5 <= hour <= 11.5:
+                w = 0.78 * math.exp(-0.5 * ((hour - 8.0) / 1.35) ** 2)
+                return w, 270.0
+            if wd == 6 and 12.5 <= hour <= 19.5:
+                w = 0.85 * math.exp(-0.5 * ((hour - 16.0) / 1.50) ** 2)
+                return w, 90.0
+        elif month in (6, 7, 8) and wd == 6 and 13.0 <= hour <= 19.0:
+            w = 0.45 * math.exp(-0.5 * ((hour - 16.0) / 1.60) ** 2)
+            return w, 90.0
+
+    if "great_lakes" in region_name and month in (6, 7, 8):
+        if wd == 4 and 14.0 <= hour <= 20.0:
+            w = 0.55 * math.exp(-0.5 * ((hour - 17.0) / 1.50) ** 2)
+            return w, 350.0
+        if wd == 6 and 13.0 <= hour <= 19.0:
+            w = 0.60 * math.exp(-0.5 * ((hour - 16.0) / 1.50) ** 2)
+            return w, 170.0
+
+    return 0.0, None
+
+
 def compute_route_congestion(
     s_grid: np.ndarray,
     lat_grid: np.ndarray,
@@ -91,6 +130,8 @@ def compute_route_congestion(
     bottlenecks: list[BottleneckZone],
     traffic: TrafficProfile | None = None,
     rng: np.random.Generator | None = None,
+    weather: WeatherCondition | None = None,
+    region_name: str = "",
 ) -> np.ndarray:
     """Compute local congestion severity c(s) in [0, 1] along the spatial grid.
 
@@ -106,6 +147,9 @@ def compute_route_congestion(
         rng = np.random.default_rng(0)
 
     am_w, pm_w, mid_w = time_of_day_weights(dt, traffic=traffic)
+    surge_w, surge_brg = seasonal_corridor_surge(dt, region_name=region_name) if traffic is None else (0.0, None)
+    weather_boost = weather.congestion_boost if weather is not None else 0.0
+
     # Day-to-day traffic variability (+/- 15% multiplier across the trip)
     day_factor = float(np.clip(rng.normal(1.0, 0.12), 0.72, 1.28))
 
@@ -118,8 +162,8 @@ def compute_route_congestion(
         if k2 > k1:
             bearings[k] = _bearing_deg(float(lat_grid[k1]), float(lon_grid[k1]), float(lat_grid[k2]), float(lon_grid[k2]))
 
-    # Ambient corridor baseline (low outside bottlenecks so open stretches stay fast!)
-    base_level = 0.03 * mid_w + 0.09 * max(am_w, pm_w)
+    # Ambient corridor baseline (elevated under rain/snow/ice or seasonal ski/vacation surges)
+    base_level = 0.03 * mid_w + 0.09 * max(am_w, pm_w) + 0.14 * surge_w + 0.55 * weather_boost
     cong = np.full(n, base_level * day_factor, dtype=float)
 
     # Spatial bottleneck contributions (sample every 10th grid point = 50 m and interpolate for speed)
@@ -144,18 +188,22 @@ def compute_route_congestion(
                 am_dir = _direction_weight(brg_k, bn.am_peak_bearing_deg)
                 pm_peak_brg = (bn.am_peak_bearing_deg + 180.0) % 360.0 if bn.am_peak_bearing_deg is not None else None
                 pm_dir = _direction_weight(brg_k, pm_peak_brg)
+                surge_dir = _direction_weight(brg_k, surge_brg) if surge_w > 0.0 else 0.0
                 c_here = spatial * max(
                     am_w * bn.am_severity * am_dir,
                     pm_w * bn.pm_severity * pm_dir,
                     mid_w * bn.midday_severity,
+                    surge_w * max(bn.am_severity, bn.pm_severity) * surge_dir,
                 )
+                if weather_boost > 0.0 and c_here > 0.05:
+                    c_here = min(1.0, c_here + spatial * weather_boost * 0.85)
                 if c_here > best_c:
                     best_c = c_here
             bn_vals[j] = best_c * day_factor
         cong = np.maximum(cong, np.interp(np.arange(n), sample_idx, bn_vals))
 
-    # Add occasional stochastic localized slowdowns (e.g. merges / minor incidents) during busy hours
-    peak_intensity = max(am_w, pm_w, 0.45 * mid_w)
+    # Add occasional stochastic localized slowdowns (e.g. merges / minor incidents / weather queues)
+    peak_intensity = max(am_w, pm_w, 0.45 * mid_w, surge_w, 0.75 * weather_boost)
     total_len = float(s_grid[-1])
     if peak_intensity > 0.25 and total_len >= 1500.0:
         n_events = int(rng.poisson(0.08 * (total_len / 1000.0) * peak_intensity))
@@ -191,6 +239,7 @@ class VirtualLeadVehicle:
         v_limit_mps: float,
         ego_style: DrivingStyle,
         rng: np.random.Generator,
+        weather: WeatherCondition | None = None,
     ) -> tuple[bool, float, float]:
         """Advance the virtual lead vehicle one step.
 
@@ -198,13 +247,18 @@ class VirtualLeadVehicle:
         """
         engage_thresh = 0.24
         disengage_thresh = 0.16
+        w_spd = weather.highway_speed_factor if weather is not None else 1.0
+        w_acc = weather.accel_scale if weather is not None else 1.0
+        w_dec = weather.decel_scale if weather is not None else 1.0
+        w_hdw = weather.headway_mult if weather is not None else 1.0
+        eff_v_lim = v_limit_mps * w_spd
 
         if not self.active:
             if local_cong < engage_thresh:
-                return False, 1e6, v_limit_mps
+                return False, 1e6, eff_v_lim
             # Spawn lead vehicle cleanly ahead at generous preview headway so entry is smooth
-            stream_v = self._target_stream_speed(local_cong, v_limit_mps, 0.0)
-            init_gap = max(25.0, ego_style.idm_min_gap_m + ego_v * (ego_style.idm_headway_s + 1.4))
+            stream_v = self._target_stream_speed(local_cong, eff_v_lim, 0.0)
+            init_gap = max(25.0, ego_style.idm_min_gap_m + ego_v * (ego_style.idm_headway_s * w_hdw + 1.4))
             self.active = True
             self.s = ego_s + self.veh_length_m + init_gap
             self.v = max(0.0, min(ego_v + 1.5, max(stream_v, ego_v * 0.92)))
@@ -214,7 +268,7 @@ class VirtualLeadVehicle:
             self.stop_timer = 0.0
         elif local_cong < disengage_thresh and (self.s - ego_s - self.veh_length_m) > 60.0:
             self.active = False
-            return False, 1e6, v_limit_mps
+            return False, 1e6, eff_v_lim
 
         # Advance accordion wave oscillation
         self.wave_phase += self.wave_omega * dt + float(rng.normal(0.0, 0.04)) * math.sqrt(dt)
@@ -222,7 +276,7 @@ class VirtualLeadVehicle:
         # In open stretches below disengage_thresh, lead vehicle pulls away cleanly so traffic opens up
         if local_cong < disengage_thresh:
             self.stop_timer = 0.0
-            v_des = max(v_limit_mps * 1.15, ego_v + 4.5)
+            v_des = max(eff_v_lim * 1.15, ego_v + 4.5)
         elif self.stop_timer > 0.0:
             self.stop_timer -= dt
             v_des = 0.0
@@ -232,10 +286,10 @@ class VirtualLeadVehicle:
                 self.stop_timer = float(rng.uniform(3.0, 10.0))
                 v_des = 0.0
             else:
-                v_des = self._target_stream_speed(local_cong, v_limit_mps, math.sin(self.wave_phase))
+                v_des = self._target_stream_speed(local_cong, eff_v_lim, math.sin(self.wave_phase))
 
-        # Smooth physical lead-car longitudinal dynamics
-        a_cmd = np.clip((v_des - self.v) / 2.2, -3.0, 2.4)
+        # Smooth physical lead-car longitudinal dynamics (scaled by road friction)
+        a_cmd = np.clip((v_des - self.v) / 2.2, -3.0 * w_dec, 2.4 * w_acc)
         self.a = float(np.clip(a_cmd, self.a - 2.4 * dt, self.a + 2.4 * dt))
         v_next = max(0.0, self.v + self.a * dt)
         self.s = max(self.s + 0.5 * (self.v + v_next) * dt, ego_s + self.veh_length_m + 1.2)
@@ -244,7 +298,7 @@ class VirtualLeadVehicle:
         gap = max(1.0, self.s - ego_s - self.veh_length_m)
         if gap > 90.0 and local_cong < engage_thresh:
             self.active = False
-            return False, 1e6, v_limit_mps
+            return False, 1e6, eff_v_lim
         return True, gap, self.v
 
     @staticmethod

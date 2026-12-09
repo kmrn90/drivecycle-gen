@@ -20,31 +20,39 @@ from drivecycle_gen.models import (
     RoutingCostConfig,
     ScheduleManifest,
     SoakEventRecord,
+    StationRecord,
     TrafficProfile,
     TripEventRecord,
+    WeatherCondition,
 )
 from drivecycle_gen.personas import PERSONAS, PersonaSpec, get_persona
 from drivecycle_gen.regions import COLORADO_I70_CORRIDOR, GREAT_LAKES_CORRIDOR, METRO_DETROIT_NORTH, REGIONS, get_region
 from drivecycle_gen.routing import OSMnxRouteProvider, RouteProvider, ValhallaRouteProvider, decode_polyline6
 from drivecycle_gen.scheduler import GeneratedFleet, GeneratedSchedule, generate_fleet, generate_road_trip, generate_schedule
+from drivecycle_gen.stations import CURATED_STATIONS, StationFinder
 from drivecycle_gen.traffic import (
     VirtualLeadVehicle,
     compute_route_congestion,
     idm_follow_accel,
+    seasonal_corridor_surge,
     time_of_day_weights,
 )
 from drivecycle_gen.weather import (
     DENVER_MONTHLY_NORMALS_C,
     DETROIT_MONTHLY_NORMALS_C,
     SEASON_PRESETS,
+    WEATHER_CONDITIONS,
     ClimatologyTemperatureModel,
     DiurnalTemperatureModel,
     OpenMeteoTemperatureProvider,
+    cold_soak_accel_factor,
     get_temperature_model,
+    resolve_weather_condition,
 )
 
 __all__ = [
     "COLORADO_I70_CORRIDOR",
+    "CURATED_STATIONS",
     "DENVER_MONTHLY_NORMALS_C",
     "DETROIT_MONTHLY_NORMALS_C",
     "DRIVING_STYLES",
@@ -54,6 +62,7 @@ __all__ = [
     "REGIONS",
     "SEASON_PRESETS",
     "TRAFFIC_PROFILES",
+    "WEATHER_CONDITIONS",
     "BottleneckZone",
     "ClimatologyTemperatureModel",
     "DiurnalTemperatureModel",
@@ -72,11 +81,15 @@ __all__ = [
     "RoutingCostConfig",
     "ScheduleManifest",
     "SoakEventRecord",
+    "StationFinder",
+    "StationRecord",
     "TrafficProfile",
     "TripEventRecord",
     "ValhallaRouteProvider",
     "VirtualLeadVehicle",
+    "WeatherCondition",
     "build_map_viewer_html",
+    "cold_soak_accel_factor",
     "compute_route_congestion",
     "decode_polyline6",
     "export_cycle_geo_json",
@@ -92,7 +105,9 @@ __all__ = [
     "get_region",
     "get_temperature_model",
     "idm_follow_accel",
+    "resolve_weather_condition",
     "sample_driver_style",
+    "seasonal_corridor_surge",
     "synthesize_drive_cycle",
     "time_of_day_weights",
     "write_map_viewer",

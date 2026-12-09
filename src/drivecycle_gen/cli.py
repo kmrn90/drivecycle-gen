@@ -32,6 +32,7 @@ from drivecycle_gen.scheduler import GeneratedFleet, GeneratedSchedule, generate
 from drivecycle_gen.weather import SEASON_PRESETS, get_temperature_model
 
 WEATHER_CHOICES = ["climatology", "open-meteo", *sorted(SEASON_PRESETS)]
+CONDITION_CHOICES = ["dry", "rain", "heavy_rain", "snow", "ice", "auto"]
 STYLE_CHOICES = ["calm", "moderate", "aggressive", "sample", "gentle", "mixed"]
 ROUTER_CHOICES = ["osmnx", "valhalla"]
 
@@ -102,6 +103,7 @@ def _build_parser() -> argparse.ArgumentParser:
     tr.add_argument("--style", default="moderate", choices=STYLE_CHOICES, help="Driver style or 'sample' (25/55/20% mix).")
     tr.add_argument("--traffic", default=None, choices=sorted(TRAFFIC_PROFILES), help="Traffic override (default: auto from time of day).")
     tr.add_argument("--weather", default="climatology", choices=WEATHER_CHOICES, help="Ambient temperature source.")
+    tr.add_argument("--condition", default="dry", choices=CONDITION_CHOICES, help="Road-surface weather/friction condition (dry, rain, heavy_rain, snow, ice, auto).")
     tr.add_argument("--dt", type=float, default=0.05, help="Output sample step in seconds (default 0.05).")
     tr.add_argument("--grade-unit", default="percent", choices=["percent", "fraction"], help="Grade unit in exported files.")
     tr.add_argument("--seed", type=int, default=42, help="Deterministic RNG seed.")
@@ -121,11 +123,15 @@ def _build_parser() -> argparse.ArgumentParser:
     rt.add_argument("--stop-min", type=float, default=25.0, help="Mean dwell duration at each intermediate stop (minutes).")
     rt.add_argument("--no-plug", action="store_true", help="Do not plug in at intermediate stops.")
     rt.add_argument("--refuel-stops", action="store_true", help="Mark intermediate stops as refueling stops.")
+    rt.add_argument("--auto-stops-km", type=float, default=None, help="Automatically discover real-world charging/refueling stations every N km along the corridor.")
+    rt.add_argument("--snap-stops", action="store_true", help="Snap intermediate waypoints to nearest real-world charging/refueling station.")
+    rt.add_argument("--no-overpass", action="store_true", help="Use offline curated station catalog instead of querying OSM Overpass.")
     rt.add_argument("--load-factor", type=float, default=1.0, help="Grade climbing load factor (1.0=unladen, 1.5-2.0=loaded/towing).")
     rt.add_argument("--datetime", dest="start_dt", default="2026-07-11T08:30", help="Departure ISO datetime (YYYY-MM-DDTHH:MM).")
     rt.add_argument("--region", default="great_lakes_corridor", help="Region name (default: great_lakes_corridor).")
     rt.add_argument("--style", default="moderate", choices=STYLE_CHOICES, help="Driver style or 'sample'.")
     rt.add_argument("--weather", default="climatology", choices=WEATHER_CHOICES, help="Ambient temperature source.")
+    rt.add_argument("--condition", default="dry", choices=CONDITION_CHOICES, help="Road-surface weather/friction condition.")
     rt.add_argument("--router", default="valhalla", choices=ROUTER_CHOICES, help="Routing backend (default: valhalla).")
     rt.add_argument("--valhalla-url", default=ValhallaRouteProvider.DEFAULT_PUBLIC_URL, help="Valhalla server base URL.")
     rt.add_argument("--elevation", default="auto", choices=["auto", "analytic", "opentopodata"], help="Elevation source.")
@@ -143,6 +149,7 @@ def _build_parser() -> argparse.ArgumentParser:
     fl.add_argument("--days", type=int, default=7, help="Number of days per driver.")
     fl.add_argument("--personas", default="", help="Optional comma-separated persona pool (default: all compatible with region).")
     fl.add_argument("--weather", default=None, choices=WEATHER_CHOICES, help="Ambient temp mode (default: date-driven climatology).")
+    fl.add_argument("--condition", default="auto", choices=CONDITION_CHOICES, help="Road-surface weather condition (default: auto).")
     fl.add_argument("--router", default="osmnx", choices=ROUTER_CHOICES, help="Routing backend (osmnx or valhalla).")
     fl.add_argument("--valhalla-url", default=ValhallaRouteProvider.DEFAULT_PUBLIC_URL, help="Valhalla server base URL.")
     fl.add_argument("--elevation", default="auto", choices=["auto", "analytic", "opentopodata"], help="Elevation source.")
@@ -159,6 +166,7 @@ def _build_parser() -> argparse.ArgumentParser:
     gen.add_argument("--persona", default="nightly_commuter", help="Persona name.")
     gen.add_argument("--days", type=int, default=7, help="Number of days to generate.")
     gen.add_argument("--weather", default=None, choices=WEATHER_CHOICES, help="Ambient temp mode (default: date-driven climatology).")
+    gen.add_argument("--condition", default="dry", choices=CONDITION_CHOICES, help="Road-surface weather/friction condition.")
     gen.add_argument("--season", default=None, choices=sorted(SEASON_PRESETS), help="Optional fixed season preset override.")
     gen.add_argument("--style", default=None, choices=STYLE_CHOICES, help="Override style or 'sample' from 25/55/20% fleet mix.")
     gen.add_argument("--dt", type=float, default=0.05, help="Output sample step in seconds (default 0.05 = 50 ms).")
@@ -178,6 +186,12 @@ def _build_parser() -> argparse.ArgumentParser:
     mv.add_argument("--cache-dir", default="cache", help="Local map cache directory.")
     mv.add_argument("--out", default=None, help="Output HTML path (defaults to <schedule_dir>/map_view.html).")
     mv.add_argument("--max-trips", type=int, default=None, help="Optional cap on number of trips embedded.")
+
+    ui = sub.add_parser("ui", help="Launch the local interactive DriveCycle Studio web UI.")
+    ui.add_argument("--host", default="127.0.0.1", help="Bind host (default: 127.0.0.1).")
+    ui.add_argument("--port", type=int, default=8765, help="Bind port (default: 8765).")
+    ui.add_argument("--cache-dir", default="cache", help="Local cache directory.")
+    ui.add_argument("--no-browser", action="store_true", help="Do not open a browser window automatically.")
     return p
 
 
@@ -242,6 +256,7 @@ def main(argv: list[str] | None = None) -> int:
             rng=rng,
             bottlenecks=region.bottlenecks,
             grade_load_factor=args.load_factor,
+            weather_condition=args.condition,
         )
         violations = cycle.validate()
         if violations:
@@ -269,6 +284,9 @@ def main(argv: list[str] | None = None) -> int:
                 "congestion_mean": cycle.metadata["congestion_mean"],
                 "congestion_max": cycle.metadata["congestion_max"],
                 "idm_active_share": cycle.metadata["idm_active_share"],
+                "weather_condition": cycle.metadata["weather_condition"],
+                "road_friction_mu": cycle.metadata["road_friction_mu"],
+                "cold_soak_active": cycle.metadata["cold_soak_active"],
             },
         )
         manifest = ScheduleManifest(
@@ -290,6 +308,7 @@ def main(argv: list[str] | None = None) -> int:
         manifest_path = export_schedule(generated, args.out, formats=formats)
         print(
             f"Generated {trip_id} ({orig_pt.id} -> {dest_pt.id}) | style={style_obj.name} | "
+            f"cond={cycle.metadata['weather_condition']} (mu={cycle.metadata['road_friction_mu']:.2f}) | "
             f"traffic={traffic_label} (cong {cycle.metadata['congestion_mean']:.2f}/max {cycle.metadata['congestion_max']:.2f}, "
             f"IDM {cycle.metadata['idm_active_share']:.0%}) | {metrics['distance_km']:.1f} km | "
             f"{metrics['duration_s']/60:.1f} min | avg {metrics['mean_speed_kph']:.1f} kph | "
@@ -321,6 +340,7 @@ def main(argv: list[str] | None = None) -> int:
             personas=persona_list,
             start_date=start_dt,
             weather=args.weather,
+            weather_condition=args.condition,
             dt_s=args.dt,
             grade_unit=args.grade_unit,
             seed=args.seed,
@@ -369,10 +389,14 @@ def main(argv: list[str] | None = None) -> int:
             start_time=depart_dt,
             style=args.style,
             weather=args.weather,
+            weather_condition=args.condition,
             stop_dwell_min=args.stop_min,
             plug_at_stops=not args.no_plug,
             refuel_at_stops=args.refuel_stops,
             grade_load_factor=args.load_factor,
+            auto_stop_interval_km=args.auto_stops_km,
+            snap_stops=args.snap_stops,
+            use_overpass=not args.no_overpass,
             dt_s=args.dt,
             grade_unit=args.grade_unit,
             seed=args.seed,
@@ -387,7 +411,7 @@ def main(argv: list[str] | None = None) -> int:
         total_drive_min = sum(t.duration_s for t in trips) / 60.0
         total_soak_min = sum(s.duration_s for s in soaks) / 60.0
         print(
-            f"Generated road trip ({' -> '.join(p.id for p in waypoints)}) via {provider.provider_name} | "
+            f"Generated road trip ({' -> '.join(generated.manifest.ground_truth['waypoints'])}) via {provider.provider_name} | "
             f"{len(trips)} legs ({total_km:.1f} km, {total_drive_min:.1f} min drive) + "
             f"{len(soaks)} stops ({total_soak_min:.1f} min soak)"
         )
@@ -398,55 +422,23 @@ def main(argv: list[str] | None = None) -> int:
                 f"  {t.trip_id} | {gt['origin_id']} -> {gt['destination_id']} | "
                 f"{m['distance_km']:.1f} km | {m['duration_s']/60:.1f} min | "
                 f"avg {m['mean_speed_kph']:.1f} | max {m['max_speed_kph']:.1f} kph | "
+                f"cond={gt['weather_condition']} (mu={gt['road_friction_mu']:.2f}) | "
                 f"grade [{m['grade_min_pct']:+.1f}%, {m['grade_max_pct']:+.1f}%] | "
                 f"T={m['amb_temp_mean_c']:.1f} C | IDM {gt['idm_active_share']:.0%}"
+            )
+        for s in soaks:
+            sgt = s.ground_truth
+            st_label = sgt.get("station_name") or sgt.get("location_name") or sgt.get("location_id")
+            print(
+                f"  stop | {s.stop_type} | {st_label} | {s.duration_s/60:.1f} min"
+                + (f" | {s.charger_kw:.0f} kW" if s.plugged_in else "")
+                + (f" | source={sgt['station_source']}" if "station_source" in sgt else "")
             )
         print(f"Manifest written to {manifest_path}")
         if args.make_map:
             map_prov = provider if isinstance(provider, OSMnxRouteProvider) else None
             map_path = write_map_viewer(args.out, Path(args.out) / "map_view.html", cache_dir=args.cache_dir, provider=map_prov)
             print(f"Map viewer written to {map_path}")
-        return 0
-
-    if args.cmd == "fleet":
-        region = get_region(args.region)
-        provider = _build_route_provider(
-            router=args.router,
-            cache_dir=args.cache_dir,
-            elevation=args.elevation,
-            valhalla_url=args.valhalla_url,
-        )
-        persona_list = [p.strip() for p in args.personas.split(",") if p.strip()] or None
-        start_dt = datetime.fromisoformat(args.start_date)
-        fleet: GeneratedFleet = generate_fleet(
-            region=region,
-            route_provider=provider,
-            n_drivers=args.drivers,
-            days=args.days,
-            personas=persona_list,
-            start_date=start_dt,
-            weather=args.weather,
-            dt_s=args.dt,
-            grade_unit=args.grade_unit,
-            seed=args.seed,
-            cache_dir=args.cache_dir,
-        )
-        out_root = Path(args.out)
-        out_root.mkdir(parents=True, exist_ok=True)
-        formats = tuple(f.strip() for f in args.formats.split(",") if f.strip())
-        for did, sched in fleet.schedules.items():
-            export_schedule(sched, out_root / did, formats=formats)
-        fm_path = out_root / "fleet_manifest.json"
-        fm_path.write_text(json.dumps(fleet.fleet_manifest, indent=2))
-        tc = fleet.fleet_manifest["tier_counts"]
-        sm = fleet.fleet_manifest["summary"]
-        print(
-            f"Generated {args.drivers}-driver fleet ({args.days}d, {region.name}) | "
-            f"tiers calm={tc['calm']} mod={tc['moderate']} aggr={tc['aggressive']} | "
-            f"{sm['total_trips']} trips ({sm['total_distance_km']:.1f} km) | "
-            f"charge stops={sm['total_charge_stops']} refuel stops={sm['total_refuel_stops']}"
-        )
-        print(f"Fleet manifest written to {fm_path}")
         return 0
 
     if args.cmd == "generate":
@@ -466,6 +458,7 @@ def main(argv: list[str] | None = None) -> int:
             start_date=start_dt,
             season=args.season,
             weather=args.weather,
+            weather_condition=args.condition,
             driving_style_override=args.style,
             dt_s=args.dt,
             grade_unit=args.grade_unit,
@@ -513,6 +506,12 @@ def main(argv: list[str] | None = None) -> int:
             max_trips=args.max_trips,
         )
         print(f"Map viewer written to {path}")
+        return 0
+
+    if args.cmd == "ui":
+        from drivecycle_gen.web import serve_ui
+
+        serve_ui(host=args.host, port=args.port, cache_dir=args.cache_dir, open_browser=not args.no_browser)
         return 0
 
     return 1

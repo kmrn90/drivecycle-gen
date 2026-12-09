@@ -602,3 +602,109 @@ def test_tunnel_dem_fix_ike_gauntlet_grade_and_fleet(tmp_path: Path) -> None:
     # Over 14 days, non-pluggers accumulate >600 km and must trigger at least one refueling stop
     assert fleet.fleet_manifest["summary"]["total_refuel_stops"] >= 1
     assert sum(fleet.fleet_manifest["tier_counts"].values()) == 4
+
+
+def test_weather_friction_cold_soak_and_seasonal_ski_surge() -> None:
+    from drivecycle_gen import (
+        WEATHER_CONDITIONS,
+        cold_soak_accel_factor,
+        resolve_weather_condition,
+        seasonal_corridor_surge,
+    )
+
+    # 1. Seasonal winter I-70 ski surge: Sat AM westbound & Sun PM eastbound peak; Tuesday quiet
+    w_sat_am, brg_sat = seasonal_corridor_surge(datetime(2026, 1, 24, 8, 0), "colorado_i70_corridor")
+    w_sun_pm, brg_sun = seasonal_corridor_surge(datetime(2026, 1, 25, 16, 0), "colorado_i70_corridor")
+    w_tue, brg_tue = seasonal_corridor_surge(datetime(2026, 1, 20, 8, 0), "colorado_i70_corridor")
+    assert w_sat_am > 0.70 and brg_sat == 270.0
+    assert w_sun_pm > 0.75 and brg_sun == 90.0
+    assert w_tue == 0.0 and brg_tue is None
+
+    # 2. Cold-soak warm-up factor reduces acceleration at -15 C start, recovers by 120 s
+    assert cold_soak_accel_factor(-15.0, 0.0) < 0.90
+    assert cold_soak_accel_factor(-15.0, 125.0) == 1.0
+    assert cold_soak_accel_factor(15.0, 0.0) == 1.0
+
+    # 3. Auto weather condition produces snow/ice only at cold temps and rain/dry when warm
+    cold_draws = {resolve_weather_condition("auto", ambient_temp_c=-6.0, dt=datetime(2026, 1, 24, 8, 0), rng=np.random.default_rng(i)).name for i in range(60)}
+    warm_draws = {resolve_weather_condition("auto", ambient_temp_c=22.0, dt=datetime(2026, 6, 15, 14, 0), rng=np.random.default_rng(i)).name for i in range(60)}
+    assert "snow" in cold_draws and "rain" not in cold_draws
+    assert "rain" in warm_draws and "snow" not in warm_draws and "ice" not in warm_draws
+
+    # 4. End-to-end physics ordering: Dry > Rain > Snow > Ice speed & friction-capped peak accel
+    G = _build_synthetic_detroit_graph()
+    provider = OSMnxRouteProvider(graph=G)
+    route = provider.route(
+        METRO_DETROIT_NORTH.anchors["royal_oak_home"],
+        METRO_DETROIT_NORTH.anchors["auburn_hills_office"],
+        METRO_DETROIT_NORTH,
+    )
+    t_win = datetime(2026, 1, 20, 7, 30)
+    tm_cold = get_temperature_model("detroit_extreme_cold", seed=1)
+
+    c_dry = synthesize_drive_cycle(route, "w_dry", t_win, style="aggressive", traffic="free_flow", temp_model=tm_cold, dt_out_s=0.1, rng=np.random.default_rng(7), weather_condition="dry")
+    c_rain = synthesize_drive_cycle(route, "w_rain", t_win, style="aggressive", traffic="free_flow", temp_model=tm_cold, dt_out_s=0.1, rng=np.random.default_rng(7), weather_condition="rain")
+    c_snow = synthesize_drive_cycle(route, "w_snow", t_win, style="aggressive", traffic="free_flow", temp_model=tm_cold, dt_out_s=0.1, rng=np.random.default_rng(7), weather_condition="snow")
+    c_ice = synthesize_drive_cycle(route, "w_ice", t_win, style="aggressive", traffic="free_flow", temp_model=tm_cold, dt_out_s=0.1, rng=np.random.default_rng(7), weather_condition="ice")
+
+    for cyc in (c_dry, c_rain, c_snow, c_ice):
+        assert cyc.validate() == []
+
+    assert c_dry.metadata["cold_soak_active"] is True
+    assert c_snow.metadata["road_friction_mu"] == WEATHER_CONDITIONS["snow"].road_friction_mu
+    assert c_dry.summary_metrics()["mean_speed_kph"] > c_rain.summary_metrics()["mean_speed_kph"]
+    assert c_rain.summary_metrics()["mean_speed_kph"] > c_snow.summary_metrics()["mean_speed_kph"]
+    assert c_snow.summary_metrics()["mean_speed_kph"] > c_ice.summary_metrics()["mean_speed_kph"]
+    assert c_ice.summary_metrics()["a_max_mps2"] < c_dry.summary_metrics()["a_max_mps2"] - 0.8
+
+
+def test_station_snapping_and_ui_serialization(tmp_path: Path) -> None:
+    from drivecycle_gen import StationFinder
+    from drivecycle_gen.web import _config_payload, serialize_schedule_for_ui
+
+    # 1. Offline curated station lookup near Silverthorne I-70 and Kalamazoo I-94
+    finder = StationFinder(cache_dir=tmp_path / "cache", use_overpass=False)
+    st_co = finder.find_nearest(39.630, -106.072, kind="ev_dc_fast", max_radius_km=10.0)
+    assert st_co is not None and st_co.power_kw >= 150.0 and st_co.source == "curated"
+
+    st_fuel = finder.find_nearest(39.589, -106.098, kind="fuel", max_radius_km=10.0)
+    assert st_fuel is not None and st_fuel.station_type in ("fuel", "combo")
+
+    # 2. Automatic corridor stop planning on a 360 km Great Lakes I-94 route
+    segs = [
+        RouteSegment(
+            length_m=60_000.0,
+            speed_limit_mps=31.3,
+            highway_type="motorway",
+            start_lat=42.33 - k * 0.06,
+            start_lon=-83.05 - k * 0.72,
+            end_lat=42.33 - (k + 1) * 0.06,
+            end_lon=-83.05 - (k + 1) * 0.72,
+        )
+        for k in range(6)
+    ]
+    long_route = Route(
+        origin_id="detroit_downtown",
+        destination_id="chicago_loop",
+        region="great_lakes_corridor",
+        provider="test",
+        total_distance_m=360_000.0,
+        estimated_duration_s=12_000.0,
+        segments=segs,
+    )
+    planned = finder.plan_corridor_stops(long_route, stop_interval_km=160.0, kind="both", max_detour_km=35.0)
+    assert len(planned) >= 1
+    assert all(st.station_type in ("combo", "ev_dc_fast", "fuel") for st in planned)
+
+    # 3. Verify Web Studio config and schedule serialization payload
+    cfg = _config_payload()
+    assert "colorado_i70_corridor" in cfg["regions"]
+    assert "snow" in cfg["conditions"]
+
+    G = _build_synthetic_detroit_graph()
+    provider = OSMnxRouteProvider(graph=G)
+    sched = generate_schedule(METRO_DETROIT_NORTH, provider, persona="nightly_commuter", days=1, dt_s=0.2, seed=5)
+    ui_payload = serialize_schedule_for_ui(sched, title="Test Trip")
+    assert ui_payload["summary"]["distance_km"] > 5.0
+    assert len(ui_payload["prof"]["speed_kph"]) >= 20
+    assert len(ui_payload["segs"]) >= 1

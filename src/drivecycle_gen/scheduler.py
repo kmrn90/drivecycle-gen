@@ -20,10 +20,13 @@ from drivecycle_gen.models import (
     RegionSpec,
     ScheduleManifest,
     SoakEventRecord,
+    StationRecord,
     TripEventRecord,
+    WeatherCondition,
 )
 from drivecycle_gen.personas import PERSONAS, PersonaSpec, get_persona
 from drivecycle_gen.routing import RouteProvider
+from drivecycle_gen.stations import StationFinder, StationKind
 from drivecycle_gen.weather import TemperatureModel, get_temperature_model
 
 
@@ -136,8 +139,11 @@ def generate_schedule(
     start_date: datetime | None = None,
     season: str | None = None,
     weather: str | None = None,
+    weather_condition: WeatherCondition | str = "dry",
     temp_model: TemperatureModel | None = None,
     driving_style_override: DrivingStyle | str | None = None,
+    snap_stations: bool = True,
+    use_overpass: bool = False,
     dt_s: float = 0.05,
     grade_unit: Literal["percent", "fraction"] = "percent",
     seed: int = 42,
@@ -163,6 +169,7 @@ def generate_schedule(
         )
 
     rng = np.random.default_rng(seed)
+    station_finder = StationFinder(cache_dir=cache_dir, use_overpass=use_overpass) if snap_stations else None
 
     resolved_override: DrivingStyle | None = None
     if isinstance(driving_style_override, DrivingStyle):
@@ -248,6 +255,7 @@ def generate_schedule(
                 dt_out_s=dt_s,
                 rng=rng,
                 bottlenecks=region.bottlenecks,
+                weather_condition=weather_condition,
             )
             violations = cycle.validate()
             if violations:
@@ -278,6 +286,9 @@ def generate_schedule(
                         "congestion_mean": cycle.metadata["congestion_mean"],
                         "congestion_max": cycle.metadata["congestion_max"],
                         "idm_active_share": cycle.metadata["idm_active_share"],
+                        "weather_condition": cycle.metadata["weather_condition"],
+                        "road_friction_mu": cycle.metadata["road_friction_mu"],
+                        "cold_soak_active": cycle.metadata["cold_soak_active"],
                         "in_habit_shift": bool(day_ctx["in_shift"]),
                     },
                 )
@@ -292,6 +303,30 @@ def generate_schedule(
                 refuel_dur_s = float(rng.uniform(360.0, 600.0))
                 refuel_end = cur_time + timedelta(seconds=refuel_dur_s)
                 dest_loc = region.anchors[cur_loc_id]
+                snapped_st = (
+                    station_finder.find_nearest(dest_loc.lat, dest_loc.lon, kind="fuel", max_radius_km=12.0)
+                    if station_finder is not None
+                    else None
+                )
+                stop_gt: dict[str, object] = {
+                    "location_id": cur_loc_id,
+                    "location_type": "service_station",
+                    "purpose": "refuel_stop",
+                    "distance_since_last_refuel_km": round(dist_since_refuel_km, 1),
+                }
+                if snapped_st is not None:
+                    stop_gt.update(
+                        {
+                            "station_id": snapped_st.id,
+                            "station_name": snapped_st.name,
+                            "station_brand": snapped_st.brand,
+                            "station_type": snapped_st.station_type,
+                            "station_lat": snapped_st.lat,
+                            "station_lon": snapped_st.lon,
+                            "station_source": snapped_st.source,
+                            "station_detour_km": snapped_st.detour_km,
+                        }
+                    )
                 events.append(
                     SoakEventRecord(
                         event_index=event_idx,
@@ -305,12 +340,7 @@ def generate_schedule(
                         refueled=True,
                         ambient_temp_start_c=temp_model.temperature_at(cur_time, lat=dest_loc.lat),
                         ambient_temp_end_c=temp_model.temperature_at(refuel_end, lat=dest_loc.lat),
-                        ground_truth={
-                            "location_id": cur_loc_id,
-                            "location_type": "service_station",
-                            "purpose": "refuel_stop",
-                            "distance_since_last_refuel_km": round(dist_since_refuel_km, 1),
-                        },
+                        ground_truth=stop_gt,
                     )
                 )
                 event_idx += 1
@@ -367,6 +397,7 @@ def generate_schedule(
             "home_id": persona.home_id,
             "work_id": persona.work_id,
             "weather": getattr(temp_model, "name", "custom"),
+            "weather_condition": weather_condition.name if isinstance(weather_condition, WeatherCondition) else weather_condition,
             "driving_style_override": resolved_override.name if resolved_override else None,
         },
     )
@@ -405,18 +436,22 @@ def generate_road_trip(
     start_time: datetime | None = None,
     style: DrivingStyle | str = "moderate",
     weather: str = "climatology",
+    weather_condition: WeatherCondition | str = "dry",
     temp_model: TemperatureModel | None = None,
     stop_dwell_min: float = 25.0,
     plug_at_stops: bool = True,
     refuel_at_stops: bool = False,
     default_stop_charger_kw: float = 150.0,
     grade_load_factor: float = 1.0,
+    auto_stop_interval_km: float | None = None,
+    snap_stops: bool = False,
+    use_overpass: bool = True,
     dt_s: float = 0.05,
     grade_unit: Literal["percent", "fraction"] = "percent",
     seed: int = 42,
     cache_dir: str = "cache",
 ) -> GeneratedSchedule:
-    """Generate a chronological multi-leg interstate road trip with mid-trip rest/charging/refueling stops."""
+    """Generate a chronological multi-leg interstate road trip with real-world station stops."""
     if len(waypoints) < 2:
         raise ValueError("generate_road_trip requires at least 2 waypoints (origin and destination)")
 
@@ -428,6 +463,43 @@ def generate_road_trip(
         style_obj = style
     else:
         style_obj = sample_driver_style(rng) if style == "sample" else get_driving_style(style)
+
+    # Optionally discover or snap intermediate stops to real-world gas stations / DC fast chargers
+    station_by_wp_id: dict[str, StationRecord] = {}
+    stop_kind: StationKind = (
+        "both"
+        if (plug_at_stops and refuel_at_stops)
+        else ("ev_dc_fast" if plug_at_stops else ("fuel" if refuel_at_stops else "any"))
+    )
+    resolved_waypoints = list(waypoints)
+    if (auto_stop_interval_km and auto_stop_interval_km > 0.0 and len(resolved_waypoints) == 2) or (
+        snap_stops and len(resolved_waypoints) > 2
+    ):
+        finder = StationFinder(cache_dir=cache_dir, use_overpass=use_overpass)
+        if auto_stop_interval_km and auto_stop_interval_km > 0.0 and len(resolved_waypoints) == 2:
+            base_route = route_provider.route(resolved_waypoints[0], resolved_waypoints[-1], region, rng=rng)
+            discovered = finder.plan_corridor_stops(
+                base_route,
+                stop_interval_km=auto_stop_interval_km,
+                kind=stop_kind,
+            )
+            if discovered:
+                mid_pts: list[GeoPoint] = []
+                for st in discovered:
+                    gp = st.to_geopoint()
+                    station_by_wp_id[gp.id] = st
+                    mid_pts.append(gp)
+                resolved_waypoints = [resolved_waypoints[0], *mid_pts, resolved_waypoints[-1]]
+        elif snap_stops and len(resolved_waypoints) > 2:
+            snapped_mid: list[GeoPoint] = []
+            for wp in resolved_waypoints[1:-1]:
+                gp, st = finder.snap_waypoint(wp, kind=stop_kind, max_radius_km=15.0)
+                if st is not None:
+                    station_by_wp_id[gp.id] = st
+                snapped_mid.append(gp)
+            resolved_waypoints = [resolved_waypoints[0], *snapped_mid, resolved_waypoints[-1]]
+
+    waypoints = resolved_waypoints
 
     if temp_model is None:
         mid_lat = sum(p.lat for p in waypoints) / len(waypoints)
@@ -460,6 +532,7 @@ def generate_road_trip(
             rng=rng,
             bottlenecks=region.bottlenecks,
             grade_load_factor=grade_load_factor,
+            weather_condition=weather_condition,
         )
         violations = cycle.validate()
         if violations:
@@ -489,6 +562,9 @@ def generate_road_trip(
                     "driving_tier": style_obj.tier,
                     "aggressiveness_z": style_obj.aggressiveness_z,
                     "grade_load_factor": grade_load_factor,
+                    "weather_condition": cycle.metadata["weather_condition"],
+                    "road_friction_mu": cycle.metadata["road_friction_mu"],
+                    "cold_soak_active": cycle.metadata["cold_soak_active"],
                     "elev_min_m": cycle.metadata["elev_min_m"],
                     "elev_max_m": cycle.metadata["elev_max_m"],
                     "elevation_gain_m": cycle.metadata["elevation_gain_m"],
@@ -507,7 +583,12 @@ def generate_road_trip(
         if leg_idx < len(waypoints) - 1 and stop_dwell_min > 0.0:
             dwell_s = max(300.0, float(rng.normal(stop_dwell_min, min(4.0, stop_dwell_min * 0.15))) * 60.0)
             soak_end = cur_time + timedelta(seconds=dwell_s)
-            charger_kw = dest_pt.charger_kw if dest_pt.charger_kw > 0.0 else default_stop_charger_kw
+            snapped = station_by_wp_id.get(dest_pt.id)
+            charger_kw = (
+                snapped.power_kw
+                if (snapped is not None and snapped.power_kw > 0.0)
+                else (dest_pt.charger_kw if dest_pt.charger_kw > 0.0 else default_stop_charger_kw)
+            )
             plugged = bool(plug_at_stops and charger_kw > 0.0)
             if plugged and refuel_at_stops:
                 stop_type: Literal["park", "charge", "refuel", "charge_and_refuel"] = "charge_and_refuel"
@@ -517,6 +598,26 @@ def generate_road_trip(
                 stop_type = "refuel"
             else:
                 stop_type = "park"
+            stop_gt: dict[str, object] = {
+                "location_id": dest_pt.id,
+                "location_name": dest_pt.name,
+                "location_type": dest_pt.location_type,
+                "lat": dest_pt.lat,
+                "lon": dest_pt.lon,
+                "purpose": "road_trip_stop",
+            }
+            if snapped is not None:
+                stop_gt.update(
+                    {
+                        "station_id": snapped.id,
+                        "station_name": snapped.name,
+                        "station_brand": snapped.brand,
+                        "station_type": snapped.station_type,
+                        "station_plugs": snapped.plugs,
+                        "station_source": snapped.source,
+                        "station_detour_km": snapped.detour_km,
+                    }
+                )
             events.append(
                 SoakEventRecord(
                     event_index=event_idx,
@@ -530,11 +631,7 @@ def generate_road_trip(
                     refueled=bool(refuel_at_stops),
                     ambient_temp_start_c=temp_model.temperature_at(cur_time, lat=dest_pt.lat),
                     ambient_temp_end_c=temp_model.temperature_at(soak_end, lat=dest_pt.lat),
-                    ground_truth={
-                        "location_id": dest_pt.id,
-                        "location_type": dest_pt.location_type,
-                        "purpose": "road_trip_stop",
-                    },
+                    ground_truth=stop_gt,
                 )
             )
             event_idx += 1
@@ -552,8 +649,10 @@ def generate_road_trip(
         ground_truth={
             "mode": "road_trip",
             "waypoints": [p.id for p in waypoints],
+            "snapped_stations": [st.model_dump() for st in station_by_wp_id.values()],
             "route_provider": route_provider.provider_name,
             "weather": getattr(temp_model, "name", weather),
+            "weather_condition": weather_condition.name if isinstance(weather_condition, WeatherCondition) else weather_condition,
             "driving_style": style_obj.name,
             "grade_load_factor": grade_load_factor,
         },
@@ -581,6 +680,7 @@ def generate_fleet(
     personas: list[str] | None = None,
     start_date: datetime | None = None,
     weather: str | None = None,
+    weather_condition: WeatherCondition | str = "dry",
     dt_s: float = 0.05,
     grade_unit: Literal["percent", "fraction"] = "percent",
     seed: int = 42,
@@ -616,6 +716,7 @@ def generate_fleet(
             days=days,
             start_date=start_date,
             weather=weather,
+            weather_condition=weather_condition,
             driving_style_override=style_obj,
             dt_s=dt_s,
             grade_unit=grade_unit,
@@ -664,6 +765,7 @@ def generate_fleet(
         "n_drivers": n_drivers,
         "route_provider": route_provider.provider_name,
         "weather": weather or "climatology",
+        "weather_condition": weather_condition.name if isinstance(weather_condition, WeatherCondition) else weather_condition,
         "tier_counts": tier_counts,
         "summary": {
             "total_trips": total_trips,

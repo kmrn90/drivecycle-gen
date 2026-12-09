@@ -151,6 +151,49 @@ class TrafficProfile(BaseModel):
     congestion_min_speed_mps: float = 6.0
 
 
+class WeatherCondition(BaseModel):
+    """Road-surface weather, tire-road friction, visibility speed, and traffic impact parameters."""
+
+    name: str
+    road_friction_mu: float = Field(default=0.85, gt=0.05, le=1.2)
+    highway_speed_factor: float = Field(default=1.0, gt=0.3, le=1.05)
+    arterial_speed_factor: float = Field(default=1.0, gt=0.3, le=1.05)
+    accel_scale: float = Field(default=1.0, gt=0.2, le=1.05)
+    decel_scale: float = Field(default=1.0, gt=0.2, le=1.05)
+    lat_accel_scale: float = Field(default=1.0, gt=0.2, le=1.05)
+    headway_mult: float = Field(default=1.0, ge=1.0, le=2.5)
+    congestion_boost: float = Field(default=0.0, ge=0.0, le=0.6)
+    signal_dwell_mult: float = Field(default=1.0, ge=1.0, le=1.8)
+    passing_burst_scale: float = Field(default=1.0, ge=0.0, le=1.0)
+    grade_traction_penalty_mps_per_pct: float = Field(default=0.0, ge=0.0, le=3.0)
+
+
+class StationRecord(BaseModel):
+    """A real-world refueling or EV charging station discovered along a route or corridor."""
+
+    id: str
+    name: str
+    brand: str = ""
+    station_type: Literal["fuel", "ev_dc_fast", "ev_l2", "combo"] = "fuel"
+    lat: float
+    lon: float
+    power_kw: float = 0.0
+    plugs: list[str] = Field(default_factory=list)
+    source: Literal["overpass", "curated"] = "curated"
+    detour_km: float = 0.0
+
+    def to_geopoint(self) -> GeoPoint:
+        """Convert this station into a routable GeoPoint waypoint."""
+        return GeoPoint(
+            id=self.id,
+            name=self.name,
+            lat=self.lat,
+            lon=self.lon,
+            location_type="charger" if self.station_type in ("ev_dc_fast", "ev_l2", "combo") else "highway_dest",
+            charger_kw=self.power_kw,
+        )
+
+
 @dataclass
 class DriveCycle:
     """Aligned drive-cycle time series ready for simulation and analysis."""

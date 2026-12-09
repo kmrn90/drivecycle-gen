@@ -15,12 +15,14 @@ Generates physically consistent `vel(t)`, `accel(t)`, `grade(t)`, and `ambient_t
    - Grounded in empirical U.S. field studies (**NHTSA National Traffic Speeds Survey III**, **SHRP2 Naturalistic Driving Study**, and **MDOT/MSU freeway speed evaluations**) rather than legacy chassis-dyno test cycles.
    - Uses **road-class additive speed offsets** (freeway, major arterial, local), freeway passing bursts, and continuous latent driver sampling across a **25% Calm / 55% Moderate / 20% Aggressive** population mix.
    - Combines **directional spatial bottlenecks** (interchanges, merges, dense corridors with smooth weekday AM/PM and weekend curves) with a **virtual lead-vehicle IDM car-following** stream for realistic stop-and-go accordion waves while keeping uncongested stretches fast.
-3. **Date-Driven Ambient Weather & Multi-Day Scheduler (`weather.py`, `personas.py`, `scheduler.py`):**
-   - Automatically maps any calendar date and time of day to Detroit NOAA monthly climatology normals (plus diurnal swing, multi-day synoptic fronts, and elevation lapse rate), with optional historical hourly lookup via Open-Meteo (`--weather open-meteo`).
-   - Builds deterministic multi-day / multi-week timelines of trips and parked/charging soaks (`nightly_commuter`, `non_plugger`, `workplace_plugger`, `commuter_with_road_trip`, `habit_shift`).
-4. **Exporters, Offline Map Viewer & CLI (`export.py`, `map_view.py`, `cli.py`):**
+3. **Weather, Road-Surface Friction, Seasonal Traffic & Real-World Stations (`weather.py`, `traffic.py`, `stations.py`, `scheduler.py`):**
+   - Date-driven NOAA monthly climatology (Metro Detroit & Mile-High Denver normals), elevation lapse rate, sub-freezing cold-soak warm-up moderation, and optional historical hourly lookup via Open-Meteo (`--weather open-meteo`).
+   - Empirical road-surface weather & friction conditions (`dry μ=0.85`, `rain μ=0.62`, `heavy_rain μ=0.48`, `snow μ=0.32`, `ice μ=0.18`, or temperature-aware `auto`) bounding acceleration, braking, cornering, speed, IDM headway, and steep-grade traction — plus seasonal weekend ski/vacation corridor surges.
+   - Real-world charging & refueling station snapping (`StationFinder` querying OSM Overpass with local caching + curated corridor plazas) for automatic mid-trip road-trip stops (`--auto-stops-km`, `--snap-stops`) and multi-day fleet refueling stops.
+4. **Interactive Web Studio, GitHub Pages Demo, Exporters & CLI (`web.py`, `docs/index.html`, `export.py`, `map_view.py`, `cli.py`):**
+   - Launch `drivecycle-gen ui` locally for a zero-dependency interactive web studio to configure settings, run single trips, road trips with station snapping, and multi-day fleets, visualize live traffic/elevation telemetry, and export CSV/JSON.
+   - Automatically deploys to **GitHub Pages** (`docs/index.html` + `.github/workflows/pages.yml`) as an interactive static demo with client-side weather/friction/load/style physics re-synthesis and live CLI command generation.
    - Exports NumPy `.npz`, MATLAB `.mat`, per-trip route/traffic telemetry `*_geo.json`, and `schedule.json` manifests with built-in kinematic validation and summary metrics.
-   - Generates a zero-dependency offline HTML traffic map viewer with pan/zoom, road-segment traffic colors, and animated playback.
 
 ## Quickstart
 
@@ -30,32 +32,29 @@ uv venv ~/.venvs/drivecycle-gen --python 3.12
 source ~/.venvs/drivecycle-gen/bin/activate
 uv pip install -e ".[dev]"
 
-# 2. Cache the Metro Detroit -> Troy -> Auburn Hills map once (requires internet)
+# 2. Launch the interactive DriveCycle Studio web UI
+drivecycle-gen ui
+
+# 3. Cache the Metro Detroit -> Troy -> Auburn Hills map once (requires internet)
 drivecycle-gen fetch-map --region metro_detroit_north
 
-# 3. Generate a single point-to-point trip (anchor IDs or 'lat,lon', any date/time, optional map)
+# 4. Generate a single trip with weather friction & cold-soak modeling
 drivecycle-gen trip \
   --from 42.5048,-83.1642 --to 42.6685,-83.2285 \
-  --datetime 2026-01-15T07:45 --style aggressive --map \
-  --out outputs/jan_commute
+  --datetime 2026-01-15T07:45 --style aggressive --condition snow --map \
+  --out outputs/jan_snow_commute
 
-# 4. Generate an Ike Gauntlet climb/descent or interstate road trip via Valhalla (with real DEM + tunnel correction)
+# 5. Generate an Ike Gauntlet or Denver -> Vail road trip with automatic real-world station snapping
 drivecycle-gen road-trip \
-  --from silverthorne_base --stops eisenhower_tunnel_east --to silverthorne_base \
-  --region colorado_i70_corridor --datetime 2026-07-15T11:00 \
-  --style moderate --load-factor 1.8 --stop-min 5 --no-plug --map \
-  --out outputs/ike_gauntlet
+  --from denver_downtown --to vail_village --region colorado_i70_corridor \
+  --auto-stops-km 95 --refuel-stops --datetime 2026-01-24T07:30 \
+  --style moderate --condition snow --load-factor 1.5 --map \
+  --out outputs/denver_vail_winter
 
-# 5. Generate a multi-driver customer fleet (25/55/20% behavior mix + charging & refueling stops)
-drivecycle-gen fleet --region metro_detroit_north --drivers 10 --days 7 --out outputs/fleet_10x7d
+# 6. Generate a multi-driver customer fleet (25/55/20% behavior mix + charging & refueling stops)
+drivecycle-gen fleet --region colorado_i70_corridor --router valhalla --drivers 10 --days 7 --condition auto --out outputs/fleet_10x7d
 
-# 6. Generate a single-driver 7-day commuter schedule
-drivecycle-gen generate --region metro_detroit_north --persona nightly_commuter --days 7 --out outputs/nightly_7d
-
-# 7. Build an offline interactive traffic map viewer HTML
-drivecycle-gen map-view outputs/nightly_7d --cache-dir cache
-
-# 8. Run tests
+# 7. Run tests
 pytest
 ```
 

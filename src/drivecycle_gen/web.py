@@ -1,0 +1,573 @@
+"""Lightweight zero-dependency local web server & API for DriveCycle Studio.
+
+Launch via `drivecycle-gen ui` (or `python -m drivecycle_gen.web`). Serves the same
+frontend (`docs/index.html`) that can also be deployed statically to GitHub Pages,
+automatically upgrading it from static demo mode to live local Python simulation mode.
+"""
+
+from __future__ import annotations
+
+import json
+import mimetypes
+import threading
+import webbrowser
+from datetime import datetime
+from http import HTTPStatus
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import Any
+from urllib.parse import parse_qs, urlparse
+
+import numpy as np
+
+from drivecycle_gen.elevation import MetroDetroitTerrainProvider
+from drivecycle_gen.kinematics import DRIVING_STYLES, TRAFFIC_PROFILES, get_driving_style, sample_driver_style, synthesize_drive_cycle
+from drivecycle_gen.models import DriveCycle, GeoPoint, SoakEventRecord, TripEventRecord
+from drivecycle_gen.personas import PERSONAS
+from drivecycle_gen.regions import REGIONS, get_region
+from drivecycle_gen.routing import OSMnxRouteProvider, RouteProvider, ValhallaRouteProvider
+from drivecycle_gen.scheduler import GeneratedSchedule, generate_fleet, generate_road_trip
+from drivecycle_gen.stations import CURATED_STATIONS, StationFinder
+from drivecycle_gen.weather import SEASON_PRESETS, WEATHER_CONDITIONS, get_temperature_model
+
+_MAX_PROFILE_POINTS = 220
+
+
+def _locate_docs_dir() -> Path:
+    """Locate the `docs/` directory containing `index.html` and `demo_data.json`."""
+    here = Path(__file__).resolve()
+    candidates = [
+        here.parents[2] / "docs",
+        Path.cwd() / "docs",
+    ]
+    for cand in candidates:
+        if (cand / "index.html").exists():
+            return cand
+    return candidates[0]
+
+
+def _traffic_color_idx(ratio: float) -> int:
+    if ratio >= 0.78:
+        return 0
+    if ratio >= 0.55:
+        return 1
+    if ratio >= 0.35:
+        return 2
+    return 3
+
+
+def serialize_schedule_for_ui(
+    sched: GeneratedSchedule,
+    title: str,
+    cli_command: str = "",
+) -> dict[str, Any]:
+    """Pack a single-trip or multi-leg GeneratedSchedule into a compact JSON payload for the Studio UI."""
+    trips = [e for e in sched.manifest.events if isinstance(e, TripEventRecord)]
+    soaks = [e for e in sched.manifest.events if isinstance(e, SoakEventRecord)]
+    region = REGIONS.get(sched.manifest.region)
+
+    segs_out: list[list[Any]] = []
+    dist_all: list[float] = []
+    time_all: list[float] = []
+    spd_all: list[float] = []
+    elev_all: list[float] = []
+    grade_all: list[float] = []
+    temp_all: list[float] = []
+    lat_all: list[float] = []
+    lon_all: list[float] = []
+    sl_all: list[float] = []
+    stops_out: list[dict[str, Any]] = []
+
+    cum_dist_km = 0.0
+    cum_time_s = 0.0
+    leg_records: list[dict[str, Any]] = []
+
+    n_legs = max(1, len(trips))
+    pts_per_leg = max(45, _MAX_PROFILE_POINTS // n_legs)
+
+    soak_iter = iter(soaks)
+    for leg_idx, trip_rec in enumerate(trips):
+        cyc: DriveCycle = sched.cycles[trip_rec.trip_id]
+        m = trip_rec.summary_metrics
+        gt = trip_rec.ground_truth
+
+        # Merge adjacent same-color road segments for compact map rendering
+        for seg in cyc.route_segments_summary:
+            c_idx = _traffic_color_idx(float(seg.get("traffic_ratio", 1.0)))
+            coords = seg.get("coords") or []
+            if len(coords) < 2:
+                continue
+            flat: list[float] = []
+            for pt in coords:
+                flat.extend([round(float(pt[0]), 5), round(float(pt[1]), 5)])
+            if segs_out and segs_out[-1][1] == c_idx and len(segs_out[-1][0]) < 28:
+                prev = segs_out[-1][0]
+                if prev[-2] == flat[0] and prev[-1] == flat[1]:
+                    prev.extend(flat[2:])
+                else:
+                    segs_out.append([flat, c_idx])
+            else:
+                segs_out.append([flat, c_idx])
+
+        # Integrate distance & elevation cleanly along the cycle
+        dt_arr = np.diff(cyc.time_s, prepend=cyc.time_s[0])
+        s_m = np.cumsum(cyc.vel_mps * dt_arr)
+        elev_start = float(cyc.metadata.get("elev_min_m", 200.0))
+        # Reconstruct smooth elevation trajectory from grade & speed (anchored to metadata elev_min/max)
+        de = cyc.vel_mps * dt_arr * (cyc.grade_pct / 100.0)
+        elev_rel = np.cumsum(de)
+        e_min_meta = float(cyc.metadata.get("elev_min_m", 0.0))
+        e_max_meta = float(cyc.metadata.get("elev_max_m", 0.0))
+        if e_max_meta > e_min_meta + 1.0:
+            elev_arr = elev_rel - float(np.min(elev_rel)) + e_min_meta
+        else:
+            elev_arr = np.full_like(cyc.time_s, elev_start)
+
+        idx_sample = np.linspace(0, len(cyc.time_s) - 1, min(pts_per_leg, len(cyc.time_s))).astype(int)
+        for k in idx_sample:
+            dist_all.append(round(cum_dist_km + float(s_m[k]) / 1000.0, 2))
+            time_all.append(round(cum_time_s + float(cyc.time_s[k]), 1))
+            spd_all.append(round(float(cyc.vel_mps[k] * 3.6), 1))
+            elev_all.append(round(float(elev_arr[k]), 1))
+            grade_all.append(round(float(cyc.grade_pct[k]), 2))
+            temp_all.append(round(float(cyc.ambient_temp_c[k]), 1))
+            lat_all.append(round(float(cyc.lat[k]), 5) if cyc.lat is not None else 0.0)
+            lon_all.append(round(float(cyc.lon[k]), 5) if cyc.lon is not None else 0.0)
+            sl_all.append(round(float(cyc.speed_limit_mps[k] * 3.6), 1) if cyc.speed_limit_mps is not None else 90.0)
+
+        leg_records.append(
+            {
+                "trip_id": trip_rec.trip_id,
+                "origin_id": gt.get("origin_id", ""),
+                "destination_id": gt.get("destination_id", ""),
+                "distance_km": m["distance_km"],
+                "duration_min": round(m["duration_s"] / 60.0, 1),
+                "mean_speed_kph": m["mean_speed_kph"],
+                "max_speed_kph": m["max_speed_kph"],
+                "grade_min_pct": m["grade_min_pct"],
+                "grade_max_pct": m["grade_max_pct"],
+                "amb_temp_mean_c": m["amb_temp_mean_c"],
+                "weather_condition": cyc.metadata.get("weather_condition", "dry"),
+                "road_friction_mu": cyc.metadata.get("road_friction_mu", 0.85),
+                "idm_active_share": cyc.metadata.get("idm_active_share", 0.0),
+                "elevation_gain_m": cyc.metadata.get("elevation_gain_m", 0.0),
+                "elev_max_m": cyc.metadata.get("elev_max_m", 0.0),
+            }
+        )
+
+        cum_dist_km += m["distance_km"]
+        cum_time_s += m["duration_s"]
+
+        if leg_idx < len(trips) - 1:
+            sk = next(soak_iter, None)
+            if sk is not None:
+                sgt = sk.ground_truth
+                s_lat = float(sgt.get("lat") or sgt.get("station_lat") or (lat_all[-1] if lat_all else 0.0))
+                s_lon = float(sgt.get("lon") or sgt.get("station_lon") or (lon_all[-1] if lon_all else 0.0))
+                stops_out.append(
+                    {
+                        "dist_km": round(cum_dist_km, 2),
+                        "stop_type": sk.stop_type,
+                        "duration_min": round(sk.duration_s / 60.0, 1),
+                        "charger_kw": sk.charger_kw,
+                        "plugged_in": sk.plugged_in,
+                        "refueled": sk.refueled,
+                        "lat": round(s_lat, 5),
+                        "lon": round(s_lon, 5),
+                        "name": str(sgt.get("station_name") or sgt.get("location_name") or sgt.get("location_id") or "Stop"),
+                        "brand": str(sgt.get("station_brand") or ""),
+                        "plugs": list(sgt.get("station_plugs") or []),
+                        "source": str(sgt.get("station_source") or "anchor"),
+                        "detour_km": float(sgt.get("station_detour_km") or 0.0),
+                    }
+                )
+                cum_time_s += sk.duration_s
+
+    total_km = round(sum(t.distance_km for t in trips), 2)
+    total_drive_s = sum(t.duration_s for t in trips)
+    total_stop_s = sum(s.duration_s for s in soaks)
+    first_cyc = sched.cycles[trips[0].trip_id] if trips else None
+    summary = {
+        "distance_km": total_km,
+        "drive_min": round(total_drive_s / 60.0, 1),
+        "stop_min": round(total_stop_s / 60.0, 1),
+        "mean_speed_kph": round((total_km / (total_drive_s / 3600.0)) if total_drive_s > 0 else 0.0, 1),
+        "max_speed_kph": round(max((t.summary_metrics["max_speed_kph"] for t in trips), default=0.0), 1),
+        "stop_count": int(sum(t.summary_metrics["stop_count"] for t in trips)),
+        "elev_min_m": round(min(elev_all), 0) if elev_all else 0.0,
+        "elev_max_m": round(max(elev_all), 0) if elev_all else 0.0,
+        "elevation_gain_m": round(sum(float(sched.cycles[t.trip_id].metadata.get("elevation_gain_m", 0.0)) for t in trips), 0),
+        "grade_min_pct": round(min((t.summary_metrics["grade_min_pct"] for t in trips), default=0.0), 1),
+        "grade_max_pct": round(max((t.summary_metrics["grade_max_pct"] for t in trips), default=0.0), 1),
+        "amb_temp_mean_c": round(float(np.mean(temp_all)), 1) if temp_all else 15.0,
+        "weather_condition": first_cyc.metadata.get("weather_condition", "dry") if first_cyc else "dry",
+        "road_friction_mu": first_cyc.metadata.get("road_friction_mu", 0.85) if first_cyc else 0.85,
+        "cold_soak_active": bool(first_cyc.metadata.get("cold_soak_active", False)) if first_cyc else False,
+        "idm_active_share": round(float(np.mean([sched.cycles[t.trip_id].metadata.get("idm_active_share", 0.0) for t in trips])), 3) if trips else 0.0,
+        "driving_style": first_cyc.metadata.get("driving_style", "moderate") if first_cyc else "moderate",
+        "grade_load_factor": first_cyc.metadata.get("grade_load_factor", 1.0) if first_cyc else 1.0,
+        "a_rms_mps2": round(float(np.mean([t.summary_metrics["a_rms_mps2"] for t in trips])), 3) if trips else 0.0,
+    }
+
+    anchors_in_region = []
+    if region is not None:
+        for a in region.anchors.values():
+            anchors_in_region.append({"id": a.id, "name": a.name, "lat": a.lat, "lon": a.lon, "type": a.location_type})
+
+    return {
+        "title": title,
+        "region": sched.manifest.region,
+        "mode": sched.manifest.ground_truth.get("mode", "trip"),
+        "cli_command": cli_command,
+        "summary": summary,
+        "legs": leg_records,
+        "stops": stops_out,
+        "anchors": anchors_in_region,
+        "segs": segs_out,
+        "prof": {
+            "dist_km": dist_all,
+            "time_s": time_all,
+            "speed_kph": spd_all,
+            "elev_m": elev_all,
+            "grade_pct": grade_all,
+            "temp_c": temp_all,
+            "lat": lat_all,
+            "lon": lon_all,
+            "speed_limit_kph": sl_all,
+        },
+    }
+
+
+def _config_payload() -> dict[str, Any]:
+    regions_out: dict[str, Any] = {}
+    for name, reg in REGIONS.items():
+        regions_out[name] = {
+            "name": reg.name,
+            "display_name": reg.display_name,
+            "reference_elevation_m": reg.reference_elevation_m,
+            "anchors": [
+                {
+                    "id": a.id,
+                    "name": a.name,
+                    "lat": a.lat,
+                    "lon": a.lon,
+                    "location_type": a.location_type,
+                    "charger_kw": a.charger_kw,
+                }
+                for a in reg.anchors.values()
+            ],
+            "bottlenecks": [
+                {"id": b.id, "name": b.name, "lat": b.lat, "lon": b.lon, "radius_m": b.radius_m}
+                for b in reg.bottlenecks
+            ],
+        }
+    return {
+        "regions": regions_out,
+        "styles": list(DRIVING_STYLES.keys()) + ["sample"],
+        "traffic_profiles": ["auto", *sorted(TRAFFIC_PROFILES.keys())],
+        "weather_modes": ["climatology", *sorted(SEASON_PRESETS.keys())],
+        "conditions": {k: v.model_dump() for k, v in WEATHER_CONDITIONS.items()},
+        "personas": {k: {"name": v.name, "description": v.description} for k, v in PERSONAS.items()},
+        "curated_stations": [s.model_dump() for s in CURATED_STATIONS],
+    }
+
+
+class _StudioState:
+    def __init__(self, cache_dir: str = "cache") -> None:
+        self.cache_dir = cache_dir
+        self.docs_dir = _locate_docs_dir()
+        self._lock = threading.Lock()
+        self._providers: dict[str, RouteProvider] = {}
+
+    def get_provider(self, router: str) -> RouteProvider:
+        with self._lock:
+            if router not in self._providers:
+                if router == "valhalla":
+                    self._providers[router] = ValhallaRouteProvider(
+                        cache_dir=self.cache_dir,
+                        elevation_provider=MetroDetroitTerrainProvider(),
+                        use_valhalla_height=True,
+                    )
+                else:
+                    self._providers[router] = OSMnxRouteProvider(
+                        cache_dir=self.cache_dir,
+                        elevation_provider=MetroDetroitTerrainProvider(),
+                    )
+            return self._providers[router]
+
+
+def _make_handler(state: _StudioState) -> type[BaseHTTPRequestHandler]:
+    class StudioHandler(BaseHTTPRequestHandler):
+        def log_message(self, fmt: str, *args: Any) -> None:
+            return
+
+        def _send_json(self, obj: Any, status: int = 200) -> None:
+            raw = json.dumps(obj).encode("utf-8")
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(raw)))
+            self.send_header("Access-Control-Allow-Origin", "*")
+            self.end_headers()
+            self.wfile.write(raw)
+
+        def _send_file(self, path: Path) -> None:
+            if not path.exists() or not path.is_file():
+                self.send_error(HTTPStatus.NOT_FOUND, "File not found")
+                return
+            mime, _ = mimetypes.guess_type(str(path))
+            raw = path.read_bytes()
+            self.send_response(HTTPStatus.OK)
+            self.send_header("Content-Type", (mime or "application/octet-stream") + "; charset=utf-8")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+        def do_OPTIONS(self) -> None:
+            self.send_response(HTTPStatus.NO_CONTENT)
+            self.send_header("Access-Control-Allow-Origin", "*")
+            self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+            self.send_header("Access-Control-Allow-Headers", "Content-Type")
+            self.end_headers()
+
+        def do_GET(self) -> None:
+            parsed = urlparse(self.path)
+            if parsed.path == "/api/health":
+                self._send_json({"status": "ok", "mode": "live"})
+                return
+            if parsed.path == "/api/config":
+                self._send_json(_config_payload())
+                return
+            if parsed.path == "/api/stations":
+                qs = parse_qs(parsed.query)
+                lat = float(qs.get("lat", ["39.63"])[0])
+                lon = float(qs.get("lon", ["-106.07"])[0])
+                kind = str(qs.get("kind", ["any"])[0])
+                use_ov = qs.get("overpass", ["1"])[0] != "0"
+                finder = StationFinder(cache_dir=state.cache_dir, use_overpass=use_ov)
+                st = finder.find_nearest(lat, lon, kind=kind, max_radius_km=20.0)  # type: ignore[arg-type]
+                self._send_json({"station": st.model_dump() if st else None})
+                return
+            rel = "index.html" if parsed.path in ("/", "") else parsed.path.lstrip("/")
+            target = (state.docs_dir / rel).resolve()
+            if not str(target).startswith(str(state.docs_dir.resolve())):
+                self.send_error(HTTPStatus.FORBIDDEN)
+                return
+            self._send_file(target)
+
+        def do_POST(self) -> None:
+            parsed = urlparse(self.path)
+            length = int(self.headers.get("Content-Length", "0"))
+            body = json.loads(self.rfile.read(length).decode("utf-8")) if length > 0 else {}
+            try:
+                if parsed.path == "/api/run/trip":
+                    self._handle_run_trip(body)
+                elif parsed.path == "/api/run/road-trip":
+                    self._handle_run_road_trip(body)
+                elif parsed.path == "/api/run/fleet":
+                    self._handle_run_fleet(body)
+                else:
+                    self._send_json({"error": f"Unknown endpoint {parsed.path}"}, status=404)
+            except Exception as exc:
+                self._send_json({"error": str(exc)}, status=400)
+
+        def _handle_run_trip(self, body: dict[str, Any]) -> None:
+            region = get_region(str(body.get("region", "metro_detroit_north")))
+            orig = region.anchors[str(body["origin"])]
+            dest = region.anchors[str(body["destination"])]
+            dt = datetime.fromisoformat(str(body.get("datetime", "2026-04-06T07:45")))
+            style_name = str(body.get("style", "moderate"))
+            traffic_val = body.get("traffic")
+            if traffic_val in (None, "", "auto"):
+                traffic_val = None
+            weather_mode = str(body.get("weather", "climatology"))
+            condition = str(body.get("condition", "dry"))
+            load_factor = float(body.get("load_factor", 1.0))
+            router = str(body.get("router", "valhalla" if region.name != "metro_detroit_north" else "osmnx"))
+            seed = int(body.get("seed", 42))
+
+            rng = np.random.default_rng(seed)
+            style_obj = sample_driver_style(rng) if style_name == "sample" else get_driving_style(style_name)
+            temp_model = get_temperature_model(
+                mode=weather_mode,
+                reference_elevation_m=region.reference_elevation_m,
+                seed=seed,
+                lat=0.5 * (orig.lat + dest.lat),
+                lon=0.5 * (orig.lon + dest.lon),
+                cache_dir=state.cache_dir,
+            )
+            provider = state.get_provider(router)
+            route = provider.route(orig, dest, region, rng=rng)
+            cyc = synthesize_drive_cycle(
+                route=route,
+                trip_id="ui_trip",
+                start_time=dt,
+                style=style_obj,
+                traffic=traffic_val,
+                temp_model=temp_model,
+                dt_out_s=0.2,
+                rng=rng,
+                bottlenecks=region.bottlenecks,
+                grade_load_factor=load_factor,
+                weather_condition=condition,
+            )
+            m = cyc.summary_metrics()
+            from datetime import timedelta
+
+            from drivecycle_gen.models import ScheduleManifest
+
+            rec = TripEventRecord(
+                event_index=0,
+                day_index=0,
+                trip_id="ui_trip",
+                start_time=dt,
+                end_time=dt + timedelta(seconds=cyc.duration_s),
+                duration_s=round(cyc.duration_s, 2),
+                distance_km=m["distance_km"],
+                summary_metrics=m,
+                ground_truth={
+                    "origin_id": orig.id,
+                    "destination_id": dest.id,
+                    "driving_style": style_obj.name,
+                    "weather_condition": cyc.metadata["weather_condition"],
+                    "road_friction_mu": cyc.metadata["road_friction_mu"],
+                    "idm_active_share": cyc.metadata["idm_active_share"],
+                },
+            )
+            manifest = ScheduleManifest(
+                region=region.name,
+                seed=seed,
+                days=1,
+                start_time=dt,
+                dt_s=0.2,
+                events=[rec],
+                ground_truth={"mode": "trip"},
+            )
+            cmd = (
+                f"drivecycle-gen trip --region {region.name} --router {router} --from {orig.id} --to {dest.id} "
+                f"--datetime {dt.strftime('%Y-%m-%dT%H:%M')} --style {style_name} --weather {weather_mode} "
+                f"--condition {condition} --load-factor {load_factor:.1f} --seed {seed}"
+                + (f" --traffic {traffic_val}" if traffic_val else "")
+            )
+            payload = serialize_schedule_for_ui(
+                GeneratedSchedule(manifest=manifest, cycles={"ui_trip": cyc}),
+                title=f"{orig.name} → {dest.name}",
+                cli_command=cmd,
+            )
+            self._send_json(payload)
+
+        def _handle_run_road_trip(self, body: dict[str, Any]) -> None:
+            region = get_region(str(body.get("region", "colorado_i70_corridor")))
+            orig = region.anchors[str(body["origin"])]
+            dest = region.anchors[str(body["destination"])]
+            mid_ids = [s for s in (body.get("stops") or []) if s in region.anchors]
+            waypoints: list[GeoPoint] = [orig, *(region.anchors[s] for s in mid_ids), dest]
+            dt = datetime.fromisoformat(str(body.get("datetime", "2026-07-11T08:30")))
+            style_name = str(body.get("style", "moderate"))
+            weather_mode = str(body.get("weather", "climatology"))
+            condition = str(body.get("condition", "dry"))
+            load_factor = float(body.get("load_factor", 1.0))
+            stop_mode = str(body.get("stop_mode", "both"))
+            plug = stop_mode in ("charge", "both")
+            refuel = stop_mode in ("refuel", "both")
+            stop_dwell = float(body.get("stop_min", 22.0))
+            auto_km = body.get("auto_stops_km")
+            auto_km_f = float(auto_km) if auto_km not in (None, "", 0, "0") else None
+            snap_stops = bool(body.get("snap_stops", True))
+            use_overpass = bool(body.get("use_overpass", True))
+            seed = int(body.get("seed", 42))
+
+            provider = state.get_provider("valhalla")
+            sched = generate_road_trip(
+                waypoints=waypoints,
+                region=region,
+                route_provider=provider,
+                start_time=dt,
+                style=style_name,
+                weather=weather_mode,
+                weather_condition=condition,
+                stop_dwell_min=stop_dwell,
+                plug_at_stops=plug,
+                refuel_at_stops=refuel,
+                grade_load_factor=load_factor,
+                auto_stop_interval_km=auto_km_f,
+                snap_stops=snap_stops,
+                use_overpass=use_overpass,
+                dt_s=0.2,
+                seed=seed,
+                cache_dir=state.cache_dir,
+            )
+            cmd = (
+                f"drivecycle-gen road-trip --region {region.name} --router valhalla --from {orig.id} --to {dest.id} "
+                + (f"--stops {','.join(mid_ids)} " if mid_ids else "")
+                + (f"--auto-stops-km {auto_km_f:.0f} " if auto_km_f else "")
+                + ("--snap-stops " if snap_stops and mid_ids else "")
+                + ("--no-plug " if not plug else "")
+                + ("--refuel-stops " if refuel else "")
+                + f"--stop-min {stop_dwell:.0f} --datetime {dt.strftime('%Y-%m-%dT%H:%M')} "
+                f"--style {style_name} --weather {weather_mode} --condition {condition} "
+                f"--load-factor {load_factor:.1f} --seed {seed}"
+            )
+            payload = serialize_schedule_for_ui(
+                sched,
+                title=f"{orig.name} → {dest.name}",
+                cli_command=cmd,
+            )
+            self._send_json(payload)
+
+        def _handle_run_fleet(self, body: dict[str, Any]) -> None:
+            region = get_region(str(body.get("region", "colorado_i70_corridor")))
+            n_drivers = min(20, max(1, int(body.get("drivers", 6))))
+            days = min(14, max(1, int(body.get("days", 5))))
+            start_dt = datetime.fromisoformat(str(body.get("start_date", "2026-04-06")))
+            weather_mode = str(body.get("weather", "climatology"))
+            condition = str(body.get("condition", "auto"))
+            router = str(body.get("router", "valhalla" if region.name != "metro_detroit_north" else "osmnx"))
+            seed = int(body.get("seed", 42))
+
+            provider = state.get_provider(router)
+            fleet = generate_fleet(
+                region=region,
+                route_provider=provider,
+                n_drivers=n_drivers,
+                days=days,
+                start_date=start_dt,
+                weather=weather_mode,
+                weather_condition=condition,
+                dt_s=0.25,
+                seed=seed,
+                cache_dir=state.cache_dir,
+            )
+            cmd = (
+                f"drivecycle-gen fleet --region {region.name} --router {router} "
+                f"--drivers {n_drivers} --days {days} --start-date {start_dt.strftime('%Y-%m-%d')} "
+                f"--weather {weather_mode} --condition {condition} --seed {seed}"
+            )
+            self._send_json({"mode": "fleet", "cli_command": cmd, "fleet": fleet.fleet_manifest})
+
+    return StudioHandler
+
+
+def serve_ui(
+    host: str = "127.0.0.1",
+    port: int = 8765,
+    cache_dir: str = "cache",
+    open_browser: bool = True,
+) -> None:
+    """Start the local DriveCycle Studio HTTP server."""
+    state = _StudioState(cache_dir=cache_dir)
+    server = ThreadingHTTPServer((host, port), _make_handler(state))
+    url = f"http://{host}:{port}"
+    print(f"DriveCycle Studio running at {url} (serving {state.docs_dir})")
+    print("Press Ctrl+C to stop.")
+    if open_browser:
+        threading.Timer(0.6, lambda: webbrowser.open(url)).start()
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        print("\nShutting down DriveCycle Studio.")
+    finally:
+        server.server_close()
+
+
+if __name__ == "__main__":
+    serve_ui()

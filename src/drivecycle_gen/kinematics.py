@@ -18,7 +18,7 @@ from typing import Literal
 
 import numpy as np
 
-from drivecycle_gen.models import BottleneckZone, DriveCycle, DrivingStyle, Route, TrafficProfile
+from drivecycle_gen.models import BottleneckZone, DriveCycle, DrivingStyle, Route, TrafficProfile, WeatherCondition
 from drivecycle_gen.regions import REGIONS
 from drivecycle_gen.traffic import (
     VirtualLeadVehicle,
@@ -26,7 +26,12 @@ from drivecycle_gen.traffic import (
     idm_follow_accel,
     time_of_day_weights,
 )
-from drivecycle_gen.weather import TemperatureModel, get_temperature_model
+from drivecycle_gen.weather import (
+    TemperatureModel,
+    cold_soak_accel_factor,
+    get_temperature_model,
+    resolve_weather_condition,
+)
 
 MPH_TO_MPS = 0.44704
 
@@ -272,12 +277,12 @@ def synthesize_drive_cycle(
     rng: np.random.Generator | None = None,
     bottlenecks: list[BottleneckZone] | None = None,
     grade_load_factor: float = 1.0,
+    weather_condition: WeatherCondition | str = "dry",
 ) -> DriveCycle:
     """Convert a spatial map Route into a physically consistent time-series DriveCycle.
 
-    Uses directional spatial bottlenecks (`traffic.py`) combined with virtual lead-vehicle
-    IDM car-following so uncongested freeway stretches flow near true desired speeds while
-    interchanges and directional rush-hour corridors exhibit realistic stop-and-go waves.
+    Uses directional spatial bottlenecks (`traffic.py`), tire-road weather friction and
+    visibility moderation (`weather.py`), and virtual lead-vehicle IDM car-following.
     """
     if rng is None:
         rng = np.random.default_rng(0)
@@ -304,6 +309,35 @@ def synthesize_drive_cycle(
     total_len = sum(seg.length_m for seg in route.segments)
     if total_len < 5.0:
         raise ValueError(f"Route {route.origin_id}->{route.destination_id} is too short ({total_len:.1f} m)")
+
+    # Resolve road-surface weather & friction physics (including 'auto' from start temp & date)
+    start_seg = route.segments[0]
+    start_amb_c = temp_model.temperature_at(
+        start_time, elevation_m=start_seg.start_elevation_m, lat=start_seg.start_lat
+    )
+    w_cond = resolve_weather_condition(weather_condition, ambient_temp_c=start_amb_c, dt=start_time, rng=rng)
+    cold_soak_active = start_amb_c < 0.0
+
+    # Effective friction-bounded driving style parameters (mu * g physical tire grip limit)
+    mu_g = w_cond.road_friction_mu * 9.81
+    eff_max_acc = max(0.75, min(style.max_accel_mps2 * w_cond.accel_scale, mu_g * 0.85))
+    eff_nom_acc = max(0.55, min(style.nominal_accel_mps2 * w_cond.accel_scale, eff_max_acc * 0.88))
+    eff_max_dec = max(0.95, min(style.max_decel_mps2 * w_cond.decel_scale, mu_g * 0.90))
+    eff_nom_dec = max(0.70, min(style.nominal_decel_mps2 * w_cond.decel_scale, eff_max_dec * 0.86))
+    eff_max_jerk = max(0.85, style.max_jerk_mps3 * min(w_cond.accel_scale, w_cond.decel_scale))
+    eff_lat_acc = max(0.75, min(style.max_lat_accel_mps2 * w_cond.lat_accel_scale, mu_g * 0.65))
+    eff_style = style.model_copy(
+        update={
+            "max_accel_mps2": round(eff_max_acc, 3),
+            "nominal_accel_mps2": round(eff_nom_acc, 3),
+            "max_decel_mps2": round(eff_max_dec, 3),
+            "nominal_decel_mps2": round(eff_nom_dec, 3),
+            "max_jerk_mps3": round(eff_max_jerk, 3),
+            "max_lat_accel_mps2": round(eff_lat_acc, 3),
+            "idm_headway_s": round(style.idm_headway_s * w_cond.headway_mult, 3),
+            "idm_min_gap_m": round(style.idm_min_gap_m * (0.65 + 0.35 * w_cond.headway_mult), 2),
+        }
+    )
 
     # 1. Build spatial speed-cap, speed-limit, grade, elevation, road-class, and curved lat/lon grids (ds = 5 m)
     ds = 5.0
@@ -333,9 +367,10 @@ def synthesize_drive_cycle(
         for k in range(i0, i1):
             hw_grid[k] = seg.highway_type
 
-        v_ff = _segment_freeflow_speed_mps(seg.highway_type, seg.speed_limit_mps, style)
+        v_ff = _segment_freeflow_speed_mps(seg.highway_type, seg.speed_limit_mps, eff_style)
         tfac = traffic_obj.highway_speed_factor if is_hwy else traffic_obj.arterial_speed_factor
-        # Steep mountain grade speed moderation (uphill climbing load & downhill safety control)
+        wfac = w_cond.highway_speed_factor if is_hwy else w_cond.arterial_speed_factor
+        # Steep mountain grade speed moderation (uphill climbing load, downhill safety, & winter traction)
         g_pct = float(seg.grade_pct)
         grade_speed_trim = 0.0
         if g_pct > 4.0:
@@ -344,7 +379,9 @@ def synthesize_drive_cycle(
         elif g_pct < -4.5:
             # Drivers moderate speed slightly on steep sustained mountain descents (-5%..-7%)
             grade_speed_trim = (abs(g_pct) - 4.5) * (0.75 * max(1.0, grade_load_factor) ** 1.1)
-        v_cap[i0:i1] = float(np.clip(v_ff * tfac - grade_speed_trim, 4.5, 42.5))
+        if abs(g_pct) > 2.5 and w_cond.grade_traction_penalty_mps_per_pct > 0.0:
+            grade_speed_trim += (abs(g_pct) - 2.5) * w_cond.grade_traction_penalty_mps_per_pct
+        v_cap[i0:i1] = float(np.clip(v_ff * tfac * wfac - grade_speed_trim, 4.0, 42.5))
         grade_grid[i0:i1] = seg.grade_pct
 
         if i1 > i0:
@@ -376,6 +413,8 @@ def synthesize_drive_cycle(
         bottlenecks=bottlenecks,
         traffic=forced_traffic,
         rng=rng,
+        weather=w_cond,
+        region_name=route.region,
     )
 
     # 3. Apply freeway passing bursts (where traffic is open) and junction corners/stops
@@ -391,10 +430,11 @@ def synthesize_drive_cycle(
         is_hwy = seg.highway_type in HIGHWAY_CLASSES
         mid_c = float(np.interp(0.5 * (s_start + s_end), s_grid, cong_grid))
 
-        # Freeway passing / overtaking bursts only when local traffic is relatively open and grade is mild
-        if is_hwy and seg.length_m >= 400.0 and style.passing_burst_prob_per_km > 0.0 and mid_c < 0.35 and abs(seg.grade_pct) <= 4.0:
+        # Freeway passing / overtaking bursts only when local traffic is relatively open, grade is mild, and road is not icy
+        eff_burst_prob = eff_style.passing_burst_prob_per_km * w_cond.passing_burst_scale
+        if is_hwy and seg.length_m >= 400.0 and eff_burst_prob > 0.0 and mid_c < 0.35 and abs(seg.grade_pct) <= 4.0:
             flow_opp = max(0.0, 1.0 - mid_c / 0.35)
-            expected_bursts = style.passing_burst_prob_per_km * (seg.length_m / 1000.0) * flow_opp
+            expected_bursts = eff_burst_prob * (seg.length_m / 1000.0) * flow_opp
             n_bursts = int(rng.poisson(expected_bursts))
             for _ in range(min(n_bursts, 3)):
                 b_len = float(rng.uniform(220.0, min(480.0, seg.length_m * 0.6)))
@@ -404,7 +444,7 @@ def synthesize_drive_cycle(
                 b1 = int(np.searchsorted(s_grid, b_end))
                 if b1 > b0 + 2:
                     phase = np.linspace(0.0, math.pi, b1 - b0)
-                    boost = style.passing_burst_delta_mps * np.sin(phase)
+                    boost = eff_style.passing_burst_delta_mps * w_cond.highway_speed_factor * np.sin(phase)
                     v_cap[b0:b1] = np.minimum(43.5, v_cap[b0:b1] + boost)
 
         is_last = seg_idx == len(route.segments) - 1
@@ -415,9 +455,9 @@ def synthesize_drive_cycle(
             is_right = (not is_hwy) and (seg.signed_turn_deg >= 45.0)
 
             if seg.turn_angle_deg >= 22.0:
-                # Per-turn stochastic lateral-comfort jitter so identical-angle turns vary realistically
+                # Per-turn stochastic lateral-comfort jitter bounded by friction-scaled lateral accel
                 turn_jitter = float(np.clip(rng.normal(1.0, 0.09), 0.78, 1.22))
-                lat_comfort = style.max_lat_accel_mps2 * (0.90 if is_left else 1.0) * turn_jitter
+                lat_comfort = eff_style.max_lat_accel_mps2 * (0.90 if is_left else 1.0) * turn_jitter
                 v_turn = _corner_speed_mps(seg.turn_angle_deg, lat_comfort)
                 c0 = max(0, j_idx - 2)
                 c1 = min(n_grid, j_idx + 3)
@@ -425,62 +465,63 @@ def synthesize_drive_cycle(
 
             can_stop = (s_end - last_stop_s) >= min_stop_spacing_m and (total_len - s_end) >= 40.0
             if can_stop:
-                # Signal stop likelihood & right-skewed queue dwell increase in congested corridors
+                # Signal stop likelihood & right-skewed queue dwell increase in congested corridors & bad weather
                 sig_mult = 0.75 + 0.90 * j_cong
+                dw_mult = w_cond.signal_dwell_mult
                 if seg.has_stop_sign:
-                    dwell = _sample_dwell_lognormal(3.8, 0.35, 2.0, 9.0, rng)
+                    dwell = _sample_dwell_lognormal(3.8 * dw_mult, 0.35, 2.0, 12.0, rng)
                     if is_left:
-                        dwell += _sample_dwell_lognormal(4.2, 0.50, 1.5, 14.0, rng)
+                        dwell += _sample_dwell_lognormal(4.2 * dw_mult, 0.50, 1.5, 16.0, rng)
                     if j_cong > 0.35:
-                        dwell += _sample_dwell_lognormal(2.5 * j_cong, 0.45, 0.8, 8.0, rng)
+                        dwell += _sample_dwell_lognormal(2.5 * j_cong * dw_mult, 0.45, 0.8, 10.0, rng)
                     stops.append((s_end, dwell))
                     last_stop_s = s_end
                     turn_stops += 1
                     turn_delay_s += dwell
                 elif seg.has_signal:
-                    queue_lag = _sample_dwell_lognormal(3.8 * j_cong, 0.45, 0.0, 14.0, rng) if j_cong > 0.08 else 0.0
+                    queue_lag = _sample_dwell_lognormal(3.8 * j_cong * dw_mult, 0.45, 0.0, 18.0, rng) if j_cong > 0.08 else 0.0
                     if is_left:
                         # Protected left-turn phases have shorter green share -> higher stop prob & longer right-skewed wait
-                        p_stop = min(0.95, style.signal_stop_prob * sig_mult + 0.22)
+                        p_stop = min(0.95, eff_style.signal_stop_prob * sig_mult + 0.22)
                         if rng.random() < p_stop:
-                            dwell = _sample_dwell_lognormal(style.stop_dwell_mean_s + 11.0, 0.42, 7.0, 85.0, rng) + queue_lag
+                            dwell = _sample_dwell_lognormal((eff_style.stop_dwell_mean_s + 11.0) * dw_mult, 0.42, 7.0, 95.0, rng) + queue_lag
                             stops.append((s_end, dwell))
                             last_stop_s = s_end
                             signal_stops += 1
                             signal_delay_s += dwell
                     elif is_right:
                         # Right-turn-on-red (RTOR): right-skewed gap-acceptance yield instead of full red cycle
-                        p_stop = min(0.90, style.signal_stop_prob * sig_mult)
+                        p_stop = min(0.90, eff_style.signal_stop_prob * sig_mult)
                         if rng.random() < p_stop:
-                            dwell = _sample_dwell_lognormal(7.5 + 3.5 * j_cong, 0.45, 3.0, 22.0, rng) + queue_lag * 0.5
+                            dwell = _sample_dwell_lognormal((7.5 + 3.5 * j_cong) * dw_mult, 0.45, 3.0, 26.0, rng) + queue_lag * 0.5
                             stops.append((s_end, dwell))
                             last_stop_s = s_end
                             signal_stops += 1
                             signal_delay_s += dwell
                     else:
-                        p_stop = min(0.95, style.signal_stop_prob * sig_mult)
+                        p_stop = min(0.95, eff_style.signal_stop_prob * sig_mult)
                         if rng.random() < p_stop:
-                            cv_sig = max(0.25, style.stop_dwell_std_s / max(style.stop_dwell_mean_s, 1.0))
-                            dwell = _sample_dwell_lognormal(style.stop_dwell_mean_s, cv_sig, 5.0, 75.0, rng) + queue_lag
+                            cv_sig = max(0.25, eff_style.stop_dwell_std_s / max(eff_style.stop_dwell_mean_s, 1.0))
+                            dwell = _sample_dwell_lognormal(eff_style.stop_dwell_mean_s * dw_mult, cv_sig, 5.0, 85.0, rng) + queue_lag
                             stops.append((s_end, dwell))
                             last_stop_s = s_end
                             signal_stops += 1
                             signal_delay_s += dwell
                 elif is_left and rng.random() < min(0.85, 0.55 * sig_mult):
                     # Unsignalized left turn across opposing traffic (right-skewed gap acceptance)
-                    dwell = _sample_dwell_lognormal(8.5 + 5.5 * j_cong, 0.50, 3.0, 28.0, rng)
+                    dwell = _sample_dwell_lognormal((8.5 + 5.5 * j_cong) * dw_mult, 0.50, 3.0, 34.0, rng)
                     stops.append((s_end, dwell))
                     last_stop_s = s_end
                     turn_stops += 1
                     turn_delay_s += dwell
                 elif is_right and rng.random() < min(0.45, 0.18 * sig_mult):
-                    dwell = _sample_dwell_lognormal(3.5 + 1.5 * j_cong, 0.45, 1.5, 11.0, rng)
+                    dwell = _sample_dwell_lognormal((3.5 + 1.5 * j_cong) * dw_mult, 0.45, 1.5, 13.0, rng)
                     stops.append((s_end, dwell))
                     last_stop_s = s_end
                     turn_stops += 1
                     turn_delay_s += dwell
                 elif (not is_hwy) and seg.signed_turn_deg == 0.0 and seg.turn_angle_deg >= 60.0 and rng.random() < 0.22 * sig_mult:
-                    dwell = _sample_dwell_lognormal(6.0, 0.45, 2.5, 16.0, rng)
+                    dwell = _sample_dwell_lognormal(6.0 * dw_mult, 0.45, 2.5, 18.0, rng)
                     stops.append((s_end, dwell))
                     last_stop_s = s_end
                     turn_stops += 1
@@ -489,13 +530,13 @@ def synthesize_drive_cycle(
     # Destination stop at the end of the route
     stops.append((total_len, 3.0))
 
-    # 4. Backward braking envelope for stops and corners
+    # 4. Backward braking envelope for stops and corners (bounded by friction-scaled braking)
     v_env = v_cap.copy()
     for s_stop, _ in stops:
         idx = min(n_grid - 1, int(round(s_stop / ds)))
         v_env[idx] = 0.0
 
-    a_brake_plan = style.nominal_decel_mps2 * 0.85
+    a_brake_plan = eff_style.nominal_decel_mps2 * 0.85
     for k in range(n_grid - 2, -1, -1):
         v_max_here = math.sqrt(v_env[k + 1] ** 2 + 2.0 * a_brake_plan * ds)
         if v_env[k] > v_max_here:
@@ -503,7 +544,7 @@ def synthesize_drive_cycle(
 
     # 5. Forward time-stepping integration with virtual lead-vehicle IDM car-following (dt_sim = 0.2 s)
     dt_sim = 0.2
-    max_steps = int(max(4800.0, total_len / 1.0 + sum(d for _, d in stops) + 900.0) / dt_sim)
+    max_steps = int(max(4800.0, total_len / 1.0 + sum(d for _, d in stops) + 1200.0) / dt_sim)
 
     t_list: list[float] = []
     v_list: list[float] = []
@@ -519,8 +560,8 @@ def synthesize_drive_cycle(
     lead = VirtualLeadVehicle()
     idm_steps = 0
 
-    ou_decay = math.exp(-dt_sim / max(style.cruise_noise_tau_s, 1.0))
-    ou_scale = style.cruise_noise_std_mps * math.sqrt(max(0.0, 1.0 - ou_decay * ou_decay))
+    ou_decay = math.exp(-dt_sim / max(eff_style.cruise_noise_tau_s, 1.0))
+    ou_scale = eff_style.cruise_noise_std_mps * w_cond.highway_speed_factor * math.sqrt(max(0.0, 1.0 - ou_decay * ou_decay))
 
     for _ in range(max_steps):
         t_list.append(t)
@@ -541,7 +582,7 @@ def synthesize_drive_cycle(
             continue
 
         dist_to_stop = next_stop_s - s
-        if dist_to_stop <= 1.5 and v <= style.max_decel_mps2 * dt_sim:
+        if dist_to_stop <= 1.5 and v <= eff_style.max_decel_mps2 * dt_sim:
             s = min(total_len, max(s, next_stop_s))
             v = 0.0
             a = 0.0
@@ -570,8 +611,9 @@ def synthesize_drive_cycle(
             ego_v=v,
             local_cong=local_cong,
             v_limit_mps=v_limit_here,
-            ego_style=style,
+            ego_style=eff_style,
             rng=rng,
+            weather=w_cond,
         )
 
         v_stop_curve = math.sqrt(2.0 * a_brake_plan * max(dist_to_stop, 0.0))
@@ -579,37 +621,38 @@ def synthesize_drive_cycle(
         free_cruise = (not has_lead) and (v > 4.0) and (dist_to_stop > max(35.0, v * v / (2.0 * a_brake_plan) + 15.0))
         v_target = min(v_lim_here, v_lim_ahead, v_stop_curve)
         if free_cruise:
-            v_target = float(np.clip(v_target + eta, 3.0, min(44.0, v_cap_here + 2.5)))
+            v_target = float(np.clip(v_target + eta, 3.0, min(44.0, v_cap_here + 2.5 * w_cond.highway_speed_factor)))
         elif dist_to_stop > 1.5:
             v_target = max(v_target, min(1.8, v_stop_curve))
 
-        # Free-road / stop-line desired acceleration
-        a_req_stop = -(v * v) / (2.0 * max(dist_to_stop, 0.5)) if dist_to_stop > 0.0 else -style.max_decel_mps2
+        # Free-road / stop-line desired acceleration (with friction, grade, and cold-soak warm-up)
+        cold_fac = cold_soak_accel_factor(start_amb_c, t) if cold_soak_active else 1.0
+        a_req_stop = -(v * v) / (2.0 * max(dist_to_stop, 0.5)) if dist_to_stop > 0.0 else -eff_style.max_decel_mps2
         if dist_to_stop <= 0.0 or (v > 0.05 and a_req_stop <= -a_brake_plan * 0.80):
-            a_des = max(-style.max_decel_mps2, min(-0.2, a_req_stop * 1.10))
-            jerk_cap = style.max_jerk_mps3 * 1.8
+            a_des = max(-eff_style.max_decel_mps2, min(-0.2, a_req_stop * 1.10))
+            jerk_cap = eff_style.max_jerk_mps3 * 1.8
         elif v < v_target:
             ratio = min(1.0, v / max(v_target, 0.5))
             # Physical uphill gravity pull gently derates available climb acceleration on steep grades
             g_pull = 9.81 * max(0.0, local_grade_pct / 100.0)
-            a_nom_eff = max(0.45, style.nominal_accel_mps2 - g_pull * 0.45 * max(1.0, grade_load_factor))
+            a_nom_eff = max(0.35, eff_style.nominal_accel_mps2 * cold_fac - g_pull * 0.45 * max(1.0, grade_load_factor))
             a_free = a_nom_eff * (1.0 - ratio**4)
             if v < 3.0 and v_target > 6.0:
-                a_free = min(style.max_accel_mps2, a_free * 1.15)
-            a_des = min(style.max_accel_mps2, max(0.0, a_free))
-            jerk_cap = style.max_jerk_mps3
+                a_free = min(eff_style.max_accel_mps2 * cold_fac, a_free * 1.15)
+            a_des = min(eff_style.max_accel_mps2 * cold_fac, max(0.0, a_free))
+            jerk_cap = eff_style.max_jerk_mps3
         else:
-            a_des = max(-style.max_decel_mps2, min(0.0, -(v - v_target) / 1.4))
-            jerk_cap = style.max_jerk_mps3
+            a_des = max(-eff_style.max_decel_mps2, min(0.0, -(v - v_target) / 1.4))
+            jerk_cap = eff_style.max_jerk_mps3
 
         # Blend IDM car-following constraint when following a virtual lead vehicle in traffic
         if has_lead:
             idm_steps += 1
-            a_follow = idm_follow_accel(v=v, v_target=max(v_target, 1.0), gap_m=gap_m, v_lead=v_lead, style=style)
+            a_follow = idm_follow_accel(v=v, v_target=max(v_target, 1.0), gap_m=gap_m, v_lead=v_lead, style=eff_style)
             if a_follow < a_des:
                 a_des = a_follow
-                if a_follow < -style.nominal_decel_mps2:
-                    jerk_cap = style.max_jerk_mps3 * 1.35
+                if a_follow < -eff_style.nominal_decel_mps2:
+                    jerk_cap = eff_style.max_jerk_mps3 * 1.35
 
         da_max = jerk_cap * dt_sim
         a = float(np.clip(a_des, a - da_max, a + da_max))
@@ -618,7 +661,7 @@ def synthesize_drive_cycle(
         s_next = min(total_len, s + 0.5 * (v + v_next) * dt_sim)
 
         if s_next >= next_stop_s:
-            if v_next <= style.max_decel_mps2 * dt_sim:
+            if v_next <= eff_style.max_decel_mps2 * dt_sim:
                 s_next = min(total_len, max(s_next, next_stop_s))
                 v_next = 0.0
                 a = 0.0
@@ -723,6 +766,10 @@ def synthesize_drive_cycle(
             "turn_stops": turn_stops,
             "turn_delay_s": round(turn_delay_s, 1),
             "grade_load_factor": round(float(grade_load_factor), 2),
+            "weather_condition": w_cond.name,
+            "road_friction_mu": round(float(w_cond.road_friction_mu), 2),
+            "weather_speed_factor": round(float(w_cond.highway_speed_factor), 2),
+            "cold_soak_active": cold_soak_active,
             "elev_min_m": round(float(np.min(elev_arr)), 1),
             "elev_max_m": round(float(np.max(elev_arr)), 1),
             "elevation_gain_m": round(de_pos, 1),

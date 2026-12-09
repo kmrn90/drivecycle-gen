@@ -11,6 +11,8 @@ from pathlib import Path
 import numpy as np
 import requests
 
+from drivecycle_gen.models import WeatherCondition
+
 
 class TemperatureModel(ABC):
     """Interface for ambient air temperature (degC) given wall-clock time and elevation."""
@@ -309,3 +311,137 @@ def get_temperature_model(
         synoptic_amp_c=p["synoptic_amp_c"],
         phase_offset_rad=phase,
     )
+
+
+# Empirical FHWA Road Weather Management & HCM adverse-weather road-surface friction & traffic modifiers
+WEATHER_CONDITIONS: dict[str, WeatherCondition] = {
+    "dry": WeatherCondition(
+        name="dry",
+        road_friction_mu=0.85,
+        highway_speed_factor=1.00,
+        arterial_speed_factor=1.00,
+        accel_scale=1.00,
+        decel_scale=1.00,
+        lat_accel_scale=1.00,
+        headway_mult=1.00,
+        congestion_boost=0.00,
+        signal_dwell_mult=1.00,
+        passing_burst_scale=1.00,
+        grade_traction_penalty_mps_per_pct=0.00,
+    ),
+    "rain": WeatherCondition(
+        name="rain",
+        road_friction_mu=0.62,
+        highway_speed_factor=0.93,
+        arterial_speed_factor=0.94,
+        accel_scale=0.86,
+        decel_scale=0.82,
+        lat_accel_scale=0.80,
+        headway_mult=1.18,
+        congestion_boost=0.10,
+        signal_dwell_mult=1.10,
+        passing_burst_scale=0.55,
+        grade_traction_penalty_mps_per_pct=0.15,
+    ),
+    "heavy_rain": WeatherCondition(
+        name="heavy_rain",
+        road_friction_mu=0.48,
+        highway_speed_factor=0.85,
+        arterial_speed_factor=0.88,
+        accel_scale=0.74,
+        decel_scale=0.70,
+        lat_accel_scale=0.68,
+        headway_mult=1.35,
+        congestion_boost=0.18,
+        signal_dwell_mult=1.18,
+        passing_burst_scale=0.20,
+        grade_traction_penalty_mps_per_pct=0.35,
+    ),
+    "snow": WeatherCondition(
+        name="snow",
+        road_friction_mu=0.32,
+        highway_speed_factor=0.75,
+        arterial_speed_factor=0.78,
+        accel_scale=0.56,
+        decel_scale=0.52,
+        lat_accel_scale=0.55,
+        headway_mult=1.55,
+        congestion_boost=0.26,
+        signal_dwell_mult=1.28,
+        passing_burst_scale=0.05,
+        grade_traction_penalty_mps_per_pct=0.90,
+    ),
+    "ice": WeatherCondition(
+        name="ice",
+        road_friction_mu=0.18,
+        highway_speed_factor=0.60,
+        arterial_speed_factor=0.64,
+        accel_scale=0.38,
+        decel_scale=0.36,
+        lat_accel_scale=0.40,
+        headway_mult=1.85,
+        congestion_boost=0.36,
+        signal_dwell_mult=1.42,
+        passing_burst_scale=0.00,
+        grade_traction_penalty_mps_per_pct=1.45,
+    ),
+}
+
+
+def resolve_weather_condition(
+    condition: WeatherCondition | str | None = "dry",
+    ambient_temp_c: float | None = None,
+    dt: datetime | None = None,
+    rng: np.random.Generator | None = None,
+) -> WeatherCondition:
+    """Resolve a weather surface condition name ('dry', 'rain', 'heavy_rain', 'snow', 'ice', or 'auto').
+
+    When `condition == 'auto'`, stochastically draws realistic dry/rain/snow/ice road conditions
+    consistent with the trip's ambient temperature and calendar month.
+    """
+    if isinstance(condition, WeatherCondition):
+        return condition
+    if condition is None or condition == "dry":
+        return WEATHER_CONDITIONS["dry"]
+    if condition == "auto":
+        if rng is None:
+            rng = np.random.default_rng(0)
+        temp_c = 12.0 if ambient_temp_c is None else float(ambient_temp_c)
+        month = dt.month if dt is not None else 4
+        u = float(rng.random())
+        if temp_c <= -1.0:
+            # Cold winter day: mostly dry cold pavement, ~24% snow, ~6% ice/freezing
+            if u < 0.06:
+                return WEATHER_CONDITIONS["ice"]
+            if u < 0.30:
+                return WEATHER_CONDITIONS["snow"]
+            return WEATHER_CONDITIONS["dry"]
+        if temp_c <= 2.0:
+            # Near-freezing slush/black-ice transition zone
+            if u < 0.07:
+                return WEATHER_CONDITIONS["ice"]
+            if u < 0.22:
+                return WEATHER_CONDITIONS["snow"]
+            if u < 0.32:
+                return WEATHER_CONDITIONS["rain"]
+            return WEATHER_CONDITIONS["dry"]
+        # Above freezing: higher spring/summer/fall convective rain odds
+        wet_prob = 0.22 if month in (4, 5, 6, 9, 10) else 0.14
+        if u < wet_prob * 0.25:
+            return WEATHER_CONDITIONS["heavy_rain"]
+        if u < wet_prob:
+            return WEATHER_CONDITIONS["rain"]
+        return WEATHER_CONDITIONS["dry"]
+    if condition not in WEATHER_CONDITIONS:
+        valid = ["auto", *sorted(WEATHER_CONDITIONS)]
+        raise KeyError(f"Unknown weather condition {condition!r}. Available: {valid}")
+    return WEATHER_CONDITIONS[condition]
+
+
+def cold_soak_accel_factor(ambient_temp_c: float, elapsed_s: float) -> float:
+    """Sub-freezing cold-soak warm-up acceleration moderation during the first 120 s of driving."""
+    if ambient_temp_c >= 0.0 or elapsed_s >= 120.0:
+        return 1.0
+    cold_depth = min(1.0, abs(ambient_temp_c) / 20.0)
+    warmup_frac = max(0.0, 1.0 - elapsed_s / 120.0)
+    return 1.0 - 0.16 * cold_depth * warmup_frac

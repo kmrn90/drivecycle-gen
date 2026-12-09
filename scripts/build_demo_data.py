@@ -1,0 +1,327 @@
+"""Build `docs/demo_data.json` from real drivecycle-gen simulations for GitHub Pages."""
+
+from __future__ import annotations
+
+import json
+from datetime import datetime
+from pathlib import Path
+
+import numpy as np
+
+from drivecycle_gen.elevation import MetroDetroitTerrainProvider
+from drivecycle_gen.kinematics import synthesize_drive_cycle
+from drivecycle_gen.models import ScheduleManifest, TripEventRecord
+from drivecycle_gen.regions import get_region
+from drivecycle_gen.routing import OSMnxRouteProvider, ValhallaRouteProvider
+from drivecycle_gen.scheduler import GeneratedSchedule, generate_fleet, generate_road_trip
+from drivecycle_gen.weather import get_temperature_model
+from drivecycle_gen.web import _config_payload, serialize_schedule_for_ui
+
+
+def _run_trip_demo(
+    *,
+    preset_id: str,
+    title: str,
+    region_name: str,
+    origin_id: str,
+    dest_id: str,
+    dt_str: str,
+    style: str,
+    condition: str,
+    weather: str,
+    traffic: str | None,
+    load_factor: float,
+    router: str,
+    cache_dir: str,
+) -> dict:
+    region = get_region(region_name)
+    orig = region.anchors[origin_id]
+    dest = region.anchors[dest_id]
+    dt = datetime.fromisoformat(dt_str)
+    rng = np.random.default_rng(42)
+    prov = (
+        ValhallaRouteProvider(cache_dir=cache_dir, elevation_provider=MetroDetroitTerrainProvider(), use_valhalla_height=True)
+        if router == "valhalla"
+        else OSMnxRouteProvider(cache_dir=cache_dir, elevation_provider=MetroDetroitTerrainProvider())
+    )
+    temp_model = get_temperature_model(
+        mode=weather,
+        reference_elevation_m=region.reference_elevation_m,
+        seed=42,
+        lat=0.5 * (orig.lat + dest.lat),
+        lon=0.5 * (orig.lon + dest.lon),
+        cache_dir=cache_dir,
+    )
+    route = prov.route(orig, dest, region, rng=rng)
+    cyc = synthesize_drive_cycle(
+        route=route,
+        trip_id=preset_id,
+        start_time=dt,
+        style=style,
+        traffic=traffic,
+        temp_model=temp_model,
+        dt_out_s=0.2,
+        rng=rng,
+        bottlenecks=region.bottlenecks,
+        grade_load_factor=load_factor,
+        weather_condition=condition,
+    )
+    m = cyc.summary_metrics()
+    from datetime import timedelta
+
+    rec = TripEventRecord(
+        event_index=0,
+        day_index=0,
+        trip_id=preset_id,
+        start_time=dt,
+        end_time=dt + timedelta(seconds=cyc.duration_s),
+        duration_s=round(cyc.duration_s, 2),
+        distance_km=m["distance_km"],
+        summary_metrics=m,
+        ground_truth={
+            "origin_id": orig.id,
+            "destination_id": dest.id,
+            "driving_style": style,
+            "weather_condition": cyc.metadata["weather_condition"],
+            "road_friction_mu": cyc.metadata["road_friction_mu"],
+            "idm_active_share": cyc.metadata["idm_active_share"],
+        },
+    )
+    manifest = ScheduleManifest(
+        region=region.name,
+        seed=42,
+        days=1,
+        start_time=dt,
+        dt_s=0.2,
+        events=[rec],
+        ground_truth={"mode": "trip"},
+    )
+    cmd = (
+        f"drivecycle-gen trip --region {region_name} --router {router} --from {origin_id} --to {dest_id} "
+        f"--datetime {dt_str} --style {style} --weather {weather} --condition {condition} --load-factor {load_factor:.1f}"
+        + (f" --traffic {traffic}" if traffic else "")
+    )
+    payload = serialize_schedule_for_ui(GeneratedSchedule(manifest=manifest, cycles={preset_id: cyc}), title=title, cli_command=cmd)
+    payload["preset_id"] = preset_id
+    payload["params"] = {
+        "mode": "trip",
+        "region": region_name,
+        "origin": origin_id,
+        "destination": dest_id,
+        "datetime": dt_str,
+        "style": style,
+        "weather": weather,
+        "condition": condition,
+        "traffic": traffic or "auto",
+        "load_factor": load_factor,
+        "router": router,
+    }
+    return payload
+
+
+def _run_roadtrip_demo(
+    *,
+    preset_id: str,
+    title: str,
+    region_name: str,
+    origin_id: str,
+    dest_id: str,
+    stop_ids: list[str],
+    dt_str: str,
+    style: str,
+    condition: str,
+    weather: str,
+    load_factor: float,
+    plug: bool,
+    refuel: bool,
+    stop_min: float,
+    auto_stops_km: float | None,
+    snap_stops: bool,
+    cache_dir: str,
+) -> dict:
+    region = get_region(region_name)
+    waypoints = [region.anchors[origin_id], *(region.anchors[s] for s in stop_ids), region.anchors[dest_id]]
+    prov = ValhallaRouteProvider(cache_dir=cache_dir, elevation_provider=MetroDetroitTerrainProvider(), use_valhalla_height=True)
+    sched = generate_road_trip(
+        waypoints=waypoints,
+        region=region,
+        route_provider=prov,
+        start_time=datetime.fromisoformat(dt_str),
+        style=style,
+        weather=weather,
+        weather_condition=condition,
+        stop_dwell_min=stop_min,
+        plug_at_stops=plug,
+        refuel_at_stops=refuel,
+        grade_load_factor=load_factor,
+        auto_stop_interval_km=auto_stops_km,
+        snap_stops=snap_stops,
+        use_overpass=True,
+        dt_s=0.2,
+        seed=42,
+        cache_dir=cache_dir,
+    )
+    cmd = (
+        f"drivecycle-gen road-trip --region {region_name} --router valhalla --from {origin_id} --to {dest_id} "
+        + (f"--stops {','.join(stop_ids)} " if stop_ids else "")
+        + (f"--auto-stops-km {auto_stops_km:.0f} " if auto_stops_km else "")
+        + ("--snap-stops " if snap_stops and stop_ids else "")
+        + ("--no-plug " if not plug else "")
+        + ("--refuel-stops " if refuel else "")
+        + f"--stop-min {stop_min:.0f} --datetime {dt_str} --style {style} --weather {weather} "
+        f"--condition {condition} --load-factor {load_factor:.1f}"
+    )
+    payload = serialize_schedule_for_ui(sched, title=title, cli_command=cmd)
+    payload["preset_id"] = preset_id
+    payload["params"] = {
+        "mode": "road-trip",
+        "region": region_name,
+        "origin": origin_id,
+        "destination": dest_id,
+        "stops": stop_ids,
+        "datetime": dt_str,
+        "style": style,
+        "weather": weather,
+        "condition": condition,
+        "load_factor": load_factor,
+        "stop_mode": "both" if (plug and refuel) else ("charge" if plug else "refuel"),
+        "stop_min": stop_min,
+        "auto_stops_km": auto_stops_km or 0,
+        "snap_stops": snap_stops,
+        "router": "valhalla",
+    }
+    return payload
+
+
+def main() -> None:
+    repo_root = Path(__file__).resolve().parents[1]
+    cache_dir = str(repo_root / "cache")
+    docs_dir = repo_root / "docs"
+    docs_dir.mkdir(parents=True, exist_ok=True)
+
+    presets = [
+        _run_roadtrip_demo(
+            preset_id="ike_unladen",
+            title="Ike Gauntlet · Unladen (Dry Summer)",
+            region_name="colorado_i70_corridor",
+            origin_id="silverthorne_base",
+            dest_id="silverthorne_base",
+            stop_ids=["eisenhower_tunnel_east"],
+            dt_str="2026-07-11T10:00",
+            style="moderate",
+            condition="dry",
+            weather="climatology",
+            load_factor=1.0,
+            plug=False,
+            refuel=False,
+            stop_min=5.0,
+            auto_stops_km=None,
+            snap_stops=False,
+            cache_dir=cache_dir,
+        ),
+        _run_roadtrip_demo(
+            preset_id="ike_snow",
+            title="Ike Gauntlet · Winter Snow Storm + Towing 1.6x",
+            region_name="colorado_i70_corridor",
+            origin_id="silverthorne_base",
+            dest_id="silverthorne_base",
+            stop_ids=["eisenhower_tunnel_east"],
+            dt_str="2026-01-24T08:15",
+            style="moderate",
+            condition="snow",
+            weather="denver_winter",
+            load_factor=1.6,
+            plug=False,
+            refuel=False,
+            stop_min=5.0,
+            auto_stops_km=None,
+            snap_stops=False,
+            cache_dir=cache_dir,
+        ),
+        _run_roadtrip_demo(
+            preset_id="denver_vail_stations",
+            title="Denver → Vail · Auto-Snapped Station Stop",
+            region_name="colorado_i70_corridor",
+            origin_id="denver_downtown",
+            dest_id="vail_village",
+            stop_ids=[],
+            dt_str="2026-01-24T07:30",
+            style="moderate",
+            condition="snow",
+            weather="climatology",
+            load_factor=1.0,
+            plug=True,
+            refuel=True,
+            stop_min=20.0,
+            auto_stops_km=95.0,
+            snap_stops=True,
+            cache_dir=cache_dir,
+        ),
+        _run_roadtrip_demo(
+            preset_id="detroit_chicago_stations",
+            title="Detroit → Chicago I-94 · Auto-Snapped Stations",
+            region_name="great_lakes_corridor",
+            origin_id="downtown_detroit",
+            dest_id="chicago_loop",
+            stop_ids=[],
+            dt_str="2026-07-11T08:30",
+            style="moderate",
+            condition="rain",
+            weather="climatology",
+            load_factor=1.0,
+            plug=True,
+            refuel=True,
+            stop_min=22.0,
+            auto_stops_km=185.0,
+            snap_stops=True,
+            cache_dir=cache_dir,
+        ),
+        _run_trip_demo(
+            preset_id="detroit_rush",
+            title="Metro Detroit · AM Rush Hour Commute (Rain)",
+            region_name="metro_detroit_north",
+            origin_id="royal_oak_home",
+            dest_id="downtown_detroit",
+            dt_str="2026-04-06T08:00",
+            style="moderate",
+            condition="rain",
+            weather="climatology",
+            traffic="rush_hour",
+            load_factor=1.0,
+            router="osmnx",
+            cache_dir=cache_dir,
+        ),
+    ]
+
+    # Sample 6-driver 7-day Colorado fleet for Fleet tab preview on GitHub Pages
+    co_region = get_region("colorado_i70_corridor")
+    co_prov = ValhallaRouteProvider(cache_dir=cache_dir, elevation_provider=MetroDetroitTerrainProvider(), use_valhalla_height=True)
+    co_fleet = generate_fleet(
+        region=co_region,
+        route_provider=co_prov,
+        n_drivers=6,
+        days=7,
+        start_date=datetime(2026, 1, 19),
+        weather="climatology",
+        weather_condition="auto",
+        dt_s=0.25,
+        seed=42,
+        cache_dir=cache_dir,
+    )
+
+    out = {
+        "generated_at": datetime.now().isoformat(timespec="seconds"),
+        "config": _config_payload(),
+        "presets": presets,
+        "sample_fleet": {
+            "cli_command": "drivecycle-gen fleet --region colorado_i70_corridor --router valhalla --drivers 6 --days 7 --start-date 2026-01-19 --condition auto",
+            "fleet": co_fleet.fleet_manifest,
+        },
+    }
+    out_path = docs_dir / "demo_data.json"
+    out_path.write_text(json.dumps(out, separators=(",", ":")))
+    print(f"Wrote {out_path} ({out_path.stat().st_size:,} bytes) with {len(presets)} presets + 6-driver fleet.")
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,1177 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>DriveCycle Studio — Map-Based Synthetic Drive Cycle &amp; Fleet Simulator</title>
+  <style>
+    :root {
+      --bg: #0b1120;
+      --panel: #111827;
+      --card: #162033;
+      --border: #24324a;
+      --fg: #f1f5f9;
+      --muted: #94a3b8;
+      --accent: #38bdf8;
+      --accent-strong: #0284c7;
+      --good: #22c55e;
+      --warn: #f59e0b;
+      --slow: #f97316;
+      --bad: #ef4444;
+      --canvas-bg: #0f172a;
+      --grid: rgba(148,163,184,0.10);
+      --halo: rgba(15,23,42,0.88);
+    }
+    html.light {
+      --bg: #f1f5f9;
+      --panel: #ffffff;
+      --card: #f8fafc;
+      --border: #cbd5e1;
+      --fg: #0f172a;
+      --muted: #475569;
+      --accent: #0284c7;
+      --accent-strong: #0369a1;
+      --canvas-bg: #ffffff;
+      --grid: rgba(15,23,42,0.08);
+      --halo: rgba(255,255,255,0.92);
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Inter, Roboto, sans-serif;
+      background: var(--bg);
+      color: var(--fg);
+      font-size: 13px;
+      line-height: 1.45;
+    }
+    .topbar {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      padding: 10px 18px;
+      background: var(--panel);
+      border-bottom: 1px solid var(--border);
+    }
+    .brand { display: flex; align-items: center; gap: 10px; }
+    .brand-dot {
+      width: 10px; height: 10px; border-radius: 999px;
+      background: linear-gradient(135deg, #38bdf8, #22c55e);
+      box-shadow: 0 0 10px rgba(56,189,248,0.6);
+    }
+    .brand h1 { margin: 0; font-size: 15px; font-weight: 700; letter-spacing: -0.01em; }
+    .brand span { font-size: 12px; color: var(--muted); }
+    .top-actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+    .badge {
+      padding: 3px 9px;
+      border-radius: 999px;
+      font-size: 11px;
+      font-weight: 600;
+      border: 1px solid var(--border);
+      background: var(--card);
+      color: var(--accent);
+    }
+    .badge.live { color: var(--good); border-color: rgba(34,197,94,0.4); }
+    button, select, input {
+      font: inherit;
+      color: var(--fg);
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+    }
+    button {
+      padding: 6px 11px;
+      cursor: pointer;
+      font-weight: 600;
+      transition: opacity 0.12s, background 0.12s;
+    }
+    button:hover { opacity: 0.88; }
+    button.primary {
+      background: var(--accent-strong);
+      border-color: var(--accent);
+      color: #ffffff;
+    }
+    button.primary:disabled { opacity: 0.55; cursor: wait; }
+    select, input[type="text"], input[type="number"], input[type="datetime-local"], input[type="date"] {
+      width: 100%;
+      padding: 6px 8px;
+    }
+    input[type="range"] { width: 100%; border: none; background: transparent; accent-color: var(--accent); }
+    .layout {
+      display: grid;
+      grid-template-columns: 330px minmax(0, 1fr);
+      gap: 14px;
+      padding: 14px 18px;
+      max-width: 1600px;
+      margin: 0 auto;
+    }
+    @media (max-width: 960px) {
+      .layout { grid-template-columns: 1fr; padding: 10px; }
+    }
+    .sidebar, .main { display: flex; flex-direction: column; gap: 12px; min-width: 0; }
+    .box {
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 12px 14px;
+    }
+    .tabs {
+      display: grid;
+      grid-template-columns: repeat(3, 1fr);
+      gap: 4px;
+      background: var(--card);
+      padding: 4px;
+      border-radius: 8px;
+      border: 1px solid var(--border);
+    }
+    .tab {
+      border: none;
+      background: transparent;
+      color: var(--muted);
+      padding: 6px 4px;
+      border-radius: 6px;
+      font-size: 12px;
+    }
+    .tab.active {
+      background: var(--accent-strong);
+      color: #ffffff;
+    }
+    .preset-strip {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 6px;
+    }
+    .pill {
+      padding: 4px 9px;
+      font-size: 11px;
+      border-radius: 999px;
+      background: var(--card);
+      border: 1px solid var(--border);
+      color: var(--muted);
+    }
+    .pill.active, .pill:hover {
+      color: var(--fg);
+      border-color: var(--accent);
+    }
+    .field-grid {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 9px;
+    }
+    .field { display: flex; flex-direction: column; gap: 4px; }
+    .field.full { grid-column: 1 / -1; }
+    .field label {
+      font-size: 11px;
+      font-weight: 600;
+      color: var(--muted);
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+    }
+    .check-row {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      font-size: 12px;
+      color: var(--fg);
+    }
+    .check-row input { width: auto; }
+    .kpi-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(135px, 1fr));
+      gap: 8px;
+    }
+    .kpi {
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 8px 10px;
+    }
+    .kpi .k-lbl { font-size: 11px; color: var(--muted); }
+    .kpi .k-val { font-size: 15px; font-weight: 700; font-variant-numeric: tabular-nums; margin-top: 2px; }
+    .kpi .k-sub { font-size: 11px; color: var(--muted); margin-top: 1px; }
+    .canvas-wrap {
+      position: relative;
+      border-radius: 8px;
+      overflow: hidden;
+      border: 1px solid var(--border);
+      background: var(--canvas-bg);
+    }
+    canvas { display: block; width: 100%; }
+    .overlay-tl {
+      position: absolute; top: 8px; left: 10px;
+      background: var(--halo); border: 1px solid var(--border);
+      padding: 4px 9px; border-radius: 6px; font-size: 12px; font-weight: 600;
+      pointer-events: none;
+    }
+    .overlay-br {
+      position: absolute; bottom: 8px; right: 10px;
+      display: flex; align-items: center; gap: 10px;
+      background: var(--halo); border: 1px solid var(--border);
+      padding: 3px 9px; border-radius: 6px; font-size: 11px;
+      pointer-events: none;
+    }
+    .dot { display: inline-block; width: 8px; height: 8px; border-radius: 999px; margin-right: 4px; }
+    .playbar {
+      display: flex; align-items: center; gap: 10px; flex-wrap: wrap;
+      padding-top: 4px;
+    }
+    .hud-mono {
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 12px;
+      font-variant-numeric: tabular-nums;
+      display: flex; gap: 12px; flex-wrap: wrap;
+    }
+    .cards-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(240px, 1fr));
+      gap: 8px;
+    }
+    .station-card {
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 9px 11px;
+    }
+    .station-card .st-title { font-weight: 700; font-size: 12.5px; }
+    .station-card .st-meta { font-size: 11.5px; color: var(--muted); margin-top: 3px; }
+    .cli-bar {
+      display: flex; align-items: center; gap: 8px;
+      background: var(--card); border: 1px solid var(--border);
+      border-radius: 8px; padding: 7px 10px;
+    }
+    .cli-bar code {
+      flex: 1;
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 11.5px;
+      color: var(--accent);
+      overflow-x: auto;
+      white-space: nowrap;
+    }
+    table { width: 100%; border-collapse: collapse; font-size: 12px; }
+    th, td { padding: 6px 8px; border-bottom: 1px solid var(--border); text-align: left; font-variant-numeric: tabular-nums; }
+    th { color: var(--muted); font-weight: 600; font-size: 11px; text-transform: uppercase; }
+    .hidden { display: none !important; }
+    .status-msg { font-size: 11.5px; color: var(--muted); min-height: 16px; }
+  </style>
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <div class="brand-dot"></div>
+      <div>
+        <h1>DriveCycle Studio</h1>
+        <span>Map-Based Synthetic Drive Cycle, Weather Friction, Station Snapping &amp; Fleet Simulator</span>
+      </div>
+    </div>
+    <div class="top-actions">
+      <span id="modeBadge" class="badge">Connecting…</span>
+      <a href="https://github.com/kmrn90/drivecycle-gen" target="_blank" rel="noopener" style="color:var(--muted);text-decoration:none;font-weight:600;font-size:12px;">GitHub Repo ↗</a>
+      <button id="themeBtn" type="button">Light Mode</button>
+    </div>
+  </header>
+
+  <main class="layout">
+    <!-- Left Settings Panel -->
+    <aside class="sidebar">
+      <div class="box" style="display:flex;flex-direction:column;gap:10px;">
+        <div class="tabs">
+          <button class="tab active" data-mode="trip" type="button">Single Trip</button>
+          <button class="tab" data-mode="road-trip" type="button">Road Trip</button>
+          <button class="tab" data-mode="fleet" type="button">Fleet</button>
+        </div>
+
+        <div>
+          <div style="font-size:11px;font-weight:600;color:var(--muted);margin-bottom:5px;">QUICK SCENARIOS</div>
+          <div id="presetStrip" class="preset-strip"></div>
+        </div>
+
+        <div class="field-grid">
+          <div class="field full">
+            <label>Region</label>
+            <select id="regionSel"></select>
+          </div>
+
+          <div class="field route-only">
+            <label>Origin</label>
+            <select id="originSel"></select>
+          </div>
+          <div class="field route-only">
+            <label>Destination</label>
+            <select id="destSel"></select>
+          </div>
+
+          <div class="field full route-only">
+            <label>Departure Date &amp; Time</label>
+            <input id="dtInput" type="datetime-local" value="2026-07-11T08:30" />
+          </div>
+
+          <div class="field route-only">
+            <label>Driver Style</label>
+            <select id="styleSel">
+              <option value="calm">Calm (25% tier)</option>
+              <option value="moderate" selected>Moderate (55% tier)</option>
+              <option value="aggressive">Aggressive (20% tier)</option>
+              <option value="sample">Sample (25/55/20%)</option>
+            </select>
+          </div>
+          <div class="field route-only">
+            <label>Traffic Regime</label>
+            <select id="trafficSel">
+              <option value="auto" selected>Auto (Time + Seasonal)</option>
+              <option value="free_flow">Free Flow</option>
+              <option value="moderate">Moderate</option>
+              <option value="rush_hour">Rush Hour</option>
+            </select>
+          </div>
+
+          <div class="field">
+            <label>Road Surface / Friction</label>
+            <select id="condSel">
+              <option value="dry" selected>Dry (μ = 0.85)</option>
+              <option value="rain">Rain (μ = 0.62)</option>
+              <option value="heavy_rain">Heavy Rain (μ = 0.48)</option>
+              <option value="snow">Snow (μ = 0.32)</option>
+              <option value="ice">Ice (μ = 0.18)</option>
+              <option value="auto">Auto (Temp-Aware)</option>
+            </select>
+          </div>
+          <div class="field">
+            <label>Ambient Temp Model</label>
+            <select id="weatherSel">
+              <option value="climatology" selected>Climatology (Date)</option>
+              <option value="denver_winter">Denver Winter</option>
+              <option value="denver_summer">Denver Summer</option>
+              <option value="detroit_winter">Detroit Winter</option>
+              <option value="detroit_summer">Detroit Summer</option>
+              <option value="detroit_extreme_cold">Extreme Cold (-14°C)</option>
+            </select>
+          </div>
+
+          <div class="field full route-only">
+            <label>Grade Load / Towing Factor <span id="loadVal" style="color:var(--accent)">1.0x (Unladen)</span></label>
+            <input id="loadRange" type="range" min="1.0" max="2.0" step="0.1" value="1.0" />
+          </div>
+
+          <!-- Road-trip station snapping controls -->
+          <div class="field rt-only hidden">
+            <label>Stop Mode</label>
+            <select id="stopModeSel">
+              <option value="both" selected>Charge + Refuel</option>
+              <option value="charge">EV DC Fast Only</option>
+              <option value="refuel">Refuel Only</option>
+            </select>
+          </div>
+          <div class="field rt-only hidden">
+            <label>Auto-Stop Every (km)</label>
+            <input id="autoKmInput" type="number" min="0" max="500" step="10" value="150" />
+          </div>
+          <div class="field rt-only hidden">
+            <label>Stop Dwell (min)</label>
+            <input id="dwellInput" type="number" min="5" max="60" step="1" value="20" />
+          </div>
+          <div class="field rt-only hidden">
+            <label>Seed</label>
+            <input id="seedInput" type="number" min="0" max="9999" value="42" />
+          </div>
+          <div class="field full rt-only hidden">
+            <label class="check-row">
+              <input id="snapCheck" type="checkbox" checked />
+              Snap stops to real OSM / corridor charging &amp; fuel stations
+            </label>
+          </div>
+
+          <!-- Fleet controls -->
+          <div class="field fleet-only hidden">
+            <label>Drivers</label>
+            <input id="fleetDrivers" type="number" min="2" max="20" value="6" />
+          </div>
+          <div class="field fleet-only hidden">
+            <label>Days</label>
+            <input id="fleetDays" type="number" min="1" max="14" value="7" />
+          </div>
+          <div class="field full fleet-only hidden">
+            <label>Start Date</label>
+            <input id="fleetStartDate" type="date" value="2026-01-19" />
+          </div>
+        </div>
+
+        <div style="display:flex;gap:8px;margin-top:2px;">
+          <button id="runBtn" class="primary" type="button" style="flex:1;">Run Simulation</button>
+          <button id="csvBtn" type="button" title="Download drive cycle CSV">CSV</button>
+          <button id="jsonBtn" type="button" title="Download JSON payload">JSON</button>
+        </div>
+        <div id="statusMsg" class="status-msg"></div>
+      </div>
+
+      <div class="box" style="font-size:12px;color:var(--muted);">
+        <div style="font-weight:700;color:var(--fg);margin-bottom:4px;">Run Locally for Full OSMnx + Valhalla + Overpass</div>
+        Run <code style="color:var(--accent)">drivecycle-gen ui</code> locally to unlock arbitrary origin/destination routing, live OSM Overpass station queries, and 20 Hz <code>.npz</code> / <code>.mat</code> exports. On GitHub Pages, tweaking Driver Style, Road Friction (Dry/Rain/Snow/Ice), Traffic, and Towing Load dynamically re-synthesizes physics live over real Valhalla/OSM corridors.
+      </div>
+    </aside>
+
+    <!-- Right Visualization Area -->
+    <section class="main">
+      <!-- KPI Cards -->
+      <div id="kpiGrid" class="kpi-grid"></div>
+
+      <!-- Route + Telemetry Panel (Trip & Road-Trip modes) -->
+      <div id="routePanel" class="box" style="display:flex;flex-direction:column;gap:10px;">
+        <div class="canvas-wrap">
+          <canvas id="mapCanvas" style="height:290px;"></canvas>
+          <div id="mapBadge" class="overlay-tl">Loading…</div>
+          <div class="overlay-br">
+            <span><i class="dot" style="background:#22c55e"></i>Free</span>
+            <span><i class="dot" style="background:#f59e0b"></i>Mod</span>
+            <span><i class="dot" style="background:#f97316"></i>Slow</span>
+            <span><i class="dot" style="background:#ef4444"></i>Stop</span>
+            <span><i class="dot" style="background:#38bdf8"></i>Station</span>
+          </div>
+        </div>
+
+        <div class="canvas-wrap">
+          <canvas id="profCanvas" style="height:175px;cursor:crosshair;"></canvas>
+        </div>
+
+        <div class="playbar">
+          <button id="playBtn" type="button" style="min-width:68px;">Play</button>
+          <input id="scrub" type="range" min="0" max="100" value="0" style="flex:1;min-width:120px;" />
+          <div class="hud-mono">
+            <span id="hudDist">0.0 km</span>
+            <span id="hudSpd" style="font-weight:700;">0.0 kph</span>
+            <span id="hudElev">0 m</span>
+            <span id="hudGrade">+0.0%</span>
+            <span id="hudTemp">15.0°C</span>
+          </div>
+        </div>
+      </div>
+
+      <!-- Snapped Real-World Stations / Legs Drawer -->
+      <div id="stopsBox" class="box hidden">
+        <div style="font-size:11px;font-weight:700;color:var(--muted);margin-bottom:8px;text-transform:uppercase;">Snapped Real-World Charging &amp; Refueling Stops</div>
+        <div id="stopsGrid" class="cards-grid"></div>
+      </div>
+
+      <!-- Fleet Breakdown Panel -->
+      <div id="fleetPanel" class="box hidden" style="display:flex;flex-direction:column;gap:10px;">
+        <div style="font-weight:700;font-size:14px;">Multi-Day Fleet Cohort Summary (25% Calm / 55% Moderate / 20% Aggressive)</div>
+        <div id="fleetTableWrap" style="overflow-x:auto;"></div>
+      </div>
+
+      <!-- Reproducible CLI Command -->
+      <div class="cli-bar">
+        <span style="font-size:11px;font-weight:700;color:var(--muted);">CLI</span>
+        <code id="cliCode">drivecycle-gen ...</code>
+        <button id="copyCliBtn" type="button" style="padding:4px 9px;font-size:11px;">Copy</button>
+      </div>
+    </section>
+  </main>
+
+<script>
+const TRAFFIC_COLORS = ['#22c55e', '#f59e0b', '#f97316', '#ef4444'];
+const COND_PARAMS = {
+  dry:        { mu: 0.85, spd: 1.00, acc: 1.00, gradePen: 0.00, congBoost: 0.00 },
+  rain:       { mu: 0.62, spd: 0.93, acc: 0.86, gradePen: 0.15, congBoost: 0.10 },
+  heavy_rain: { mu: 0.48, spd: 0.85, acc: 0.74, gradePen: 0.35, congBoost: 0.18 },
+  snow:       { mu: 0.32, spd: 0.75, acc: 0.56, gradePen: 0.90, congBoost: 0.26 },
+  ice:        { mu: 0.18, spd: 0.60, acc: 0.38, gradePen: 1.45, congBoost: 0.36 },
+  auto:       { mu: 0.62, spd: 0.93, acc: 0.86, gradePen: 0.15, congBoost: 0.10 },
+};
+const STYLE_MULT = { calm: 0.93, moderate: 1.00, aggressive: 1.08, sample: 1.00 };
+const TRAFFIC_MULT = { auto: 1.00, free_flow: 1.05, moderate: 0.96, rush_hour: 0.82 };
+
+let isLive = false;
+let appConfig = null;
+let demoBundle = null;
+let activeMode = 'trip';
+let activePresetId = null;
+let basePayload = null;
+let currentPayload = null;
+let ptIdx = 0;
+let playing = false;
+let rafId = null;
+let lastTs = 0;
+
+const $ = (id) => document.getElementById(id);
+
+function setStatus(msg) { $('statusMsg').textContent = msg; }
+
+function syncModeUI() {
+  document.querySelectorAll('.tab').forEach(b => b.classList.toggle('active', b.dataset.mode === activeMode));
+  document.querySelectorAll('.route-only').forEach(el => el.classList.toggle('hidden', activeMode === 'fleet'));
+  document.querySelectorAll('.rt-only').forEach(el => el.classList.toggle('hidden', activeMode !== 'road-trip'));
+  document.querySelectorAll('.fleet-only').forEach(el => el.classList.toggle('hidden', activeMode !== 'fleet'));
+  $('routePanel').classList.toggle('hidden', activeMode === 'fleet');
+  $('fleetPanel').classList.toggle('hidden', activeMode !== 'fleet');
+  if (activeMode === 'fleet') $('stopsBox').classList.add('hidden');
+}
+
+function populateRegions() {
+  const regSel = $('regionSel');
+  regSel.innerHTML = '';
+  for (const [key, r] of Object.entries(appConfig.regions)) {
+    const opt = document.createElement('option');
+    opt.value = key;
+    opt.textContent = r.display_name;
+    regSel.appendChild(opt);
+  }
+  populateAnchors();
+}
+
+function populateAnchors(origVal, destVal) {
+  const reg = appConfig.regions[$('regionSel').value];
+  if (!reg) return;
+  const oSel = $('originSel'), dSel = $('destSel');
+  oSel.innerHTML = ''; dSel.innerHTML = '';
+  for (const a of reg.anchors) {
+    const o1 = document.createElement('option'); o1.value = a.id; o1.textContent = a.name; oSel.appendChild(o1);
+    const o2 = document.createElement('option'); o2.value = a.id; o2.textContent = a.name; dSel.appendChild(o2);
+  }
+  if (origVal && reg.anchors.some(a => a.id === origVal)) oSel.value = origVal;
+  if (destVal && reg.anchors.some(a => a.id === destVal)) dSel.value = destVal;
+  else if (reg.anchors.length > 1) dSel.selectedIndex = Math.min(1, reg.anchors.length - 1);
+}
+
+function buildPresetPills() {
+  const strip = $('presetStrip');
+  strip.innerHTML = '';
+  const presets = demoBundle ? demoBundle.presets : [];
+  for (const pr of presets) {
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'pill';
+    btn.dataset.pid = pr.preset_id;
+    btn.textContent = pr.title.split('·')[0].trim() + (pr.preset_id === 'ike_snow' ? ' (Snow)' : '');
+    btn.addEventListener('click', () => loadPreset(pr.preset_id));
+    strip.appendChild(btn);
+  }
+  const fBtn = document.createElement('button');
+  fBtn.type = 'button';
+  fBtn.className = 'pill';
+  fBtn.dataset.pid = 'fleet_co';
+  fBtn.textContent = '6-Driver CO Fleet';
+  fBtn.addEventListener('click', () => {
+    activeMode = 'fleet';
+    activePresetId = 'fleet_co';
+    syncModeUI();
+    highlightPills();
+    if (demoBundle && demoBundle.sample_fleet) renderFleet(demoBundle.sample_fleet);
+  });
+  strip.appendChild(fBtn);
+}
+
+function highlightPills() {
+  document.querySelectorAll('.pill').forEach(p => p.classList.toggle('active', p.dataset.pid === activePresetId));
+}
+
+function loadPreset(pid) {
+  if (!demoBundle) return;
+  const pr = demoBundle.presets.find(p => p.preset_id === pid);
+  if (!pr) return;
+  activePresetId = pid;
+  const pa = pr.params || {};
+  activeMode = pa.mode || 'trip';
+  syncModeUI();
+  highlightPills();
+  $('regionSel').value = pa.region || pr.region;
+  populateAnchors(pa.origin, pa.destination);
+  if (pa.datetime) $('dtInput').value = pa.datetime;
+  if (pa.style) $('styleSel').value = pa.style;
+  if (pa.condition) $('condSel').value = pa.condition;
+  if (pa.weather) $('weatherSel').value = pa.weather;
+  if (pa.traffic) $('trafficSel').value = pa.traffic;
+  $('loadRange').value = String(pa.load_factor || 1.0);
+  updateLoadLabel();
+  if (pa.stop_mode) $('stopModeSel').value = pa.stop_mode;
+  if (pa.auto_stops_km !== undefined) $('autoKmInput').value = String(pa.auto_stops_km);
+  if (pa.stop_min !== undefined) $('dwellInput').value = String(pa.stop_min);
+  $('snapCheck').checked = pa.snap_stops !== false;
+
+  basePayload = structuredClone(pr);
+  currentPayload = structuredClone(pr);
+  ptIdx = 0;
+  renderRoutePayload(currentPayload);
+  setStatus(isLive ? 'Loaded preset. Adjust any settings and click Run Simulation for live Python routing.' : 'Loaded real Valhalla/OSM preset. Tweak style, weather friction, traffic, or towing load and click Run Simulation.');
+}
+
+function updateLoadLabel() {
+  const v = parseFloat($('loadRange').value);
+  $('loadVal').textContent = v.toFixed(1) + 'x ' + (v <= 1.05 ? '(Unladen)' : (v < 1.5 ? '(Loaded)' : '(Heavy Tow)'));
+}
+
+function buildCliCommand() {
+  const region = $('regionSel').value;
+  const orig = $('originSel').value;
+  const dest = $('destSel').value;
+  const dt = $('dtInput').value || '2026-07-11T08:30';
+  const style = $('styleSel').value;
+  const traffic = $('trafficSel').value;
+  const cond = $('condSel').value;
+  const weather = $('weatherSel').value;
+  const load = parseFloat($('loadRange').value).toFixed(1);
+  const seed = $('seedInput').value || '42';
+  const router = region === 'metro_detroit_north' ? 'osmnx' : 'valhalla';
+
+  if (activeMode === 'fleet') {
+    return `drivecycle-gen fleet --region ${region} --router ${router} --drivers ${$('fleetDrivers').value} --days ${$('fleetDays').value} --start-date ${$('fleetStartDate').value} --weather ${weather} --condition ${cond} --seed ${seed}`;
+  }
+  if (activeMode === 'road-trip') {
+    const sm = $('stopModeSel').value;
+    const akm = parseFloat($('autoKmInput').value || '0');
+    return `drivecycle-gen road-trip --region ${region} --router valhalla --from ${orig} --to ${dest}`
+      + (akm > 0 ? ` --auto-stops-km ${akm}` : '')
+      + (sm === 'refuel' ? ' --no-plug --refuel-stops' : (sm === 'both' ? ' --refuel-stops' : ''))
+      + ` --stop-min ${$('dwellInput').value} --datetime ${dt} --style ${style} --weather ${weather} --condition ${cond} --load-factor ${load} --seed ${seed}`;
+  }
+  return `drivecycle-gen trip --region ${region} --router ${router} --from ${orig} --to ${dest} --datetime ${dt} --style ${style} --weather ${weather} --condition ${cond} --load-factor ${load}`
+    + (traffic !== 'auto' ? ` --traffic ${traffic}` : '') + ` --seed ${seed}`;
+}
+
+// Client-side physics re-synthesis for static GitHub Pages mode (preserves real Valhalla/OSM geometry & DEM elevation)
+function resynthesizeClientDemo() {
+  if (!basePayload) return;
+  const out = structuredClone(basePayload);
+  const baseCond = (basePayload.summary && basePayload.summary.weather_condition) || 'dry';
+  const baseLoad = (basePayload.summary && basePayload.summary.grade_load_factor) || 1.0;
+  const baseStyle = (basePayload.params && basePayload.params.style) || 'moderate';
+
+  const tgtCond = $('condSel').value;
+  const tgtStyle = $('styleSel').value;
+  const tgtTraffic = $('trafficSel').value;
+  const tgtLoad = parseFloat($('loadRange').value);
+
+  const bc = COND_PARAMS[baseCond] || COND_PARAMS.dry;
+  const tc = COND_PARAMS[tgtCond] || COND_PARAMS.dry;
+  const styleRatio = (STYLE_MULT[tgtStyle] || 1.0) / (STYLE_MULT[baseStyle] || 1.0);
+  const weatherRatio = tc.spd / bc.spd;
+  const trafficRatio = TRAFFIC_MULT[tgtTraffic] || 1.0;
+
+  const spds = out.prof.speed_kph;
+  const grades = out.prof.grade_pct;
+  const dists = out.prof.dist_km;
+  const sls = out.prof.speed_limit_kph || spds.map(() => 95);
+  const newSpds = [];
+  let sumSpd = 0, maxSpd = 0, movingN = 0;
+
+  for (let i = 0; i < spds.length; i++) {
+    const v0 = spds[i];
+    if (v0 < 3.0) { newSpds.push(v0); continue; }
+    const g = grades[i];
+    let v = v0 * styleRatio * weatherRatio * trafficRatio;
+    // Grade load & snow/ice traction trim delta relative to base scenario
+    const loadTrimDelta = (Math.abs(g) > 4.0) ? (Math.abs(g) - 4.0) * 1.9 * (Math.pow(tgtLoad, 1.3) - Math.pow(baseLoad, 1.3)) : 0;
+    const tractionDelta = (Math.abs(g) > 2.5) ? (Math.abs(g) - 2.5) * 3.6 * (tc.gradePen - bc.gradePen) : 0;
+    v = Math.max(12.0, Math.min(148.0, v - loadTrimDelta - tractionDelta));
+    newSpds.push(Math.round(v * 10) / 10);
+    sumSpd += v;
+    if (v > maxSpd) maxSpd = v;
+    movingN++;
+  }
+  out.prof.speed_kph = newSpds;
+
+  // Recolor traffic segments smoothly using new speed ratio
+  const segFactor = styleRatio * weatherRatio * trafficRatio;
+  out.segs = out.segs.map(([coords, cIdx]) => {
+    let nc = cIdx;
+    if (segFactor < 0.72) nc = Math.min(3, cIdx + 2);
+    else if (segFactor < 0.88) nc = Math.min(3, cIdx + 1);
+    else if (segFactor > 1.08 && cIdx > 0) nc = Math.max(0, cIdx - 1);
+    return [coords, nc];
+  });
+
+  const meanSpd = movingN > 0 ? Math.round((sumSpd / movingN) * 10) / 10 : out.summary.mean_speed_kph;
+  const driveMin = meanSpd > 1 ? Math.round((out.summary.distance_km / meanSpd) * 60 * 10) / 10 : out.summary.drive_min;
+  out.summary.mean_speed_kph = meanSpd;
+  out.summary.max_speed_kph = Math.round(maxSpd * 10) / 10;
+  out.summary.drive_min = driveMin;
+  out.summary.weather_condition = tgtCond;
+  out.summary.road_friction_mu = tc.mu;
+  out.summary.driving_style = tgtStyle;
+  out.summary.grade_load_factor = tgtLoad;
+  out.summary.a_rms_mps2 = Math.round(out.summary.a_rms_mps2 * (tc.acc / bc.acc) * styleRatio * 1000) / 1000;
+  out.cli_command = buildCliCommand();
+
+  currentPayload = out;
+  renderRoutePayload(currentPayload);
+  setStatus(`Re-synthesized live in browser: ${tgtStyle} · ${tgtCond} (μ=${tc.mu.toFixed(2)}) · ${tgtLoad.toFixed(1)}x load.`);
+}
+
+async function runSimulation() {
+  const btn = $('runBtn');
+  if (!isLive) {
+    if (activeMode === 'fleet') {
+      if (demoBundle && demoBundle.sample_fleet) renderFleet(demoBundle.sample_fleet);
+      setStatus('Showing pre-computed 6-driver Colorado fleet. Run `drivecycle-gen ui` locally to generate custom fleets.');
+      return;
+    }
+    resynthesizeClientDemo();
+    return;
+  }
+
+  btn.disabled = true;
+  setStatus('Running Python simulation (routing + elevation + weather friction + IDM traffic)…');
+  try {
+    let url = '/api/run/trip';
+    let body = {};
+    if (activeMode === 'trip') {
+      body = {
+        region: $('regionSel').value,
+        origin: $('originSel').value,
+        destination: $('destSel').value,
+        datetime: $('dtInput').value,
+        style: $('styleSel').value,
+        traffic: $('trafficSel').value,
+        weather: $('weatherSel').value,
+        condition: $('condSel').value,
+        load_factor: parseFloat($('loadRange').value),
+        router: $('regionSel').value === 'metro_detroit_north' ? 'osmnx' : 'valhalla',
+        seed: parseInt($('seedInput').value || '42', 10),
+      };
+    } else if (activeMode === 'road-trip') {
+      url = '/api/run/road-trip';
+      body = {
+        region: $('regionSel').value,
+        origin: $('originSel').value,
+        destination: $('destSel').value,
+        datetime: $('dtInput').value,
+        style: $('styleSel').value,
+        weather: $('weatherSel').value,
+        condition: $('condSel').value,
+        load_factor: parseFloat($('loadRange').value),
+        stop_mode: $('stopModeSel').value,
+        auto_stops_km: parseFloat($('autoKmInput').value || '0'),
+        stop_min: parseFloat($('dwellInput').value || '20'),
+        snap_stops: $('snapCheck').checked,
+        use_overpass: true,
+        seed: parseInt($('seedInput').value || '42', 10),
+      };
+    } else {
+      url = '/api/run/fleet';
+      body = {
+        region: $('regionSel').value,
+        drivers: parseInt($('fleetDrivers').value || '6', 10),
+        days: parseInt($('fleetDays').value || '7', 10),
+        start_date: $('fleetStartDate').value,
+        weather: $('weatherSel').value,
+        condition: $('condSel').value,
+        seed: parseInt($('seedInput').value || '42', 10),
+      };
+    }
+
+    const resp = await fetch(url, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+    });
+    const data = await resp.json();
+    if (!resp.ok) throw new Error(data.error || 'Simulation failed');
+
+    if (activeMode === 'fleet') {
+      renderFleet(data);
+    } else {
+      basePayload = structuredClone(data);
+      currentPayload = data;
+      ptIdx = 0;
+      renderRoutePayload(currentPayload);
+    }
+    setStatus('Live Python simulation complete.');
+  } catch (err) {
+    setStatus('Error: ' + err.message);
+  } finally {
+    btn.disabled = false;
+  }
+}
+
+function renderKPIs(items) {
+  const grid = $('kpiGrid');
+  grid.innerHTML = '';
+  for (const [lbl, val, sub] of items) {
+    const d = document.createElement('div');
+    d.className = 'kpi';
+    d.innerHTML = `<div class="k-lbl">${lbl}</div><div class="k-val">${val}</div><div class="k-sub">${sub || ''}</div>`;
+    grid.appendChild(d);
+  }
+}
+
+function renderRoutePayload(payload) {
+  const s = payload.summary;
+  renderKPIs([
+    ['Distance', `${s.distance_km.toFixed(1)} km`, `${payload.legs.length} leg(s)`],
+    ['Drive / Stop Time', `${s.drive_min.toFixed(1)} min`, s.stop_min > 0 ? `+ ${s.stop_min.toFixed(1)} min stop` : 'Non-stop'],
+    ['Avg / Max Speed', `${s.mean_speed_kph.toFixed(1)} kph`, `Peak ${s.max_speed_kph.toFixed(1)} kph`],
+    ['Elevation & Grade', `+${Math.round(s.elevation_gain_m)} m`, `[${s.grade_min_pct.toFixed(1)}%, +${s.grade_max_pct.toFixed(1)}%]`],
+    ['Surface & Temp', `${s.weather_condition} (μ=${Number(s.road_friction_mu).toFixed(2)})`, `${s.amb_temp_mean_c.toFixed(1)}°C${s.cold_soak_active ? ' · Cold Soak' : ''}`],
+    ['Dynamics & Traffic', `${s.a_rms_mps2.toFixed(2)} m/s² RMS`, `${s.stop_count} stops · IDM ${Math.round(s.idm_active_share * 100)}%`],
+  ]);
+
+  $('cliCode').textContent = payload.cli_command || buildCliCommand();
+  $('mapBadge').textContent = `${payload.title} · ${s.driving_style} · ${s.weather_condition} (μ=${Number(s.road_friction_mu).toFixed(2)})`;
+
+  // Render real-world snapped station cards if stops exist
+  if (payload.stops && payload.stops.length > 0) {
+    $('stopsBox').classList.remove('hidden');
+    const sg = $('stopsGrid');
+    sg.innerHTML = '';
+    for (const st of payload.stops) {
+      const card = document.createElement('div');
+      card.className = 'station-card';
+      const icon = st.plugged_in && st.refueled ? '⚡⛽' : (st.plugged_in ? '⚡' : (st.refueled ? '⛽' : '🅿️'));
+      const kw = st.plugged_in && st.charger_kw > 0 ? ` · ${Math.round(st.charger_kw)} kW` : '';
+      const plugs = st.plugs && st.plugs.length ? ` · ${st.plugs.join(', ')}` : '';
+      card.innerHTML = `
+        <div class="st-title">${icon} ${st.name}</div>
+        <div class="st-meta">${st.stop_type.replace(/_/g, ' ')}${kw}${plugs}</div>
+        <div class="st-meta">@ ${st.dist_km.toFixed(1)} km · Dwell ${st.duration_min.toFixed(1)} min · Source: ${st.source}${st.detour_km ? ` (${st.detour_km} km off-corridor)` : ''}</div>
+      `;
+      sg.appendChild(card);
+    }
+  } else {
+    $('stopsBox').classList.add('hidden');
+  }
+
+  drawAll();
+}
+
+function renderFleet(data) {
+  const fl = data.fleet;
+  const sm = fl.summary;
+  const tc = fl.tier_counts;
+  renderKPIs([
+    ['Fleet Size', `${fl.n_drivers} drivers`, `${fl.days} days · ${fl.region}`],
+    ['Total Trips', `${sm.total_trips}`, `${sm.total_distance_km.toFixed(1)} km total`],
+    ['Cohort Mix', `${tc.calm}C / ${tc.moderate}M / ${tc.aggressive}A`, '25% / 55% / 20% target'],
+    ['Charge Stops', `${sm.total_charge_stops}`, `Refuel stops: ${sm.total_refuel_stops}`],
+    ['Weather Mode', `${fl.weather}`, `Condition: ${fl.weather_condition || 'auto'}`],
+  ]);
+  $('cliCode').textContent = data.cli_command || buildCliCommand();
+
+  let html = `<table><thead><tr><th>Driver</th><th>Persona</th><th>Tier / z</th><th>Trips</th><th>Distance</th><th>Mean / Max kph</th><th>RMS Accel</th><th>Charge / Refuel</th></tr></thead><tbody>`;
+  for (const d of fl.drivers) {
+    html += `<tr>
+      <td><strong>${d.driver_id}</strong></td>
+      <td>${d.persona}</td>
+      <td>${d.driving_tier} (${d.aggressiveness_z >= 0 ? '+' : ''}${d.aggressiveness_z.toFixed(2)})</td>
+      <td>${d.trips}</td>
+      <td>${d.distance_km.toFixed(1)} km</td>
+      <td>${d.mean_speed_kph.toFixed(1)} / ${d.max_speed_kph.toFixed(1)}</td>
+      <td>${d.mean_a_rms_mps2.toFixed(3)} m/s²</td>
+      <td>⚡ ${d.charge_stops} / ⛽ ${d.refuel_stops}</td>
+    </tr>`;
+  }
+  html += '</tbody></table>';
+  $('fleetTableWrap').innerHTML = html;
+}
+
+function setupCanvas(canvas, cssH) {
+  const dpr = Math.min(window.devicePixelRatio || 1, 2);
+  const w = Math.max(280, canvas.clientWidth || 720);
+  canvas.width = Math.round(w * dpr);
+  canvas.height = Math.round(cssH * dpr);
+  const ctx = canvas.getContext('2d');
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  return { ctx, w, h: cssH };
+}
+
+function cssVar(name) { return getComputedStyle(document.documentElement).getPropertyValue(name).trim(); }
+
+function drawMap() {
+  if (!currentPayload) return;
+  const { ctx, w, h } = setupCanvas($('mapCanvas'), 290);
+  const fg = cssVar('--fg'), muted = cssVar('--muted'), grid = cssVar('--grid'), halo = cssVar('--halo');
+  ctx.clearRect(0, 0, w, h);
+
+  let minLat = 90, maxLat = -90, minLon = 180, maxLon = -180;
+  for (const [coords] of currentPayload.segs) {
+    for (let i = 0; i < coords.length; i += 2) {
+      if (coords[i] < minLat) minLat = coords[i];
+      if (coords[i] > maxLat) maxLat = coords[i];
+      if (coords[i + 1] < minLon) minLon = coords[i + 1];
+      if (coords[i + 1] > maxLon) maxLon = coords[i + 1];
+    }
+  }
+  const padLat = Math.max((maxLat - minLat) * 0.22, 0.015);
+  const padLon = Math.max((maxLon - minLon) * 0.14, 0.025);
+  minLat -= padLat; maxLat += padLat; minLon -= padLon; maxLon += padLon;
+
+  const midLat = 0.5 * (minLat + maxLat);
+  const cosLat = Math.cos(midLat * Math.PI / 180);
+  const spanX = (maxLon - minLon) * cosLat;
+  const spanY = maxLat - minLat;
+  const padX = 28, padY = 30;
+  const scale = Math.min((w - padX * 2) / spanX, (h - padY * 2) / spanY);
+  const ox = padX + ((w - padX * 2) - spanX * scale) * 0.5;
+  const oy = padY + ((h - padY * 2) - spanY * scale) * 0.5;
+  const proj = (lat, lon) => [ox + (lon - minLon) * cosLat * scale, oy + (maxLat - lat) * scale];
+
+  // Grid
+  ctx.strokeStyle = grid; ctx.lineWidth = 1;
+  for (let i = 1; i < 8; i++) { const gx = (w * i) / 8; ctx.beginPath(); ctx.moveTo(gx, 0); ctx.lineTo(gx, h); ctx.stroke(); }
+  for (let i = 1; i < 5; i++) { const gy = (h * i) / 5; ctx.beginPath(); ctx.moveTo(0, gy); ctx.lineTo(w, gy); ctx.stroke(); }
+
+  // Route casing + traffic segments
+  ctx.lineCap = 'round'; ctx.lineJoin = 'round';
+  for (const [coords] of currentPayload.segs) {
+    if (coords.length < 4) continue;
+    ctx.beginPath();
+    const [x0, y0] = proj(coords[0], coords[1]); ctx.moveTo(x0, y0);
+    for (let i = 2; i < coords.length; i += 2) { const [x, y] = proj(coords[i], coords[i + 1]); ctx.lineTo(x, y); }
+    ctx.strokeStyle = halo; ctx.lineWidth = 7; ctx.stroke();
+  }
+  for (const [coords, cIdx] of currentPayload.segs) {
+    if (coords.length < 4) continue;
+    ctx.beginPath();
+    const [x0, y0] = proj(coords[0], coords[1]); ctx.moveTo(x0, y0);
+    for (let i = 2; i < coords.length; i += 2) { const [x, y] = proj(coords[i], coords[i + 1]); ctx.lineTo(x, y); }
+    ctx.strokeStyle = TRAFFIC_COLORS[cIdx] || TRAFFIC_COLORS[0]; ctx.lineWidth = 3.6; ctx.stroke();
+  }
+
+  // Anchor labels inside viewport
+  ctx.font = '600 11.5px system-ui, sans-serif';
+  const drawn = [];
+  for (const a of (currentPayload.anchors || [])) {
+    const [ax, ay] = proj(a.lat, a.lon);
+    if (ax < 14 || ax > w - 14 || ay < 22 || ay > h - 18) continue;
+    if (drawn.some(([dx, dy]) => Math.hypot(dx - ax, dy - ay) < 58)) continue;
+    drawn.push([ax, ay]);
+    ctx.beginPath(); ctx.arc(ax, ay, 3, 0, Math.PI * 2); ctx.fillStyle = fg; ctx.fill();
+    ctx.textAlign = ax > w * 0.72 ? 'right' : (ax < w * 0.25 ? 'left' : 'center');
+    const tx = ax > w * 0.72 ? ax - 6 : (ax < w * 0.25 ? ax + 6 : ax);
+    ctx.lineWidth = 3; ctx.strokeStyle = halo; ctx.strokeText(a.name.split(',')[0], tx, ay + 15);
+    ctx.fillStyle = muted; ctx.fillText(a.name.split(',')[0], tx, ay + 15);
+  }
+
+  // Real-world station pins
+  for (const st of (currentPayload.stops || [])) {
+    const [sx, sy] = proj(st.lat, st.lon);
+    ctx.beginPath(); ctx.arc(sx, sy, 8, 0, Math.PI * 2); ctx.fillStyle = 'rgba(56,189,248,0.28)'; ctx.fill();
+    ctx.beginPath(); ctx.arc(sx, sy, 5, 0, Math.PI * 2); ctx.fillStyle = '#38bdf8'; ctx.fill();
+    ctx.lineWidth = 2; ctx.strokeStyle = '#ffffff'; ctx.stroke();
+    ctx.font = '700 11.5px system-ui, sans-serif';
+    ctx.textAlign = 'center';
+    ctx.lineWidth = 3; ctx.strokeStyle = halo; ctx.strokeText(st.name.slice(0, 28), sx, sy - 11);
+    ctx.fillStyle = '#38bdf8'; ctx.fillText(st.name.slice(0, 28), sx, sy - 11);
+  }
+
+  // Live vehicle marker
+  const p = currentPayload.prof;
+  if (p && p.lat && p.lat.length) {
+    const [vx, vy] = proj(p.lat[ptIdx], p.lon[ptIdx]);
+    ctx.beginPath(); ctx.arc(vx, vy, 10, 0, Math.PI * 2); ctx.fillStyle = 'rgba(56,189,248,0.32)'; ctx.fill();
+    ctx.beginPath(); ctx.arc(vx, vy, 5.2, 0, Math.PI * 2); ctx.fillStyle = '#0284c7'; ctx.fill();
+    ctx.lineWidth = 2; ctx.strokeStyle = '#ffffff'; ctx.stroke();
+  }
+}
+
+function drawProfile() {
+  if (!currentPayload) return;
+  const p = currentPayload.prof;
+  const dists = p.dist_km, spds = p.speed_kph, elevs = p.elev_m;
+  const n = dists.length;
+  const { ctx, w, h } = setupCanvas($('profCanvas'), 175);
+  const fg = cssVar('--fg'), muted = cssVar('--muted'), grid = cssVar('--grid');
+  ctx.clearRect(0, 0, w, h);
+
+  const padL = 48, padR = 42, padT = 22, padB = 24;
+  const plotW = w - padL - padR, plotH = h - padT - padB;
+  const maxD = dists[n - 1] || 1;
+  const minE = Math.floor((Math.min(...elevs) - 40) / 50) * 50;
+  const maxE = Math.max(minE + 100, Math.ceil((Math.max(...elevs) + 60) / 50) * 50);
+  const maxV = 150;
+
+  const xOf = d => padL + (d / maxD) * plotW;
+  const yElev = e => padT + plotH - ((e - minE) / (maxE - minE)) * plotH;
+  const ySpd = v => padT + plotH - (Math.min(v, maxV) / maxV) * plotH;
+
+  ctx.strokeStyle = grid; ctx.lineWidth = 1; ctx.font = '11.5px system-ui, sans-serif';
+  for (let i = 0; i <= 3; i++) {
+    const f = i / 3, y = padT + plotH * (1 - f);
+    ctx.beginPath(); ctx.moveTo(padL, y); ctx.lineTo(w - padR, y); ctx.stroke();
+    ctx.fillStyle = muted;
+    ctx.textAlign = 'right'; ctx.fillText(Math.round(minE + (maxE - minE) * f) + 'm', padL - 6, y + 4);
+    ctx.textAlign = 'left'; ctx.fillText(Math.round(maxV * f), w - padR + 6, y + 4);
+  }
+
+  // Elevation mountain fill
+  ctx.beginPath(); ctx.moveTo(xOf(dists[0]), padT + plotH);
+  for (let i = 0; i < n; i++) ctx.lineTo(xOf(dists[i]), yElev(elevs[i]));
+  ctx.lineTo(xOf(dists[n - 1]), padT + plotH); ctx.closePath();
+  const g = ctx.createLinearGradient(0, padT, 0, padT + plotH);
+  g.addColorStop(0, 'rgba(56,189,248,0.34)'); g.addColorStop(1, 'rgba(56,189,248,0.03)');
+  ctx.fillStyle = g; ctx.fill();
+
+  ctx.beginPath();
+  for (let i = 0; i < n; i++) { const x = xOf(dists[i]), y = yElev(elevs[i]); if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y); }
+  ctx.strokeStyle = '#38bdf8'; ctx.lineWidth = 2; ctx.stroke();
+
+  // Speed curve
+  ctx.beginPath();
+  for (let i = 0; i < n; i++) { const x = xOf(dists[i]), y = ySpd(spds[i]); if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y); }
+  ctx.strokeStyle = '#f59e0b'; ctx.lineWidth = 1.9; ctx.stroke();
+
+  // Station stop vertical lines
+  for (const st of (currentPayload.stops || [])) {
+    const sx = xOf(st.dist_km);
+    ctx.save(); ctx.setLineDash([4, 4]); ctx.strokeStyle = 'rgba(56,189,248,0.65)';
+    ctx.beginPath(); ctx.moveTo(sx, padT); ctx.lineTo(sx, padT + plotH); ctx.stroke();
+    ctx.fillStyle = '#38bdf8'; ctx.textAlign = 'center';
+    ctx.fillText(st.stop_type.replace(/_/g, '+'), Math.min(Math.max(sx, padL + 40), w - padR - 40), padT + plotH + 17);
+    ctx.restore();
+  }
+
+  // Cursor
+  const cx = xOf(dists[ptIdx]);
+  ctx.strokeStyle = fg; ctx.lineWidth = 1.2;
+  ctx.beginPath(); ctx.moveTo(cx, padT); ctx.lineTo(cx, padT + plotH); ctx.stroke();
+  ctx.beginPath(); ctx.arc(cx, yElev(elevs[ptIdx]), 4, 0, Math.PI * 2); ctx.fillStyle = '#38bdf8'; ctx.fill();
+  ctx.beginPath(); ctx.arc(cx, ySpd(spds[ptIdx]), 4, 0, Math.PI * 2); ctx.fillStyle = '#f59e0b'; ctx.fill();
+
+  ctx.font = '600 12px system-ui, sans-serif';
+  ctx.textAlign = 'left'; ctx.fillStyle = '#38bdf8'; ctx.fillText('DEM Elevation (m)', padL + 4, 15);
+  ctx.textAlign = 'right'; ctx.fillStyle = '#f59e0b'; ctx.fillText('Speed (kph)', w - padR - 4, 15);
+  ctx.font = '11.5px system-ui, sans-serif'; ctx.fillStyle = muted;
+  ctx.textAlign = 'left'; ctx.fillText('0 km', padL, padT + plotH + 17);
+  ctx.textAlign = 'right'; ctx.fillText(maxD.toFixed(1) + ' km', w - padR, padT + plotH + 17);
+
+  $('profCanvas')._plot = { padL, plotW, maxD };
+}
+
+function updateHUD() {
+  if (!currentPayload) return;
+  const p = currentPayload.prof;
+  const n = p.dist_km.length;
+  ptIdx = Math.min(ptIdx, n - 1);
+  $('scrub').max = String(n - 1);
+  $('scrub').value = String(ptIdx);
+  $('hudDist').textContent = `${p.dist_km[ptIdx].toFixed(1)} / ${currentPayload.summary.distance_km.toFixed(1)} km`;
+  $('hudSpd').textContent = `${p.speed_kph[ptIdx].toFixed(1)} kph`;
+  $('hudElev').textContent = `${Math.round(p.elev_m[ptIdx])} m`;
+  const g = p.grade_pct[ptIdx];
+  $('hudGrade').textContent = `${g >= 0 ? '+' : ''}${g.toFixed(1)}%`;
+  $('hudGrade').style.color = Math.abs(g) >= 5 ? (g > 0 ? '#ef4444' : '#38bdf8') : '';
+  $('hudTemp').textContent = `${p.temp_c[ptIdx].toFixed(1)}°C`;
+}
+
+function drawAll() { updateHUD(); drawMap(); drawProfile(); }
+
+function tick(ts) {
+  if (!playing || !currentPayload) return;
+  if (!lastTs) lastTs = ts;
+  if (ts - lastTs >= 60) {
+    lastTs = ts;
+    ptIdx = (ptIdx + 1) % currentPayload.prof.dist_km.length;
+    drawAll();
+  }
+  rafId = requestAnimationFrame(tick);
+}
+
+function downloadBlob(content, filename, mime) {
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(new Blob([content], { type: mime }));
+  a.download = filename;
+  a.click();
+}
+
+// Event bindings
+document.querySelectorAll('.tab').forEach(btn => btn.addEventListener('click', () => {
+  activeMode = btn.dataset.mode;
+  syncModeUI();
+  $('cliCode').textContent = buildCliCommand();
+  if (activeMode === 'fleet' && demoBundle && demoBundle.sample_fleet) renderFleet(demoBundle.sample_fleet);
+}));
+$('regionSel').addEventListener('change', () => { populateAnchors(); $('cliCode').textContent = buildCliCommand(); });
+$('loadRange').addEventListener('input', () => { updateLoadLabel(); $('cliCode').textContent = buildCliCommand(); });
+['originSel', 'destSel', 'dtInput', 'styleSel', 'trafficSel', 'condSel', 'weatherSel', 'stopModeSel', 'autoKmInput', 'dwellInput', 'fleetDrivers', 'fleetDays', 'fleetStartDate']
+  .forEach(id => $(id).addEventListener('change', () => { $('cliCode').textContent = buildCliCommand(); }));
+$('runBtn').addEventListener('click', runSimulation);
+$('playBtn').addEventListener('click', () => {
+  playing = !playing;
+  $('playBtn').textContent = playing ? 'Pause' : 'Play';
+  lastTs = 0;
+  if (playing) rafId = requestAnimationFrame(tick);
+  else if (rafId) cancelAnimationFrame(rafId);
+});
+$('scrub').addEventListener('input', () => { ptIdx = Number($('scrub').value); drawAll(); });
+$('copyCliBtn').addEventListener('click', () => {
+  navigator.clipboard.writeText($('cliCode').textContent);
+  $('copyCliBtn').textContent = 'Copied!';
+  setTimeout(() => { $('copyCliBtn').textContent = 'Copy'; }, 1200);
+});
+$('themeBtn').addEventListener('click', () => {
+  const light = document.documentElement.classList.toggle('light');
+  $('themeBtn').textContent = light ? 'Dark Mode' : 'Light Mode';
+  drawAll();
+});
+$('csvBtn').addEventListener('click', () => {
+  if (!currentPayload) return;
+  const p = currentPayload.prof;
+  const rows = ['time_s,dist_km,speed_kph,elev_m,grade_pct,ambient_temp_c,lat,lon'];
+  for (let i = 0; i < p.dist_km.length; i++) {
+    rows.push([p.time_s[i], p.dist_km[i], p.speed_kph[i], p.elev_m[i], p.grade_pct[i], p.temp_c[i], p.lat[i], p.lon[i]].join(','));
+  }
+  downloadBlob(rows.join('\n'), `drivecycle_${currentPayload.region}.csv`, 'text/csv');
+});
+$('jsonBtn').addEventListener('click', () => {
+  if (!currentPayload) return;
+  downloadBlob(JSON.stringify(currentPayload, null, 2), `drivecycle_${currentPayload.region}.json`, 'application/json');
+});
+
+let dragging = false;
+function scrubChart(ev) {
+  const info = $('profCanvas')._plot;
+  if (!info || !currentPayload) return;
+  const rect = $('profCanvas').getBoundingClientRect();
+  const frac = Math.min(1, Math.max(0, (ev.clientX - rect.left - info.padL) / info.plotW));
+  const targetD = frac * info.maxD;
+  const dists = currentPayload.prof.dist_km;
+  let best = 0, bestDiff = Infinity;
+  for (let i = 0; i < dists.length; i++) {
+    const df = Math.abs(dists[i] - targetD);
+    if (df < bestDiff) { bestDiff = df; best = i; }
+  }
+  ptIdx = best;
+  drawAll();
+}
+$('profCanvas').addEventListener('pointerdown', ev => { dragging = true; scrubChart(ev); });
+window.addEventListener('pointermove', ev => { if (dragging) scrubChart(ev); });
+window.addEventListener('pointerup', () => { dragging = false; });
+window.addEventListener('resize', drawAll);
+
+async function boot() {
+  // 1. Always load demo_data.json for instant presets & offline/GitHub Pages support
+  try {
+    const r = await fetch('./demo_data.json');
+    if (r.ok) {
+      demoBundle = await r.json();
+      appConfig = demoBundle.config;
+    }
+  } catch (_) {}
+
+  // 2. Detect live local Python server (`drivecycle-gen ui`)
+  try {
+    const h = await fetch('/api/health', { cache: 'no-store' });
+    if (h.ok) {
+      isLive = true;
+      const cfgResp = await fetch('/api/config');
+      if (cfgResp.ok) appConfig = await cfgResp.json();
+    }
+  } catch (_) {}
+
+  const badge = $('modeBadge');
+  if (isLive) {
+    badge.textContent = 'Live Python Engine';
+    badge.classList.add('live');
+  } else {
+    badge.textContent = 'GitHub Pages Demo';
+  }
+
+  if (appConfig) populateRegions();
+  buildPresetPills();
+  if (demoBundle && demoBundle.presets && demoBundle.presets.length) {
+    loadPreset(demoBundle.presets[0].preset_id);
+  }
+}
+boot();
+</script>
+</body>
+</html>
