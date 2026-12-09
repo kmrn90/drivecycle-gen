@@ -28,8 +28,8 @@ from drivecycle_gen import (
     write_map_viewer,
 )
 from drivecycle_gen.cli import parse_location
-from drivecycle_gen.models import SoakEventRecord, TripEventRecord
-from drivecycle_gen.routing import parse_maxspeed_mps
+from drivecycle_gen.models import GeoPoint, Route, RouteSegment, RoutingCostConfig, SoakEventRecord, TripEventRecord
+from drivecycle_gen.routing import _signed_turn_deg, parse_maxspeed_mps
 
 
 def _build_synthetic_detroit_graph() -> nx.MultiDiGraph:
@@ -400,3 +400,84 @@ def test_valhalla_decoder_mocked_route_and_road_trip(tmp_path: Path) -> None:
     export_schedule(rt, out_dir, formats=("npz",))
     map_html = write_map_viewer(out_dir, out_dir / "map_view.html", cache_dir=tmp_path / "cache")
     assert map_html.exists() and "rt_leg01" in map_html.read_text()
+
+
+def test_signal_delay_and_directional_turn_penalties() -> None:
+    # 1. Signed turn convention: positive = right turn, negative = left turn
+    assert abs(_signed_turn_deg(0.0, 90.0) - 90.0) < 1e-6
+    assert abs(_signed_turn_deg(0.0, 270.0) + 90.0) < 1e-6
+    assert abs(_signed_turn_deg(90.0, 0.0) + 90.0) < 1e-6
+    assert abs(_signed_turn_deg(0.0, 180.0) - 180.0) < 1e-6
+
+    # 2. Routing: OSMnx with signal/turn penalties should bypass a signal-heavy arterial in favor of a slightly longer freeway
+    G = nx.MultiDiGraph()
+    # Start (0) -> End (10)
+    # Path A (arterial, 4.0 km @ 20 m/s = 200 s raw, but 5 traffic signals -> +75 s penalty = 275 s)
+    # Path B (motorway, 6.2 km @ 30 m/s = 207 s raw, 0 signals -> ~199 s with motorway flow factor)
+    G.add_node(0, y=42.400, x=-83.150)
+    G.add_node(10, y=42.440, x=-83.150)
+    for k in range(1, 6):
+        G.add_node(k, y=42.400 + k * 0.0065, x=-83.150, highway="traffic_signals")
+    G.add_node(20, y=42.420, x=-83.120)
+
+    art_nodes = [0, 1, 2, 3, 4, 5, 10]
+    for u, v in zip(art_nodes[:-1], art_nodes[1:]):
+        G.add_edge(u, v, length=667.0, highway="primary", speed_mps=20.0, travel_time=667.0 / 20.0, name="Arterial")
+    G.add_edge(0, 20, length=3100.0, highway="motorway", speed_mps=30.0, travel_time=3100.0 / 30.0, name="Freeway")
+    G.add_edge(20, 10, length=3100.0, highway="motorway", speed_mps=30.0, travel_time=3100.0 / 30.0, name="Freeway")
+
+    p_orig = GeoPoint(id="start", name="Start", lat=42.400, lon=-83.150)
+    p_dest = GeoPoint(id="end", name="End", lat=42.440, lon=-83.150)
+
+    r_raw = OSMnxRouteProvider(graph=G, use_turn_and_signal_penalties=False).route(p_orig, p_dest, METRO_DETROIT_NORTH)
+    r_pen = OSMnxRouteProvider(
+        graph=G, use_turn_and_signal_penalties=True, cost_config=RoutingCostConfig()
+    ).route(p_orig, p_dest, METRO_DETROIT_NORTH)
+
+    assert all(s.highway_type == "primary" for s in r_raw.segments)
+    assert all(s.highway_type == "motorway" for s in r_pen.segments)
+
+    # 3. Kinematics: signalized left turns accumulate longer expected delay than right turns (RTOR)
+    def make_turn_route(signed_deg: float) -> Route:
+        segs = [
+            RouteSegment(
+                length_m=400.0,
+                speed_limit_mps=18.0,
+                highway_type="primary",
+                has_signal=True,
+                turn_angle_deg=abs(signed_deg),
+                signed_turn_deg=signed_deg,
+                start_lat=42.50,
+                start_lon=-83.15,
+                end_lat=42.504,
+                end_lon=-83.15,
+            )
+            for _ in range(8)
+        ]
+        return Route(
+            origin_id="a",
+            destination_id="b",
+            region="metro_detroit_north",
+            provider="test",
+            total_distance_m=3200.0,
+            estimated_duration_s=240.0,
+            segments=segs,
+        )
+
+    t0 = datetime(2026, 4, 6, 12, 0)
+    left_delays = []
+    right_delays = []
+    for seed in range(10):
+        c_l = synthesize_drive_cycle(
+            make_turn_route(-90.0), f"l{seed}", t0, style="moderate", traffic="free_flow",
+            dt_out_s=0.2, rng=np.random.default_rng(seed), bottlenecks=[],
+        )
+        c_r = synthesize_drive_cycle(
+            make_turn_route(+90.0), f"r{seed}", t0, style="moderate", traffic="free_flow",
+            dt_out_s=0.2, rng=np.random.default_rng(seed), bottlenecks=[],
+        )
+        assert c_l.validate() == [] and c_r.validate() == []
+        left_delays.append(float(c_l.metadata["signal_delay_s"]))
+        right_delays.append(float(c_r.metadata["signal_delay_s"]))
+
+    assert float(np.mean(left_delays)) > float(np.mean(right_delays)) + 40.0

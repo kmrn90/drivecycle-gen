@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import heapq
 import json
 import math
 import re
@@ -19,7 +20,7 @@ from drivecycle_gen.elevation import (
     MetroDetroitTerrainProvider,
     compute_smoothed_grades,
 )
-from drivecycle_gen.models import GeoPoint, RegionSpec, Route, RouteSegment
+from drivecycle_gen.models import GeoPoint, RegionSpec, Route, RouteSegment, RoutingCostConfig
 
 MPH_TO_MPS = 0.44704
 KPH_TO_MPS = 1.0 / 3.6
@@ -80,6 +81,78 @@ def _angle_diff_deg(b1: float, b2: float) -> float:
     return 360.0 - d if d > 180.0 else d
 
 
+def _signed_turn_deg(b_in: float, b_out: float) -> float:
+    """Signed deflection angle in (-180, +180]: negative = left turn, positive = right turn."""
+    d = ((b_out - b_in + 180.0) % 360.0) - 180.0
+    return 180.0 if d <= -180.0 else d
+
+
+def _haversine_m(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
+    r = 6_371_000.0
+    p1, p2 = math.radians(lat1), math.radians(lat2)
+    dp = p2 - p1
+    dl = math.radians(lon2 - lon1)
+    a = math.sin(dp * 0.5) ** 2 + math.cos(p1) * math.cos(p2) * math.sin(dl * 0.5) ** 2
+    return 2.0 * r * math.asin(min(1.0, math.sqrt(a)))
+
+
+def _edge_entry_exit_bearings(
+    lat_u: float,
+    lon_u: float,
+    lat_v: float,
+    lon_v: float,
+    geom: Any = None,
+) -> tuple[float, float]:
+    """Return (entry_bearing, exit_bearing) in degrees using curved geometry if available."""
+    if geom is not None and hasattr(geom, "coords"):
+        pts = list(geom.coords)
+        if len(pts) >= 2:
+            b_in = _bearing_deg(float(pts[0][1]), float(pts[0][0]), float(pts[1][1]), float(pts[1][0]))
+            b_out = _bearing_deg(float(pts[-2][1]), float(pts[-2][0]), float(pts[-1][1]), float(pts[-1][0]))
+            return b_in, b_out
+    b = _bearing_deg(lat_u, lon_u, lat_v, lon_v)
+    return b, b
+
+
+_FREEWAY_ROUTING_CLASSES = {"motorway", "motorway_link"}
+
+
+def _turn_and_signal_penalty_s(
+    signed_turn_deg: float,
+    has_signal: bool,
+    has_stop_sign: bool,
+    in_hw: str,
+    out_hw: str,
+    cfg: RoutingCostConfig,
+) -> float:
+    """Compute realistic expected intersection signal delay + directional turn penalty (seconds)."""
+    penalty = 0.0
+    on_freeway = (in_hw in _FREEWAY_ROUTING_CLASSES) and (out_hw in _FREEWAY_ROUTING_CLASSES)
+    abs_turn = abs(signed_turn_deg)
+
+    # Traffic signal / stop-sign expected delay (not applied when continuing on a motorway)
+    if out_hw != "motorway":
+        if has_signal:
+            penalty += cfg.signal_delay_s
+            if signed_turn_deg <= -35.0 and not on_freeway:
+                penalty += cfg.signal_left_extra_s
+        elif has_stop_sign:
+            penalty += cfg.stop_sign_delay_s
+
+    # Directional turn penalty (reduced for freeway ramp geometry curves)
+    ramp_scale = 0.25 if on_freeway else 1.0
+    if abs_turn > 145.0:
+        penalty += cfg.uturn_penalty_s
+    elif signed_turn_deg <= -35.0:
+        mag = min(1.0, (abs_turn - 35.0) / 35.0)
+        penalty += cfg.left_turn_penalty_s * (0.45 + 0.55 * mag) * ramp_scale
+    elif signed_turn_deg >= 35.0:
+        mag = min(1.0, (abs_turn - 35.0) / 35.0)
+        penalty += cfg.right_turn_penalty_s * (0.45 + 0.55 * mag) * ramp_scale
+
+    return penalty
+
+
 class RouteProvider(ABC):
     """Abstract interface for map-based routing engines (OSMnx, Valhalla, etc.)."""
 
@@ -106,11 +179,16 @@ class OSMnxRouteProvider(RouteProvider):
         cache_dir: Path | str = "cache",
         elevation_provider: ElevationProvider | None = None,
         graph: nx.MultiDiGraph | None = None,
+        cost_config: RoutingCostConfig | None = None,
+        use_turn_and_signal_penalties: bool = True,
     ) -> None:
         self.cache_dir = Path(cache_dir)
         self.cache_dir.mkdir(parents=True, exist_ok=True)
         self.elevation_provider = elevation_provider or MetroDetroitTerrainProvider()
+        self.cost_config = cost_config or RoutingCostConfig()
+        self.use_turn_and_signal_penalties = use_turn_and_signal_penalties
         self._graphs: dict[str, nx.MultiDiGraph] = {}
+        self._adj_cache: dict[int, tuple[dict[Any, tuple[float, float, bool, bool]], dict[Any, list[tuple[Any, float, str, float, float]]]]] = {}
         self._route_cache: dict[tuple[str, str, str, str], Route] = {}
         if graph is not None:
             self._graphs["__injected__"] = graph
@@ -176,6 +254,103 @@ class OSMnxRouteProvider(RouteProvider):
                     best_node = n
             return best_node
 
+    def _build_fast_adjacency(
+        self, G: nx.MultiDiGraph
+    ) -> tuple[dict[Any, tuple[float, float, bool, bool]], dict[Any, list[tuple[Any, float, str, float, float]]]]:
+        """Pre-index node attributes and outgoing edges for fast turn- & signal-penalized A*."""
+        gid = id(G)
+        if gid in self._adj_cache:
+            return self._adj_cache[gid]
+
+        nodes_info: dict[Any, tuple[float, float, bool, bool]] = {}
+        for n, d in G.nodes(data=True):
+            hw_node = str(d.get("highway", "")).lower()
+            nodes_info[n] = (
+                float(d["y"]),
+                float(d["x"]),
+                "traffic_signals" in hw_node,
+                "stop" in hw_node,
+            )
+
+        adj: dict[Any, list[tuple[Any, float, str, float, float]]] = {}
+        for u in G.nodes:
+            lat_u, lon_u, _, _ = nodes_info[u]
+            out_list: list[tuple[Any, float, str, float, float]] = []
+            for v, edge_dict in G[u].items():
+                best_edge = min(edge_dict.values(), key=lambda d: float(d.get("travel_time", d.get("length", 1e9))))
+                tt = float(best_edge.get("travel_time", 0.0))
+                hw = normalize_highway_type(best_edge.get("highway"))
+                if tt <= 0.0:
+                    spd = float(best_edge.get("speed_mps") or parse_maxspeed_mps(best_edge.get("maxspeed"), hw))
+                    tt = max(1.0, float(best_edge.get("length", 10.0))) / max(spd, 1.0)
+                lat_v, lon_v, _, _ = nodes_info[v]
+                b_in, b_out = _edge_entry_exit_bearings(lat_u, lon_u, lat_v, lon_v, best_edge.get("geometry"))
+                out_list.append((v, tt, hw, b_in, b_out))
+            adj[u] = out_list
+
+        self._adj_cache[gid] = (nodes_info, adj)
+        return nodes_info, adj
+
+    def _shortest_path_with_penalties(self, G: nx.MultiDiGraph, orig_node: Any, dest_node: Any) -> list[Any]:
+        """Edge-state A* shortest path incorporating realistic signal delays and turn penalties."""
+        nodes_info, adj = self._build_fast_adjacency(G)
+        dest_lat, dest_lon, _, _ = nodes_info[dest_node]
+        cos_ref = math.cos(math.radians(dest_lat))
+        inv_vmax = 1.0 / 38.0  # Admissible upper-bound speed (m/s) for Euclidean/equirectangular A* heuristic
+        cfg = self.cost_config
+
+        def h_sec(n: Any) -> float:
+            la, lo, _, _ = nodes_info[n]
+            dy = (la - dest_lat) * 111_132.0
+            dx = (lo - dest_lon) * 111_320.0 * cos_ref
+            return math.hypot(dx, dy) * inv_vmax
+
+        # State key = (prev_node, curr_node); start state = (None, orig_node)
+        start_state = (None, orig_node)
+        g_score: dict[tuple[Any, Any], float] = {start_state: 0.0}
+        parent: dict[tuple[Any, Any], tuple[Any, Any] | None] = {start_state: None}
+        # Heap items: (f_cost, tie_id, g_cost, prev_node, curr_node, prev_exit_brg, prev_hw)
+        tie = 0
+        pq: list[tuple[float, int, float, Any, Any, float, str]] = [
+            (h_sec(orig_node), tie, 0.0, None, orig_node, 0.0, "")
+        ]
+
+        goal_state: tuple[Any, Any] | None = None
+        while pq:
+            _, _, g_cur, prev_n, u, prev_exit_brg, prev_hw = heapq.heappop(pq)
+            state = (prev_n, u)
+            if g_cur > g_score.get(state, float("inf")) + 1e-9:
+                continue
+            if u == dest_node:
+                goal_state = state
+                break
+
+            _, _, u_sig, u_stop = nodes_info[u]
+            for v, tt, hw, b_in, b_out in adj.get(u, ()):
+                # Avoid trivial immediate U-turn back to prev_n unless it's a dead-end
+                step_cost = tt * (cfg.freeway_bonus_factor if hw == "motorway" else 1.0)
+                if prev_n is not None:
+                    signed = _signed_turn_deg(prev_exit_brg, b_in)
+                    step_cost += _turn_and_signal_penalty_s(signed, u_sig, u_stop, prev_hw, hw, cfg)
+                ng = g_cur + step_cost
+                nxt_state = (u, v)
+                if ng < g_score.get(nxt_state, float("inf")):
+                    g_score[nxt_state] = ng
+                    parent[nxt_state] = state
+                    tie += 1
+                    heapq.heappush(pq, (ng + h_sec(v), tie, ng, u, v, b_out, hw))
+
+        if goal_state is None:
+            raise nx.NetworkXNoPath(f"No path between {orig_node} and {dest_node}")
+
+        path: list[Any] = []
+        cur: tuple[Any, Any] | None = goal_state
+        while cur is not None:
+            path.append(cur[1])
+            cur = parent[cur]
+        path.reverse()
+        return path
+
     def route(
         self,
         origin: GeoPoint,
@@ -183,7 +358,7 @@ class OSMnxRouteProvider(RouteProvider):
         region: RegionSpec,
         weight: str = "travel_time",
     ) -> Route:
-        key = (region.name, origin.id, destination.id, weight)
+        key = (region.name, origin.id, destination.id, f"{weight}|pen={self.use_turn_and_signal_penalties}")
         if key in self._route_cache:
             return self._route_cache[key]
 
@@ -193,12 +368,16 @@ class OSMnxRouteProvider(RouteProvider):
         if orig_node == dest_node:
             raise ValueError(f"Origin {origin.id!r} and destination {destination.id!r} snapped to the same node.")
 
-        node_path = nx.shortest_path(G, orig_node, dest_node, weight=weight)
+        if self.use_turn_and_signal_penalties and weight == "travel_time":
+            node_path = self._shortest_path_with_penalties(G, orig_node, dest_node)
+        else:
+            node_path = nx.shortest_path(G, orig_node, dest_node, weight=weight)
         coords = [(float(G.nodes[n]["y"]), float(G.nodes[n]["x"])) for n in node_path]
 
         raw_edges: list[dict[str, Any]] = []
         lengths: list[float] = []
-        bearings: list[float] = []
+        entry_bearings: list[float] = []
+        exit_bearings: list[float] = []
 
         for u, v in zip(node_path[:-1], node_path[1:]):
             edge_dict = G.get_edge_data(u, v)
@@ -206,9 +385,11 @@ class OSMnxRouteProvider(RouteProvider):
             length_m = max(1.0, float(best_edge.get("length", 10.0)))
             lat_u, lon_u = float(G.nodes[u]["y"]), float(G.nodes[u]["x"])
             lat_v, lon_v = float(G.nodes[v]["y"]), float(G.nodes[v]["x"])
+            b_in, b_out = _edge_entry_exit_bearings(lat_u, lon_u, lat_v, lon_v, best_edge.get("geometry"))
             raw_edges.append(best_edge)
             lengths.append(length_m)
-            bearings.append(_bearing_deg(lat_u, lon_u, lat_v, lon_v))
+            entry_bearings.append(b_in)
+            exit_bearings.append(b_out)
 
         node_elevs = self.elevation_provider.get_elevations(coords)
         smooth_elevs, grades_pct = compute_smoothed_grades(np.asarray(lengths, dtype=float), node_elevs)
@@ -227,7 +408,16 @@ class OSMnxRouteProvider(RouteProvider):
             end_node_hw = str(G.nodes[v].get("highway", "")).lower()
             has_signal = "traffic_signals" in end_node_hw
             has_stop_sign = "stop" in end_node_hw
-            turn_angle = _angle_diff_deg(bearings[i], bearings[i + 1]) if i + 1 < len(bearings) else 0.0
+            if i + 1 < len(entry_bearings):
+                signed_turn = _signed_turn_deg(exit_bearings[i], entry_bearings[i + 1])
+                turn_angle = abs(signed_turn)
+                next_hw = normalize_highway_type(raw_edges[i + 1].get("highway"))
+                est_time += _turn_and_signal_penalty_s(
+                    signed_turn, has_signal, has_stop_sign, hw, next_hw, self.cost_config
+                )
+            else:
+                signed_turn = 0.0
+                turn_angle = 0.0
 
             name_raw = data.get("name", "")
             road_name = str(name_raw[0]) if isinstance(name_raw, list) and name_raw else str(name_raw or "")
@@ -253,6 +443,7 @@ class OSMnxRouteProvider(RouteProvider):
                     has_signal=has_signal,
                     has_stop_sign=has_stop_sign,
                     turn_angle_deg=round(turn_angle, 2),
+                    signed_turn_deg=round(signed_turn, 2),
                     road_name=road_name,
                     start_lat=coords[i][0],
                     start_lon=coords[i][1],
@@ -420,7 +611,7 @@ class ValhallaRouteProvider(RouteProvider):
         weight: str = "travel_time",
     ) -> Route:
         key = hashlib.sha256(
-            f"v2|{origin.lat:.5f},{origin.lon:.5f}->{destination.lat:.5f},{destination.lon:.5f}".encode()
+            f"v3|{origin.lat:.5f},{origin.lon:.5f}->{destination.lat:.5f},{destination.lon:.5f}".encode()
         ).hexdigest()[:16]
         if key in self._route_cache:
             return self._route_cache[key]
@@ -545,11 +736,17 @@ class ValhallaRouteProvider(RouteProvider):
         raw_elevs = self._query_elevations(encoded_shape, cum_dist, node_coords, total_km=max(total_km, float(cum_dist[-1]) / 1000.0))
         smooth_elevs, grades_pct = compute_smoothed_grades(lengths, raw_elevs)
 
-        # Compute entry/exit bearings for turn angles between consecutive edges
-        bearings: list[float] = []
+        # Compute local entry/exit bearings for signed turn angles between consecutive edges
+        entry_bearings: list[float] = []
+        exit_bearings: list[float] = []
         for s in raw_segs:
-            p0, p1 = s["pts"][0], s["pts"][-1]
-            bearings.append(_bearing_deg(p0[0], p0[1], p1[0], p1[1]))
+            pts = s["pts"]
+            if len(pts) >= 2:
+                entry_bearings.append(_bearing_deg(pts[0][0], pts[0][1], pts[1][0], pts[1][1]))
+                exit_bearings.append(_bearing_deg(pts[-2][0], pts[-2][1], pts[-1][0], pts[-1][1]))
+            else:
+                entry_bearings.append(0.0)
+                exit_bearings.append(0.0)
 
         segments: list[RouteSegment] = []
         total_dist = 0.0
@@ -559,7 +756,12 @@ class ValhallaRouteProvider(RouteProvider):
             spd = float(s["speed_mps"])
             total_dist += length_m
             total_time += length_m / max(spd, 1.0)
-            turn_angle = _angle_diff_deg(bearings[i], bearings[i + 1]) if i + 1 < len(bearings) else 0.0
+            if i + 1 < len(entry_bearings):
+                signed_turn = _signed_turn_deg(exit_bearings[i], entry_bearings[i + 1])
+                turn_angle = abs(signed_turn)
+            else:
+                signed_turn = 0.0
+                turn_angle = 0.0
             pts = s["pts"]
             segments.append(
                 RouteSegment(
@@ -572,6 +774,7 @@ class ValhallaRouteProvider(RouteProvider):
                     has_signal=bool(s["has_signal"]),
                     has_stop_sign=False,
                     turn_angle_deg=round(turn_angle, 2),
+                    signed_turn_deg=round(signed_turn, 2),
                     road_name=str(s["road_name"]),
                     start_lat=round(pts[0][0], 6),
                     start_lon=round(pts[0][1], 6),
