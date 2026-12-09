@@ -41,7 +41,29 @@ REGION_LABELS: dict[str, dict[str, Any]] = {
             {"name": "M-59", "lat": 42.636, "lon": -83.155},
             {"name": "M-1", "lat": 42.515, "lon": -83.185},
         ],
-    }
+    },
+    "great_lakes_corridor": {
+        "cities": [
+            {"name": "Detroit", "lat": 42.332, "lon": -83.046, "major": True},
+            {"name": "Ann Arbor", "lat": 42.280, "lon": -83.741, "major": False},
+            {"name": "Flint", "lat": 43.012, "lon": -83.687, "major": False},
+            {"name": "Saginaw", "lat": 43.419, "lon": -83.950, "major": False},
+            {"name": "Clare", "lat": 43.819, "lon": -84.769, "major": False},
+            {"name": "Grayling", "lat": 44.661, "lon": -84.715, "major": False},
+            {"name": "Traverse City", "lat": 44.763, "lon": -85.621, "major": True},
+            {"name": "Kalamazoo", "lat": 42.292, "lon": -85.587, "major": True},
+            {"name": "South Bend", "lat": 41.676, "lon": -86.252, "major": False},
+            {"name": "Gary", "lat": 41.593, "lon": -87.346, "major": False},
+            {"name": "Chicago", "lat": 41.883, "lon": -87.623, "major": True},
+        ],
+        "shields": [
+            {"name": "I-94", "lat": 42.240, "lon": -84.400},
+            {"name": "I-94", "lat": 42.100, "lon": -86.300},
+            {"name": "I-75", "lat": 43.150, "lon": -83.780},
+            {"name": "US-127", "lat": 43.950, "lon": -84.780},
+            {"name": "M-72", "lat": 44.710, "lon": -85.150},
+        ],
+    },
 }
 
 
@@ -60,12 +82,39 @@ def extract_vector_basemap(
     provider: OSMnxRouteProvider | None = None,
     force: bool = False,
 ) -> dict[str, Any]:
-    """Extract and cache a compact vector road basemap (motorway..secondary) from the OSMnx graph."""
+    """Extract and cache a compact vector road basemap (motorway..secondary) from the OSMnx graph.
+
+    Falls back to a lightweight corridor basemap (cities, highway shields, bounding box)
+    for multi-state road-trip regions that do not have a local OSMnx `.graphml` cache.
+    """
     cache_path = Path(cache_dir) / f"{region.name}_basemap.json"
     if cache_path.exists() and not force:
         return json.loads(cache_path.read_text())
 
     prov = provider or OSMnxRouteProvider(cache_dir=cache_dir)
+    labels = REGION_LABELS.get(region.name, {"cities": [], "shields": []})
+    graph_exists = (region.name in getattr(prov, "_graphs", {})) or prov.graph_path(region).exists()
+    if not graph_exists and (region.north - region.south > 1.0 or region.east - region.west > 1.0):
+        return {
+            "region": region.name,
+            "display_name": region.display_name,
+            "bbox": {"south": region.south, "north": region.north, "west": region.west, "east": region.east},
+            "layers": {"0": [], "1": [], "2": [], "3": []},
+            "anchors": [
+                {
+                    "id": pt.id,
+                    "name": pt.name,
+                    "lat": pt.lat,
+                    "lon": pt.lon,
+                    "type": pt.location_type,
+                    "charger_kw": pt.charger_kw,
+                }
+                for pt in region.anchors.values()
+            ],
+            "cities": labels["cities"],
+            "shields": labels["shields"],
+        }
+
     G = prov.ensure_graph(region)
 
     layers: dict[str, list[list[list[float]]]] = {"0": [], "1": [], "2": [], "3": []}
@@ -545,13 +594,13 @@ _HTML_TEMPLATE = r"""<!DOCTYPE html>
     const pw = w - padL - padR, ph = h - padT - padB;
     const n = trace.t.length;
     if (n < 2) return;
-    const vMax = 105;
+    const vMax = 155;
 
     sparkCtx.font = '12px ui-monospace, SFMono-Regular, Menlo, monospace';
     sparkCtx.textBaseline = 'middle';
     sparkCtx.strokeStyle = border;
     sparkCtx.lineWidth = 1;
-    for (const tk of [0, 50, 100]) {
+    for (const tk of [0, 70, 140]) {
       const y = padT + ph - (tk / vMax) * ph;
       sparkCtx.beginPath(); sparkCtx.moveTo(padL, y); sparkCtx.lineTo(padL + pw, y); sparkCtx.stroke();
       sparkCtx.fillStyle = muted; sparkCtx.textAlign = 'right';

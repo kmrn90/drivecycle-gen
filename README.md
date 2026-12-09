@@ -9,8 +9,8 @@ Generates physically consistent `vel(t)`, `accel(t)`, `grade(t)`, and `ambient_t
 1. **Map & Routing (`routing.py`, `regions.py`, `elevation.py`):**
    - Pluggable `RouteProvider` interface.
    - `OSMnxRouteProvider` downloads and locally caches OpenStreetMap road graphs (`.graphml`) with speed limits, road classes, traffic signals/stop signs, curved road geometry, turn angles, and optional elevation/grade profiles.
-   - `ValhallaRouteProvider` client ready for multi-state routing and native DEM elevation.
-   - Built-in **Metro Detroit → Royal Oak → Troy → Auburn Hills** region with real anchor locations along urban/suburban arterial and freeway corridors.
+   - `ValhallaRouteProvider` connects to a public or self-hosted Valhalla server (`/route`, `/trace_attributes`, `/height`) with local JSON route caching for multi-state commutes and interstate road trips with real DEM elevation profiles.
+   - Built-in **Metro Detroit → Royal Oak → Troy → Auburn Hills** (`metro_detroit_north`) and **Great Lakes Road-Trip Corridors** (`great_lakes_corridor`: Detroit ↔ Chicago & Detroit ↔ Traverse City) regions.
 2. **Real-World Driver Kinematics & Traffic (`kinematics.py`, `traffic.py`, [docs/DRIVER_BEHAVIOR_MODEL.md](docs/DRIVER_BEHAVIOR_MODEL.md)):**
    - Grounded in empirical U.S. field studies (**NHTSA National Traffic Speeds Survey III**, **SHRP2 Naturalistic Driving Study**, and **MDOT/MSU freeway speed evaluations**) rather than legacy chassis-dyno test cycles.
    - Uses **road-class additive speed offsets** (freeway, major arterial, local), freeway passing bursts, and continuous latent driver sampling across a **25% Calm / 55% Moderate / 20% Aggressive** population mix.
@@ -39,13 +39,19 @@ drivecycle-gen trip \
   --datetime 2026-01-15T07:45 --style aggressive --map \
   --out outputs/jan_commute
 
-# 4. Generate a 7-day commuter schedule (or pass --style sample for the 25/55/20% fleet mix)
+# 4. Generate a multi-leg interstate road trip via Valhalla (with mid-trip stop & real DEM elevation)
+drivecycle-gen road-trip \
+  --from downtown_detroit --stops clare_rest --to traverse_city \
+  --datetime 2026-07-11T08:30 --style moderate --map \
+  --out outputs/roadtrip_det_tvc
+
+# 5. Generate a 7-day commuter schedule (or pass --style sample for the 25/55/20% fleet mix)
 drivecycle-gen generate --region metro_detroit_north --persona nightly_commuter --days 7 --out outputs/nightly_7d
 
-# 5. Build an offline interactive traffic map viewer HTML
+# 6. Build an offline interactive traffic map viewer HTML
 drivecycle-gen map-view outputs/nightly_7d --cache-dir cache
 
-# 6. Run tests
+# 7. Run tests
 pytest
 ```
 

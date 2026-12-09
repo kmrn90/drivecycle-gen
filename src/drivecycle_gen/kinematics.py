@@ -558,17 +558,32 @@ def synthesize_drive_cycle(
     sl_arr = np.interp(s_arr, s_grid, v_limit_grid)
     a_arr = np.gradient(v_arr, dt_sim) if len(v_arr) > 1 else np.zeros_like(v_arr)
 
-    amb_arr = np.array(
-        [
-            temp_model.temperature_at(start_time + timedelta(seconds=float(tk)), elevation_m=float(ek))
-            for tk, ek in zip(t_arr, elev_arr)
-        ],
-        dtype=float,
-    )
+    # Evaluate ambient temperature at ~10 s intervals along route (lat, elev, time) and interpolate
+    n_t = len(t_arr)
+    if n_t <= 1:
+        amb_arr = np.array([temp_model.temperature_at(start_time, elevation_m=float(elev_arr[0]), lat=float(lat_arr[0]))], dtype=float)
+    else:
+        step_t = max(1, int(round(10.0 / dt_sim)))
+        t_idx = np.arange(0, n_t, step_t)
+        if t_idx[-1] != n_t - 1:
+            t_idx = np.append(t_idx, n_t - 1)
+        amb_sparse = np.array(
+            [
+                temp_model.temperature_at(
+                    start_time + timedelta(seconds=float(t_arr[k])),
+                    elevation_m=float(elev_arr[k]),
+                    lat=float(lat_arr[k]),
+                )
+                for k in t_idx
+            ],
+            dtype=float,
+        )
+        amb_arr = np.interp(t_arr, t_arr[t_idx], amb_sparse)
 
     seg_summaries: list[dict[str, object]] = []
+    sub_step_m = max(300.0, total_len / 600.0)
     for seg, (s0, s1) in zip(route.segments, seg_s_bounds):
-        n_sub = max(1, int(round(seg.length_m / 300.0)))
+        n_sub = max(1, int(round(seg.length_m / sub_step_m)))
         sub_edges = np.linspace(s0, s1, n_sub + 1)
         for a_s, b_s in zip(sub_edges[:-1], sub_edges[1:]):
             mask = (s_arr >= a_s) & (s_arr <= b_s)
@@ -577,11 +592,11 @@ def synthesize_drive_cycle(
             else:
                 v_mean = float(np.interp(0.5 * (a_s + b_s), s_grid, v_cap))
             ratio = float(np.clip(v_mean / max(seg.speed_limit_mps, 1.0), 0.0, 1.4))
-            g0 = int(np.searchsorted(s_grid, a_s, side="left"))
+            g0 = min(n_grid - 1, int(np.searchsorted(s_grid, a_s, side="left")))
             g1 = int(np.searchsorted(s_grid, b_s, side="right"))
             g1 = min(n_grid - 1, max(g0 + 1, g1))
             step_g = max(1, (g1 - g0) // 6)
-            idxs = list(range(g0, g1, step_g))
+            idxs = list(range(g0, g1, step_g)) or [g0]
             if idxs[-1] != g1:
                 idxs.append(g1)
             poly = [[round(float(lat_grid[k]), 5), round(float(lon_grid[k]), 5)] for k in idxs]

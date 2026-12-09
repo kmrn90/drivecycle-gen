@@ -27,12 +27,34 @@ from drivecycle_gen.models import (
 )
 from drivecycle_gen.personas import PERSONAS
 from drivecycle_gen.regions import REGIONS, get_region
-from drivecycle_gen.routing import OSMnxRouteProvider
-from drivecycle_gen.scheduler import GeneratedSchedule, generate_schedule
+from drivecycle_gen.routing import OSMnxRouteProvider, RouteProvider, ValhallaRouteProvider
+from drivecycle_gen.scheduler import GeneratedSchedule, generate_road_trip, generate_schedule
 from drivecycle_gen.weather import SEASON_PRESETS, get_temperature_model
 
 WEATHER_CHOICES = ["climatology", "open-meteo", *sorted(SEASON_PRESETS)]
 STYLE_CHOICES = ["calm", "moderate", "aggressive", "sample", "gentle", "mixed"]
+ROUTER_CHOICES = ["osmnx", "valhalla"]
+
+
+def _build_route_provider(
+    router: str,
+    cache_dir: str,
+    elevation: str,
+    valhalla_url: str,
+) -> RouteProvider:
+    elev = (
+        OpenTopoDataProvider(cache_dir=cache_dir)
+        if elevation == "opentopodata"
+        else MetroDetroitTerrainProvider()
+    )
+    if router == "valhalla":
+        return ValhallaRouteProvider(
+            base_url=valhalla_url,
+            cache_dir=cache_dir,
+            elevation_provider=elev,
+            use_valhalla_height=(elevation != "analytic"),
+        )
+    return OSMnxRouteProvider(cache_dir=cache_dir, elevation_provider=elev)
 
 
 def parse_location(spec: str, region: RegionSpec, role: str) -> GeoPoint:
@@ -83,11 +105,34 @@ def _build_parser() -> argparse.ArgumentParser:
     tr.add_argument("--dt", type=float, default=0.05, help="Output sample step in seconds (default 0.05).")
     tr.add_argument("--grade-unit", default="percent", choices=["percent", "fraction"], help="Grade unit in exported files.")
     tr.add_argument("--seed", type=int, default=42, help="Deterministic RNG seed.")
-    tr.add_argument("--elevation", default="analytic", choices=["analytic", "opentopodata"], help="Elevation source.")
+    tr.add_argument("--router", default="osmnx", choices=ROUTER_CHOICES, help="Routing backend (osmnx or valhalla).")
+    tr.add_argument("--valhalla-url", default=ValhallaRouteProvider.DEFAULT_PUBLIC_URL, help="Valhalla server base URL.")
+    tr.add_argument("--elevation", default="auto", choices=["auto", "analytic", "opentopodata"], help="Elevation source ('auto' uses Valhalla /height for valhalla, analytic for osmnx).")
     tr.add_argument("--formats", default="npz,mat", help="Comma-separated export formats (npz,mat).")
     tr.add_argument("--cache-dir", default="cache", help="Local map/elevation/weather cache directory.")
     tr.add_argument("--out", default="outputs/trip", help="Output directory.")
     tr.add_argument("--map", dest="make_map", action="store_true", help="Also generate offline map_view.html.")
+
+    rt = sub.add_parser("road-trip", help="Generate a multi-leg interstate road trip with mid-trip stops via Valhalla.")
+    rt.add_argument("--from", dest="origin", required=True, help="Start anchor ID or 'lat,lon'.")
+    rt.add_argument("--to", dest="destination", required=True, help="End anchor ID or 'lat,lon'.")
+    rt.add_argument("--stops", default="", help="Optional comma-separated intermediate waypoint anchor IDs or 'lat,lon'.")
+    rt.add_argument("--stop-min", type=float, default=25.0, help="Mean dwell duration at each intermediate stop (minutes).")
+    rt.add_argument("--no-plug", action="store_true", help="Do not plug in at intermediate stops.")
+    rt.add_argument("--datetime", dest="start_dt", default="2026-07-11T08:30", help="Departure ISO datetime (YYYY-MM-DDTHH:MM).")
+    rt.add_argument("--region", default="great_lakes_corridor", help="Region name (default: great_lakes_corridor).")
+    rt.add_argument("--style", default="moderate", choices=STYLE_CHOICES, help="Driver style or 'sample'.")
+    rt.add_argument("--weather", default="climatology", choices=WEATHER_CHOICES, help="Ambient temperature source.")
+    rt.add_argument("--router", default="valhalla", choices=ROUTER_CHOICES, help="Routing backend (default: valhalla).")
+    rt.add_argument("--valhalla-url", default=ValhallaRouteProvider.DEFAULT_PUBLIC_URL, help="Valhalla server base URL.")
+    rt.add_argument("--elevation", default="auto", choices=["auto", "analytic", "opentopodata"], help="Elevation source.")
+    rt.add_argument("--dt", type=float, default=0.05, help="Output sample step in seconds (default 0.05).")
+    rt.add_argument("--grade-unit", default="percent", choices=["percent", "fraction"], help="Grade unit in exported files.")
+    rt.add_argument("--seed", type=int, default=42, help="Deterministic RNG seed.")
+    rt.add_argument("--formats", default="npz,mat", help="Comma-separated export formats (npz,mat).")
+    rt.add_argument("--cache-dir", default="cache", help="Local cache directory.")
+    rt.add_argument("--out", default="outputs/road_trip", help="Output directory.")
+    rt.add_argument("--map", dest="make_map", action="store_true", help="Also generate offline map_view.html.")
 
     gen = sub.add_parser("generate", help="Generate a multi-day commute/road-trip schedule.")
     gen.add_argument("--region", default="metro_detroit_north", help="Region name.")
@@ -158,12 +203,12 @@ def main(argv: list[str] | None = None) -> int:
             lon=0.5 * (orig_pt.lon + dest_pt.lon),
             cache_dir=args.cache_dir,
         )
-        elev = (
-            OpenTopoDataProvider(cache_dir=args.cache_dir)
-            if args.elevation == "opentopodata"
-            else MetroDetroitTerrainProvider()
+        provider = _build_route_provider(
+            router=args.router,
+            cache_dir=args.cache_dir,
+            elevation=args.elevation,
+            valhalla_url=args.valhalla_url,
         )
-        provider = OSMnxRouteProvider(cache_dir=args.cache_dir, elevation_provider=elev)
         route = provider.route(orig_pt, dest_pt, region)
         trip_id = f"trip_{depart_dt.strftime('%Y%m%d_%H%M')}"
         cycle = synthesize_drive_cycle(
@@ -232,7 +277,70 @@ def main(argv: list[str] | None = None) -> int:
         )
         print(f"Manifest written to {manifest_path}")
         if args.make_map:
-            map_path = write_map_viewer(args.out, Path(args.out) / "map_view.html", cache_dir=args.cache_dir, provider=provider)
+            map_prov = provider if isinstance(provider, OSMnxRouteProvider) else None
+            map_path = write_map_viewer(args.out, Path(args.out) / "map_view.html", cache_dir=args.cache_dir, provider=map_prov)
+            print(f"Map viewer written to {map_path}")
+        return 0
+
+    if args.cmd == "road-trip":
+        region = get_region(args.region)
+        waypoints = [parse_location(args.origin, region, "from")]
+        if args.stops.strip():
+            # Allow ';' or '|' when passing lat,lon stops, or ',' when passing anchor IDs
+            raw_stops = args.stops.strip()
+            sep = ";" if ";" in raw_stops else ("|" if "|" in raw_stops else ",")
+            for tok in [t.strip() for t in raw_stops.split(sep) if t.strip()]:
+                waypoints.append(parse_location(tok, region, "stop"))
+        waypoints.append(parse_location(args.destination, region, "to"))
+
+        provider = _build_route_provider(
+            router=args.router,
+            cache_dir=args.cache_dir,
+            elevation=args.elevation,
+            valhalla_url=args.valhalla_url,
+        )
+        depart_dt = datetime.fromisoformat(args.start_dt)
+        generated = generate_road_trip(
+            waypoints=waypoints,
+            region=region,
+            route_provider=provider,
+            start_time=depart_dt,
+            style=args.style,
+            weather=args.weather,
+            stop_dwell_min=args.stop_min,
+            plug_at_stops=not args.no_plug,
+            dt_s=args.dt,
+            grade_unit=args.grade_unit,
+            seed=args.seed,
+            cache_dir=args.cache_dir,
+        )
+        formats = tuple(f.strip() for f in args.formats.split(",") if f.strip())
+        manifest_path = export_schedule(generated, args.out, formats=formats)
+
+        trips = [e for e in generated.manifest.events if isinstance(e, TripEventRecord)]
+        soaks = [e for e in generated.manifest.events if isinstance(e, SoakEventRecord)]
+        total_km = sum(t.distance_km for t in trips)
+        total_drive_min = sum(t.duration_s for t in trips) / 60.0
+        total_soak_min = sum(s.duration_s for s in soaks) / 60.0
+        print(
+            f"Generated road trip ({' -> '.join(p.id for p in waypoints)}) via {provider.provider_name} | "
+            f"{len(trips)} legs ({total_km:.1f} km, {total_drive_min:.1f} min drive) + "
+            f"{len(soaks)} stops ({total_soak_min:.1f} min soak)"
+        )
+        for t in trips:
+            m = t.summary_metrics
+            gt = t.ground_truth
+            print(
+                f"  {t.trip_id} | {gt['origin_id']} -> {gt['destination_id']} | "
+                f"{m['distance_km']:.1f} km | {m['duration_s']/60:.1f} min | "
+                f"avg {m['mean_speed_kph']:.1f} | max {m['max_speed_kph']:.1f} kph | "
+                f"grade [{m['grade_min_pct']:+.1f}%, {m['grade_max_pct']:+.1f}%] | "
+                f"T={m['amb_temp_mean_c']:.1f} C | IDM {gt['idm_active_share']:.0%}"
+            )
+        print(f"Manifest written to {manifest_path}")
+        if args.make_map:
+            map_prov = provider if isinstance(provider, OSMnxRouteProvider) else None
+            map_path = write_map_viewer(args.out, Path(args.out) / "map_view.html", cache_dir=args.cache_dir, provider=map_prov)
             print(f"Map viewer written to {map_path}")
         return 0
 

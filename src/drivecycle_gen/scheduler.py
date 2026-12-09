@@ -16,6 +16,7 @@ from drivecycle_gen.kinematics import (
 from drivecycle_gen.models import (
     DriveCycle,
     DrivingStyle,
+    GeoPoint,
     RegionSpec,
     ScheduleManifest,
     SoakEventRecord,
@@ -348,3 +349,147 @@ def _decide_charging(
     if anchor_charger_kw >= 50.0 and soak_dur_s >= 1800.0 and rng.random() < 0.25:
         return True, anchor_charger_kw
     return False, 0.0
+
+
+def generate_road_trip(
+    waypoints: list[GeoPoint],
+    region: RegionSpec,
+    route_provider: RouteProvider,
+    start_time: datetime | None = None,
+    style: DrivingStyle | str = "moderate",
+    weather: str = "climatology",
+    temp_model: TemperatureModel | None = None,
+    stop_dwell_min: float = 25.0,
+    plug_at_stops: bool = True,
+    default_stop_charger_kw: float = 150.0,
+    dt_s: float = 0.05,
+    grade_unit: Literal["percent", "fraction"] = "percent",
+    seed: int = 42,
+    cache_dir: str = "cache",
+) -> GeneratedSchedule:
+    """Generate a chronological multi-leg interstate road trip with mid-trip rest/charging soaks."""
+    if len(waypoints) < 2:
+        raise ValueError("generate_road_trip requires at least 2 waypoints (origin and destination)")
+
+    if start_time is None:
+        start_time = datetime(2026, 7, 11, 8, 30, 0)
+
+    rng = np.random.default_rng(seed)
+    if isinstance(style, DrivingStyle):
+        style_obj = style
+    else:
+        style_obj = sample_driver_style(rng) if style == "sample" else get_driving_style(style)
+
+    if temp_model is None:
+        mid_lat = sum(p.lat for p in waypoints) / len(waypoints)
+        mid_lon = sum(p.lon for p in waypoints) / len(waypoints)
+        temp_model = get_temperature_model(
+            mode=weather,
+            reference_elevation_m=region.reference_elevation_m,
+            seed=seed,
+            lat=mid_lat,
+            lon=mid_lon,
+            cache_dir=cache_dir,
+        )
+
+    events: list[TripEventRecord | SoakEventRecord] = []
+    cycles: dict[str, DriveCycle] = {}
+    cur_time = start_time
+    event_idx = 0
+
+    for leg_idx, (orig_pt, dest_pt) in enumerate(zip(waypoints[:-1], waypoints[1:]), start=1):
+        route = route_provider.route(orig_pt, dest_pt, region)
+        trip_id = f"rt_leg{leg_idx:02d}"
+        cycle = synthesize_drive_cycle(
+            route=route,
+            trip_id=trip_id,
+            start_time=cur_time,
+            style=style_obj,
+            traffic=None,
+            temp_model=temp_model,
+            dt_out_s=dt_s,
+            rng=rng,
+            bottlenecks=region.bottlenecks,
+        )
+        violations = cycle.validate()
+        if violations:
+            raise RuntimeError(f"Generated road-trip leg {trip_id} failed validation: {violations}")
+
+        end_time = cur_time + timedelta(seconds=cycle.duration_s)
+        metrics = cycle.summary_metrics()
+        cycles[trip_id] = cycle
+        day_index = max(0, (cur_time.date() - start_time.date()).days)
+
+        events.append(
+            TripEventRecord(
+                event_index=event_idx,
+                day_index=day_index,
+                trip_id=trip_id,
+                start_time=cur_time,
+                end_time=end_time,
+                duration_s=round(cycle.duration_s, 2),
+                distance_km=metrics["distance_km"],
+                summary_metrics=metrics,
+                ground_truth={
+                    "origin_id": orig_pt.id,
+                    "destination_id": dest_pt.id,
+                    "purpose": f"road_trip_leg_{leg_idx}",
+                    "route_provider": route.provider,
+                    "driving_style": style_obj.name,
+                    "driving_tier": style_obj.tier,
+                    "aggressiveness_z": style_obj.aggressiveness_z,
+                    "traffic_profile": cycle.metadata["traffic_profile"],
+                    "congestion_mean": cycle.metadata["congestion_mean"],
+                    "congestion_max": cycle.metadata["congestion_max"],
+                    "idm_active_share": cycle.metadata["idm_active_share"],
+                },
+            )
+        )
+        event_idx += 1
+        cur_time = end_time
+
+        # Insert rest / fast-charge soak between intermediate road-trip legs
+        if leg_idx < len(waypoints) - 1 and stop_dwell_min > 0.0:
+            dwell_s = max(300.0, float(rng.normal(stop_dwell_min, min(4.0, stop_dwell_min * 0.15))) * 60.0)
+            soak_end = cur_time + timedelta(seconds=dwell_s)
+            charger_kw = dest_pt.charger_kw if dest_pt.charger_kw > 0.0 else default_stop_charger_kw
+            plugged = bool(plug_at_stops and charger_kw > 0.0)
+            events.append(
+                SoakEventRecord(
+                    event_index=event_idx,
+                    day_index=max(0, (cur_time.date() - start_time.date()).days),
+                    start_time=cur_time,
+                    end_time=soak_end,
+                    duration_s=round(dwell_s, 1),
+                    plugged_in=plugged,
+                    charger_kw=charger_kw if plugged else 0.0,
+                    ambient_temp_start_c=temp_model.temperature_at(cur_time, lat=dest_pt.lat),
+                    ambient_temp_end_c=temp_model.temperature_at(soak_end, lat=dest_pt.lat),
+                    ground_truth={
+                        "location_id": dest_pt.id,
+                        "location_type": dest_pt.location_type,
+                        "purpose": "road_trip_stop",
+                    },
+                )
+            )
+            event_idx += 1
+            cur_time = soak_end
+
+    total_days = max(1, (cur_time.date() - start_time.date()).days + 1)
+    manifest = ScheduleManifest(
+        region=region.name,
+        seed=seed,
+        days=total_days,
+        start_time=start_time,
+        dt_s=dt_s,
+        grade_unit=grade_unit,
+        events=events,
+        ground_truth={
+            "mode": "road_trip",
+            "waypoints": [p.id for p in waypoints],
+            "route_provider": route_provider.provider_name,
+            "weather": getattr(temp_model, "name", weather),
+            "driving_style": style_obj.name,
+        },
+    )
+    return GeneratedSchedule(manifest=manifest, cycles=cycles)

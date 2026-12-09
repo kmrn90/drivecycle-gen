@@ -16,7 +16,12 @@ class TemperatureModel(ABC):
     """Interface for ambient air temperature (degC) given wall-clock time and elevation."""
 
     @abstractmethod
-    def temperature_at(self, dt: datetime, elevation_m: float | None = None) -> float:
+    def temperature_at(
+        self,
+        dt: datetime,
+        elevation_m: float | None = None,
+        lat: float | None = None,
+    ) -> float:
         """Return ambient temperature in degC."""
 
 
@@ -57,6 +62,8 @@ class ClimatologyTemperatureModel(TemperatureModel):
         synoptic_period_days: float = 5.5,
         phase_offset_rad: float = 0.0,
         lapse_rate_c_per_km: float = 6.5,
+        reference_lat: float = 42.50,
+        lat_gradient_c_per_deg: float = -0.75,
     ) -> None:
         self.name = name
         normals = monthly_normals_c or DETROIT_MONTHLY_NORMALS_C
@@ -71,8 +78,15 @@ class ClimatologyTemperatureModel(TemperatureModel):
         self.synoptic_period_days = synoptic_period_days
         self.phase_offset_rad = phase_offset_rad
         self.lapse_rate_c_per_km = lapse_rate_c_per_km
+        self.reference_lat = reference_lat
+        self.lat_gradient_c_per_deg = lat_gradient_c_per_deg
 
-    def temperature_at(self, dt: datetime, elevation_m: float | None = None) -> float:
+    def temperature_at(
+        self,
+        dt: datetime,
+        elevation_m: float | None = None,
+        lat: float | None = None,
+    ) -> float:
         hour = dt.hour + dt.minute / 60.0 + dt.second / 3600.0
         doy = dt.timetuple().tm_yday + hour / 24.0
         t_min = float(np.interp(doy, self._doy_knots, self._min_knots))
@@ -87,7 +101,8 @@ class ClimatologyTemperatureModel(TemperatureModel):
         lapse = 0.0
         if elevation_m is not None:
             lapse = -self.lapse_rate_c_per_km * ((elevation_m - self.reference_elevation_m) / 1000.0)
-        return round(t_mean + diurnal + synoptic + lapse, 2)
+        lat_shift = self.lat_gradient_c_per_deg * (lat - self.reference_lat) if lat is not None else 0.0
+        return round(t_mean + diurnal + synoptic + lapse + lat_shift, 2)
 
 
 class DiurnalTemperatureModel(TemperatureModel):
@@ -113,7 +128,12 @@ class DiurnalTemperatureModel(TemperatureModel):
         self.phase_offset_rad = phase_offset_rad
         self.lapse_rate_c_per_km = lapse_rate_c_per_km
 
-    def temperature_at(self, dt: datetime, elevation_m: float | None = None) -> float:
+    def temperature_at(
+        self,
+        dt: datetime,
+        elevation_m: float | None = None,
+        lat: float | None = None,
+    ) -> float:
         hour = dt.hour + dt.minute / 60.0 + dt.second / 3600.0
         diurnal = self.diurnal_half_amp_c * math.cos(2.0 * math.pi * (hour - 15.0) / 24.0)
         day_num = dt.timetuple().tm_yday + hour / 24.0
@@ -186,16 +206,22 @@ class OpenMeteoTemperatureProvider(TemperatureModel):
             self._day_cache[date_str] = None
             return None
 
-    def temperature_at(self, dt: datetime, elevation_m: float | None = None) -> float:
+    def temperature_at(
+        self,
+        dt: datetime,
+        elevation_m: float | None = None,
+        lat: float | None = None,
+    ) -> float:
         hourly = self._fetch_day_hourly(dt.strftime("%Y-%m-%d"))
         if hourly is None:
-            return self.fallback.temperature_at(dt, elevation_m=elevation_m)
+            return self.fallback.temperature_at(dt, elevation_m=elevation_m, lat=lat)
         hour_f = dt.hour + dt.minute / 60.0 + dt.second / 3600.0
         base_c = float(np.interp(hour_f, np.arange(24, dtype=float), hourly))
         lapse = 0.0
         if elevation_m is not None:
             lapse = -6.5 * ((elevation_m - self.reference_elevation_m) / 1000.0)
-        return round(base_c + lapse, 2)
+        lat_shift = -0.75 * (lat - self.lat) if lat is not None else 0.0
+        return round(base_c + lapse + lat_shift, 2)
 
 
 SEASON_PRESETS: dict[str, dict[str, float]] = {

@@ -10,12 +10,16 @@ import numpy as np
 from scipy.io import loadmat
 
 from drivecycle_gen import (
+    GREAT_LAKES_CORRIDOR,
     METRO_DETROIT_NORTH,
     BottleneckZone,
     ClimatologyTemperatureModel,
     OSMnxRouteProvider,
+    ValhallaRouteProvider,
     compute_route_congestion,
+    decode_polyline6,
     export_schedule,
+    generate_road_trip,
     generate_schedule,
     get_driving_style,
     sample_driver_style,
@@ -300,3 +304,99 @@ def test_directional_bottleneck_and_idm_car_following() -> None:
     assert cyc_calm_jam.summary_metrics()["mean_speed_kph"] < cyc_free.summary_metrics()["mean_speed_kph"] - 8.0
     assert get_driving_style("aggressive").idm_headway_s < get_driving_style("calm").idm_headway_s
     assert cyc_aggr_jam.summary_metrics()["a_rms_mps2"] > cyc_calm_jam.summary_metrics()["a_rms_mps2"]
+
+
+def test_valhalla_decoder_mocked_route_and_road_trip(tmp_path: Path) -> None:
+    # 1. Verify polyline6 decoding on a known Valhalla-encoded 2-point Detroit segment
+    def _encode_polyline6(coords: list[tuple[float, float]]) -> str:
+        out: list[str] = []
+        p_lat = 0
+        p_lon = 0
+        for lat, lon in coords:
+            ilat = int(round(lat * 1e6))
+            ilon = int(round(lon * 1e6))
+            for val in (ilat - p_lat, ilon - p_lon):
+                v = ~(val << 1) if val < 0 else (val << 1)
+                while v >= 0x20:
+                    out.append(chr((0x20 | (v & 0x1F)) + 63))
+                    v >>= 5
+                out.append(chr(v + 63))
+            p_lat, p_lon = ilat, ilon
+        return "".join(out)
+
+    sample_pts = [(42.331600, -83.046600), (42.482000, -83.112000), (42.668500, -83.228500)]
+    enc = _encode_polyline6(sample_pts)
+    dec = decode_polyline6(enc)
+    assert len(dec) == 3
+    for (la1, lo1), (la2, lo2) in zip(sample_pts, dec):
+        assert abs(la1 - la2) < 1e-6 and abs(lo1 - lo2) < 1e-6
+
+    # 2. Verify mocked ValhallaRouteProvider (/route + /trace_attributes + /height) offline
+    val = ValhallaRouteProvider(base_url="http://mock-valhalla", cache_dir=tmp_path / "cache")
+
+    def fake_post(path: str, payload: dict) -> dict:
+        if path == "/route":
+            return {"trip": {"legs": [{"shape": enc, "summary": {"length": 40.0}, "maneuvers": []}]}}
+        if path == "/trace_attributes":
+            return {
+                "edges": [
+                    {
+                        "names": ["I-75"],
+                        "length": 18.0,
+                        "speed_limit": 113,
+                        "speed": 110,
+                        "road_class": "motorway",
+                        "begin_shape_index": 0,
+                        "end_shape_index": 1,
+                        "end_node": {"traffic_signal": False},
+                    },
+                    {
+                        "names": ["I-75"],
+                        "length": 22.0,
+                        "speed_limit": 113,
+                        "speed": 110,
+                        "road_class": "motorway",
+                        "begin_shape_index": 1,
+                        "end_shape_index": 2,
+                        "end_node": {"traffic_signal": True},
+                    },
+                ]
+            }
+        if path == "/height":
+            return {"range_height": [[0, 180], [20000, 235], [40000, 290]]}
+        raise AssertionError(f"Unexpected path {path}")
+
+    val._post = fake_post  # type: ignore[method-assign]
+
+    rt = generate_road_trip(
+        waypoints=[
+            GREAT_LAKES_CORRIDOR.anchors["downtown_detroit"],
+            GREAT_LAKES_CORRIDOR.anchors["clare_rest"],
+            GREAT_LAKES_CORRIDOR.anchors["traverse_city"],
+        ],
+        region=GREAT_LAKES_CORRIDOR,
+        route_provider=val,
+        start_time=datetime(2026, 7, 11, 8, 30),
+        style="moderate",
+        stop_dwell_min=25.0,
+        dt_s=0.2,
+        seed=7,
+        cache_dir=str(tmp_path / "cache"),
+    )
+    trips = [e for e in rt.manifest.events if isinstance(e, TripEventRecord)]
+    soaks = [e for e in rt.manifest.events if isinstance(e, SoakEventRecord)]
+    assert len(trips) == 2 and len(soaks) == 1
+    assert soaks[0].plugged_in and soaks[0].charger_kw == 150.0
+    assert rt.cycles["rt_leg01"].validate() == []
+
+    # Verify latitude temperature lapse (Traverse City cooler than Detroit at same time/elevation)
+    clim = ClimatologyTemperatureModel(phase_offset_rad=0.0)
+    t_det = clim.temperature_at(datetime(2026, 7, 11, 12, 0), elevation_m=200.0, lat=42.33)
+    t_tvc = clim.temperature_at(datetime(2026, 7, 11, 12, 0), elevation_m=200.0, lat=44.76)
+    assert t_tvc < t_det - 1.5
+
+    # Verify corridor fallback map viewer renders without local OSMnx graph
+    out_dir = tmp_path / "rt_out"
+    export_schedule(rt, out_dir, formats=("npz",))
+    map_html = write_map_viewer(out_dir, out_dir / "map_view.html", cache_dir=tmp_path / "cache")
+    assert map_html.exists() and "rt_leg01" in map_html.read_text()
