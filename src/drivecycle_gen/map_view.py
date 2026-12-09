@@ -64,6 +64,24 @@ REGION_LABELS: dict[str, dict[str, Any]] = {
             {"name": "M-72", "lat": 44.710, "lon": -85.150},
         ],
     },
+    "colorado_i70_corridor": {
+        "cities": [
+            {"name": "Denver", "lat": 39.739, "lon": -104.990, "major": True},
+            {"name": "Boulder", "lat": 40.015, "lon": -105.271, "major": False},
+            {"name": "Golden", "lat": 39.739, "lon": -105.212, "major": False},
+            {"name": "Idaho Springs", "lat": 39.743, "lon": -105.514, "major": False},
+            {"name": "Georgetown", "lat": 39.706, "lon": -105.698, "major": False},
+            {"name": "Eisenhower Tunnel", "lat": 39.680, "lon": -105.915, "major": True},
+            {"name": "Silverthorne", "lat": 39.630, "lon": -106.072, "major": True},
+            {"name": "Vail", "lat": 39.640, "lon": -106.374, "major": True},
+        ],
+        "shields": [
+            {"name": "I-70", "lat": 39.735, "lon": -105.380},
+            {"name": "I-70", "lat": 39.655, "lon": -106.200},
+            {"name": "I-25", "lat": 39.680, "lon": -104.950},
+            {"name": "US-36", "lat": 39.900, "lon": -105.100},
+        ],
+    },
 }
 
 

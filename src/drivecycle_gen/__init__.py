@@ -24,9 +24,9 @@ from drivecycle_gen.models import (
     TripEventRecord,
 )
 from drivecycle_gen.personas import PERSONAS, PersonaSpec, get_persona
-from drivecycle_gen.regions import GREAT_LAKES_CORRIDOR, METRO_DETROIT_NORTH, REGIONS, get_region
+from drivecycle_gen.regions import COLORADO_I70_CORRIDOR, GREAT_LAKES_CORRIDOR, METRO_DETROIT_NORTH, REGIONS, get_region
 from drivecycle_gen.routing import OSMnxRouteProvider, RouteProvider, ValhallaRouteProvider, decode_polyline6
-from drivecycle_gen.scheduler import GeneratedSchedule, generate_road_trip, generate_schedule
+from drivecycle_gen.scheduler import GeneratedFleet, GeneratedSchedule, generate_fleet, generate_road_trip, generate_schedule
 from drivecycle_gen.traffic import (
     VirtualLeadVehicle,
     compute_route_congestion,
@@ -34,6 +34,7 @@ from drivecycle_gen.traffic import (
     time_of_day_weights,
 )
 from drivecycle_gen.weather import (
+    DENVER_MONTHLY_NORMALS_C,
     DETROIT_MONTHLY_NORMALS_C,
     SEASON_PRESETS,
     ClimatologyTemperatureModel,
@@ -43,6 +44,8 @@ from drivecycle_gen.weather import (
 )
 
 __all__ = [
+    "COLORADO_I70_CORRIDOR",
+    "DENVER_MONTHLY_NORMALS_C",
     "DETROIT_MONTHLY_NORMALS_C",
     "DRIVING_STYLES",
     "GREAT_LAKES_CORRIDOR",
@@ -56,6 +59,7 @@ __all__ = [
     "DiurnalTemperatureModel",
     "DriveCycle",
     "DrivingStyle",
+    "GeneratedFleet",
     "GeneratedSchedule",
     "GeoPoint",
     "OSMnxRouteProvider",
@@ -80,6 +84,7 @@ __all__ = [
     "export_cycle_npz",
     "export_schedule",
     "extract_vector_basemap",
+    "generate_fleet",
     "generate_road_trip",
     "generate_schedule",
     "get_driving_style",

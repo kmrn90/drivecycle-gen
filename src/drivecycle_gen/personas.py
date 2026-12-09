@@ -106,6 +106,32 @@ PERSONAS: dict[str, PersonaSpec] = {
         shift_work_plug_prob=0.0,
         shift_work_id="downtown_detroit",
     ),
+    "denver_commuter": PersonaSpec(
+        name="denver_commuter",
+        description="M-F Lakewood <-> Downtown Denver commuter with nightly home L2 charging and errands.",
+        home_id="lakewood_home",
+        work_id="denver_downtown",
+        errand_ids=["golden_gateway", "denver_tech_center"],
+        driving_style="moderate",
+        home_plug_prob=0.95,
+        home_charger_kw=7.2,
+        work_plug_prob=0.0,
+        weekday_depart_hour=7.5,
+        weekday_return_hour=17.0,
+    ),
+    "denver_mountain_weekender": PersonaSpec(
+        name="denver_mountain_weekender",
+        description="Lakewood <-> Denver Tech Center weekday commuter with a Saturday I-70 mountain trip over Eisenhower Tunnel to Silverthorne.",
+        home_id="lakewood_home",
+        work_id="denver_tech_center",
+        errand_ids=["golden_gateway", "denver_downtown"],
+        road_trip_legs=["idaho_springs", "silverthorne_base"],
+        driving_style="moderate",
+        home_plug_prob=0.85,
+        home_charger_kw=7.2,
+        work_plug_prob=0.0,
+        weekend_road_trip_day=5,  # Saturday I-70 ski/mountain excursion
+    ),
 }
 
 

@@ -105,12 +105,26 @@ class OpenTopoDataProvider(ElevationProvider):
             return self.fallback.get_elevations(coords)
 
 
+_MOTORWAY_CLASSES = {"motorway"}
+_MAJOR_HWY_CLASSES = {"motorway_link", "trunk", "trunk_link", "primary", "primary_link"}
+
+
 def compute_smoothed_grades(
     segment_lengths_m: np.ndarray,
     node_elevations_m: np.ndarray,
     max_grade_pct: float = 12.0,
+    structure_flags: list[bool] | None = None,
+    highway_types: list[str] | None = None,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Smooth node elevations along cumulative distance and compute per-segment grade (%).
+
+    When `structure_flags` marks tunnel or long bridge/viaduct segments, road elevations
+    across those segments are interpolated linearly between portal endpoints so surface
+    DEM readings of mountain ridges above tunnels (e.g. Eisenhower Tunnel) or canyon floors
+    below bridges never inject artificial grade spikes.
+
+    Per-class AASHTO-informed grade caps (7.5% on Interstate motorways, 9.5% on trunks/ramps,
+    12.0% on local roads) suppress canyon-wall DEM bleed while preserving true 6-7% passes.
 
     Returns (smoothed_node_elevations_m, segment_grade_pct).
     """
@@ -121,18 +135,69 @@ def compute_smoothed_grades(
     elev = np.asarray(node_elevations_m, dtype=float).copy()
     cum_s = np.concatenate([[0.0], np.cumsum(segment_lengths_m)])
 
-    # Resample to uniform 50 m spacing, smooth with Savitzky-Golay, and map back to nodes
+    seg_caps = np.full(n_seg, max_grade_pct, dtype=float)
+    if highway_types is not None and len(highway_types) == n_seg:
+        for k, hw in enumerate(highway_types):
+            if hw in _MOTORWAY_CLASSES:
+                seg_caps[k] = min(max_grade_pct, 7.5)
+            elif hw in _MAJOR_HWY_CLASSES:
+                seg_caps[k] = min(max_grade_pct, 9.5)
+
+    # 1. Interpolate straight across tunnels and long bridges (bypassing overhead mountain DEM)
+    if structure_flags is not None and len(structure_flags) == n_seg:
+        i = 0
+        while i < n_seg:
+            if not structure_flags[i]:
+                i += 1
+                continue
+            j = i
+            while j < n_seg and structure_flags[j]:
+                j += 1
+            # Contiguous structure spans segments [i..j-1], nodes [i..j]
+            struct_len = float(cum_s[j] - cum_s[i])
+            if struct_len >= 120.0:
+                # Step back/forward outside major tunnel portals if DEM cliff bleed spikes > 8.5%
+                a_idx = i
+                b_idx = j
+                if struct_len >= 400.0:
+                    while a_idx > 0 and (cum_s[i] - cum_s[a_idx - 1]) <= 350.0:
+                        seg_g = abs(elev[a_idx] - elev[a_idx - 1]) / max(float(cum_s[a_idx] - cum_s[a_idx - 1]), 1.0)
+                        if seg_g > 0.085:
+                            a_idx -= 1
+                        else:
+                            break
+                    while b_idx < n_seg and (cum_s[b_idx + 1] - cum_s[j]) <= 350.0:
+                        seg_g = abs(elev[b_idx + 1] - elev[b_idx]) / max(float(cum_s[b_idx + 1] - cum_s[b_idx]), 1.0)
+                        if seg_g > 0.085:
+                            b_idx += 1
+                        else:
+                            break
+                s_span = max(float(cum_s[b_idx] - cum_s[a_idx]), 1.0)
+                e_a, e_b = float(elev[a_idx]), float(elev[b_idx])
+                for k in range(a_idx + 1, b_idx):
+                    frac = (float(cum_s[k]) - float(cum_s[a_idx])) / s_span
+                    elev[k] = e_a + frac * (e_b - e_a)
+            i = j
+
+    # 2. Clamp single-edge DEM canyon-wall outliers to per-road-class physical caps before smoothing
+    for k in range(n_seg):
+        max_de = (float(seg_caps[k]) / 100.0) * max(float(segment_lengths_m[k]), 1.0)
+        de_k = elev[k + 1] - elev[k]
+        if abs(de_k) > max_de:
+            elev[k + 1] = elev[k] + math.copysign(max_de, de_k)
+
+    # 3. Resample to uniform 50 m spacing, smooth with Savitzky-Golay, and map back to nodes
     total_s = float(cum_s[-1])
     if total_s >= 300.0:
         step = 50.0
         s_grid = np.arange(0.0, total_s + step * 0.5, step)
         e_grid = np.interp(s_grid, cum_s, elev)
-        win = min(11, len(e_grid) if len(e_grid) % 2 == 1 else len(e_grid) - 1)
+        win = min(9, len(e_grid) if len(e_grid) % 2 == 1 else len(e_grid) - 1)
         if win >= 5:
             e_grid = savgol_filter(e_grid, window_length=win, polyorder=2)
             elev = np.interp(cum_s, s_grid, e_grid)
 
     de = np.diff(elev)
     safe_len = np.maximum(segment_lengths_m, 1.0)
-    grade_pct = np.clip((de / safe_len) * 100.0, -max_grade_pct, max_grade_pct)
+    grade_pct = np.clip((de / safe_len) * 100.0, -seg_caps, seg_caps)
     return elev, grade_pct

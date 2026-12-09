@@ -25,7 +25,7 @@ class TemperatureModel(ABC):
         """Return ambient temperature in degC."""
 
 
-# NOAA 1991-2020 Detroit Metro monthly normal daily (min_c, max_c) for Jan..Dec
+# NOAA 1991-2020 Detroit Metro monthly normal daily (min_c, max_c) for Jan..Dec (elev ~195 m)
 DETROIT_MONTHLY_NORMALS_C: list[tuple[float, float]] = [
     (-7.4, -0.3),  # Jan
     (-6.5, 1.3),   # Feb
@@ -39,6 +39,23 @@ DETROIT_MONTHLY_NORMALS_C: list[tuple[float, float]] = [
     (6.7, 16.4),   # Oct
     (1.1, 8.9),    # Nov
     (-4.1, 2.3),   # Dec
+]
+
+# NOAA 1991-2020 Denver Front Range monthly normal daily (min_c, max_c) for Jan..Dec (elev ~1,609 m)
+# Reflects the wide Rocky Mountain high-altitude diurnal swing (14-16 degC day-to-night)
+DENVER_MONTHLY_NORMALS_C: list[tuple[float, float]] = [
+    (-7.9, 6.9),   # Jan
+    (-6.7, 8.1),   # Feb
+    (-2.5, 13.4),  # Mar
+    (1.4, 16.8),   # Apr
+    (6.7, 22.1),   # May
+    (11.9, 28.4),  # Jun
+    (15.5, 31.8),  # Jul
+    (14.5, 30.6),  # Aug
+    (9.6, 26.2),   # Sep
+    (2.6, 18.8),   # Oct
+    (-3.6, 11.7),  # Nov
+    (-7.9, 6.7),   # Dec
 ]
 
 # Approximate day-of-year midpoints for each month (Jan 15 .. Dec 15)
@@ -231,6 +248,9 @@ SEASON_PRESETS: dict[str, dict[str, float]] = {
     "detroit_fall": {"mean_c": 11.0, "diurnal_half_amp_c": 5.0, "synoptic_amp_c": 3.0},
     "detroit_winter": {"mean_c": -4.0, "diurnal_half_amp_c": 3.5, "synoptic_amp_c": 4.0},
     "detroit_extreme_cold": {"mean_c": -14.0, "diurnal_half_amp_c": 3.5, "synoptic_amp_c": 3.0},
+    "denver_spring": {"mean_c": 10.0, "diurnal_half_amp_c": 7.5, "synoptic_amp_c": 4.0},
+    "denver_summer": {"mean_c": 23.5, "diurnal_half_amp_c": 8.0, "synoptic_amp_c": 2.5},
+    "denver_winter": {"mean_c": -0.5, "diurnal_half_amp_c": 7.2, "synoptic_amp_c": 4.5},
 }
 
 
@@ -242,19 +262,33 @@ def get_temperature_model(
     lon: float = -83.16,
     cache_dir: Path | str = "cache",
 ) -> TemperatureModel:
-    """Create a TemperatureModel from 'climatology', 'open-meteo', or a fixed season preset."""
+    """Create a TemperatureModel from 'climatology', 'open-meteo', or a fixed season preset.
+
+    Automatically selects Colorado Front Range NOAA normals when `lon < -100` or
+    `reference_elevation_m >= 1000 m`.
+    """
     rng = np.random.default_rng(seed)
     phase = float(rng.uniform(0.0, 2.0 * math.pi))
+    use_denver = (lon < -100.0) or (reference_elevation_m >= 1000.0)
+    normals = DENVER_MONTHLY_NORMALS_C if use_denver else DETROIT_MONTHLY_NORMALS_C
+    ref_lat = 39.74 if use_denver else 42.50
+    clim_name = "climatology_denver" if use_denver else "climatology"
 
     if mode == "climatology":
         return ClimatologyTemperatureModel(
+            monthly_normals_c=normals,
+            name=clim_name,
             reference_elevation_m=reference_elevation_m,
             phase_offset_rad=phase,
+            reference_lat=ref_lat,
         )
     if mode == "open-meteo":
         fallback = ClimatologyTemperatureModel(
+            monthly_normals_c=normals,
+            name=clim_name,
             reference_elevation_m=reference_elevation_m,
             phase_offset_rad=phase,
+            reference_lat=ref_lat,
         )
         return OpenMeteoTemperatureProvider(
             lat=lat,

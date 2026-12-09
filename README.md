@@ -10,7 +10,7 @@ Generates physically consistent `vel(t)`, `accel(t)`, `grade(t)`, and `ambient_t
    - Pluggable `RouteProvider` interface.
    - `OSMnxRouteProvider` downloads and locally caches OpenStreetMap road graphs (`.graphml`) with speed limits, road classes, traffic signals/stop signs, curved road geometry, turn angles, and optional elevation/grade profiles.
    - `ValhallaRouteProvider` connects to a public or self-hosted Valhalla server (`/route`, `/trace_attributes`, `/height`) with local JSON route caching for multi-state commutes and interstate road trips with real DEM elevation profiles.
-   - Built-in **Metro Detroit → Royal Oak → Troy → Auburn Hills** (`metro_detroit_north`) and **Great Lakes Road-Trip Corridors** (`great_lakes_corridor`: Detroit ↔ Chicago & Detroit ↔ Traverse City) regions.
+   - Built-in **Metro Detroit → Royal Oak → Troy → Auburn Hills** (`metro_detroit_north`), **Great Lakes Road-Trip Corridors** (`great_lakes_corridor`: Detroit ↔ Chicago & Detroit ↔ Traverse City), and **Denver Front Range & I-70 Rocky Mountain Corridor** (`colorado_i70_corridor`: Denver Metro + Ike Gauntlet & Vail Pass) regions.
 2. **Real-World Driver Kinematics & Traffic (`kinematics.py`, `traffic.py`, [docs/DRIVER_BEHAVIOR_MODEL.md](docs/DRIVER_BEHAVIOR_MODEL.md)):**
    - Grounded in empirical U.S. field studies (**NHTSA National Traffic Speeds Survey III**, **SHRP2 Naturalistic Driving Study**, and **MDOT/MSU freeway speed evaluations**) rather than legacy chassis-dyno test cycles.
    - Uses **road-class additive speed offsets** (freeway, major arterial, local), freeway passing bursts, and continuous latent driver sampling across a **25% Calm / 55% Moderate / 20% Aggressive** population mix.
@@ -39,19 +39,23 @@ drivecycle-gen trip \
   --datetime 2026-01-15T07:45 --style aggressive --map \
   --out outputs/jan_commute
 
-# 4. Generate a multi-leg interstate road trip via Valhalla (with mid-trip stop & real DEM elevation)
+# 4. Generate an Ike Gauntlet climb/descent or interstate road trip via Valhalla (with real DEM + tunnel correction)
 drivecycle-gen road-trip \
-  --from downtown_detroit --stops clare_rest --to traverse_city \
-  --datetime 2026-07-11T08:30 --style moderate --map \
-  --out outputs/roadtrip_det_tvc
+  --from silverthorne_base --stops eisenhower_tunnel_east --to silverthorne_base \
+  --region colorado_i70_corridor --datetime 2026-07-15T11:00 \
+  --style moderate --load-factor 1.8 --stop-min 5 --no-plug --map \
+  --out outputs/ike_gauntlet
 
-# 5. Generate a 7-day commuter schedule (or pass --style sample for the 25/55/20% fleet mix)
+# 5. Generate a multi-driver customer fleet (25/55/20% behavior mix + charging & refueling stops)
+drivecycle-gen fleet --region metro_detroit_north --drivers 10 --days 7 --out outputs/fleet_10x7d
+
+# 6. Generate a single-driver 7-day commuter schedule
 drivecycle-gen generate --region metro_detroit_north --persona nightly_commuter --days 7 --out outputs/nightly_7d
 
-# 6. Build an offline interactive traffic map viewer HTML
+# 7. Build an offline interactive traffic map viewer HTML
 drivecycle-gen map-view outputs/nightly_7d --cache-dir cache
 
-# 7. Run tests
+# 8. Run tests
 pytest
 ```
 

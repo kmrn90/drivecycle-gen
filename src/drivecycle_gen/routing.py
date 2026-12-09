@@ -460,7 +460,14 @@ class OSMnxRouteProvider(RouteProvider):
             exit_bearings.append(b_out)
 
         node_elevs = self.elevation_provider.get_elevations(coords)
-        smooth_elevs, grades_pct = compute_smoothed_grades(np.asarray(lengths, dtype=float), node_elevs)
+        struct_flags = [
+            bool(e.get("tunnel")) or (bool(e.get("bridge")) and lengths[idx] >= 120.0)
+            for idx, e in enumerate(raw_edges)
+        ]
+        hw_types = [normalize_highway_type(e.get("highway")) for e in raw_edges]
+        smooth_elevs, grades_pct = compute_smoothed_grades(
+            np.asarray(lengths, dtype=float), node_elevs, structure_flags=struct_flags, highway_types=hw_types
+        )
 
         segments: list[RouteSegment] = []
         total_dist = 0.0
@@ -663,7 +670,7 @@ class ValhallaRouteProvider(RouteProvider):
         """Query Valhalla `/height` DEM elevations along the route, with fallback."""
         if self.use_valhalla_height:
             try:
-                resample_m = 250 if total_km < 120.0 else 500
+                resample_m = 100 if total_km < 50.0 else (250 if total_km < 150.0 else 500)
                 h_resp = self._post(
                     "/height",
                     {
@@ -691,7 +698,7 @@ class ValhallaRouteProvider(RouteProvider):
         rng: np.random.Generator | None = None,
     ) -> Route:
         key = hashlib.sha256(
-            f"v3|{origin.lat:.5f},{origin.lon:.5f}->{destination.lat:.5f},{destination.lon:.5f}".encode()
+            f"v5|{origin.lat:.5f},{origin.lon:.5f}->{destination.lat:.5f},{destination.lon:.5f}".encode()
         ).hexdigest()[:16]
         if key in self._route_cache:
             return self._route_cache[key]
@@ -736,6 +743,8 @@ class ValhallaRouteProvider(RouteProvider):
                             "edge.speed_limit",
                             "edge.road_class",
                             "edge.use",
+                            "edge.tunnel",
+                            "edge.bridge",
                             "edge.begin_shape_index",
                             "edge.end_shape_index",
                             "node.type",
@@ -780,6 +789,7 @@ class ValhallaRouteProvider(RouteProvider):
                         "highway": hw,
                         "has_signal": has_signal,
                         "road_name": road_name,
+                        "is_structure": bool(e.get("tunnel")) or (bool(e.get("bridge")) and length_m >= 120.0),
                     }
                 )
         else:
@@ -814,7 +824,11 @@ class ValhallaRouteProvider(RouteProvider):
         node_coords = [raw_segs[0]["pts"][0]] + [s["pts"][-1] for s in raw_segs]
 
         raw_elevs = self._query_elevations(encoded_shape, cum_dist, node_coords, total_km=max(total_km, float(cum_dist[-1]) / 1000.0))
-        smooth_elevs, grades_pct = compute_smoothed_grades(lengths, raw_elevs)
+        struct_flags = [bool(s.get("is_structure", False)) for s in raw_segs]
+        hw_types = [str(s["highway"]) for s in raw_segs]
+        smooth_elevs, grades_pct = compute_smoothed_grades(
+            lengths, raw_elevs, structure_flags=struct_flags, highway_types=hw_types
+        )
 
         # Compute local entry/exit bearings for signed turn angles between consecutive edges
         entry_bearings: list[float] = []

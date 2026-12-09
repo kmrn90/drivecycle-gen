@@ -10,6 +10,7 @@ import numpy as np
 from scipy.io import loadmat
 
 from drivecycle_gen import (
+    COLORADO_I70_CORRIDOR,
     GREAT_LAKES_CORRIDOR,
     METRO_DETROIT_NORTH,
     BottleneckZone,
@@ -19,15 +20,18 @@ from drivecycle_gen import (
     compute_route_congestion,
     decode_polyline6,
     export_schedule,
+    generate_fleet,
     generate_road_trip,
     generate_schedule,
     get_driving_style,
+    get_temperature_model,
     sample_driver_style,
     synthesize_drive_cycle,
     time_of_day_weights,
     write_map_viewer,
 )
 from drivecycle_gen.cli import parse_location
+from drivecycle_gen.elevation import compute_smoothed_grades
 from drivecycle_gen.models import GeoPoint, Route, RouteSegment, RoutingCostConfig, SoakEventRecord, TripEventRecord
 from drivecycle_gen.routing import _signed_turn_deg, _turn_and_signal_penalty_components, parse_maxspeed_mps
 
@@ -518,3 +522,83 @@ def test_signal_delay_and_directional_turn_penalties() -> None:
     assert sig_pens_a == sig_pens_b  # Exact reproducibility for same seed
     assert sig_pens_a != sig_pens_c  # Fresh draws for different seed
     assert len(r_art1.segments) == 6
+
+
+def test_tunnel_dem_fix_ike_gauntlet_grade_and_fleet(tmp_path: Path) -> None:
+    # 1. Verify tunnel DEM interpolation eliminates mountain-ridge spike over Eisenhower Tunnel
+    lengths = np.array([1000.0, 1000.0, 1000.0, 2700.0, 1000.0], dtype=float)
+    # Surface DEM spikes up to 3835 m ridge above the 2.7 km tunnel (segment index 3)
+    raw_elevs = np.array([3190.0, 3260.0, 3330.0, 3400.0, 3358.0, 3295.0], dtype=float)
+    # Insert mid-tunnel ridge node to simulate multi-segment tunnel DEM spike
+    lengths2 = np.array([1000.0, 1000.0, 1350.0, 1350.0, 1000.0], dtype=float)
+    raw_elevs2 = np.array([3260.0, 3330.0, 3400.0, 3835.0, 3358.0, 3295.0], dtype=float)
+    struct_flags = [False, False, True, True, False]
+    hw_types = ["motorway"] * 5
+
+    sm_elev, grades = compute_smoothed_grades(lengths2, raw_elevs2, structure_flags=struct_flags, highway_types=hw_types)
+    assert float(np.max(sm_elev)) < 3420.0
+    assert float(np.max(np.abs(grades))) <= 7.5 + 1e-6
+
+    # 2. Verify Denver altitude-aware climatology lapse from Mile High (1609 m) to Eisenhower Tunnel (3401 m)
+    tm_den = get_temperature_model("climatology", reference_elevation_m=COLORADO_I70_CORRIDOR.reference_elevation_m, seed=1, lat=39.74, lon=-104.99)
+    assert getattr(tm_den, "name", "") == "climatology_denver"
+    t_den = tm_den.temperature_at(datetime(2026, 7, 15, 14, 0), elevation_m=1609.0, lat=39.74)
+    t_ike = tm_den.temperature_at(datetime(2026, 7, 15, 14, 0), elevation_m=3401.0, lat=39.68)
+    assert 10.5 <= (t_den - t_ike) <= 13.0
+
+    # 3. Verify sustained +7% Ike Gauntlet climb with grade_load_factor moderation (unladen vs towing)
+    ike_segs = [
+        RouteSegment(
+            length_m=1000.0,
+            speed_limit_mps=29.058,  # 65 mph
+            highway_type="motorway",
+            grade_pct=7.0,
+            start_elevation_m=2670.0 + k * 70.0,
+            end_elevation_m=2740.0 + k * 70.0,
+            start_lat=39.63 + k * 0.005,
+            start_lon=-106.07 + k * 0.015,
+            end_lat=39.635 + k * 0.005,
+            end_lon=-106.055 + k * 0.015,
+        )
+        for k in range(10)
+    ]
+    ike_route = Route(
+        origin_id="silverthorne_base",
+        destination_id="eisenhower_tunnel_east",
+        region="colorado_i70_corridor",
+        provider="test",
+        total_distance_m=10_000.0,
+        estimated_duration_s=360.0,
+        segments=ike_segs,
+    )
+    c_unladen = synthesize_drive_cycle(
+        ike_route, "ike_1x", datetime(2026, 7, 15, 11, 0), style="moderate", traffic="free_flow",
+        temp_model=tm_den, dt_out_s=0.2, rng=np.random.default_rng(5), bottlenecks=[], grade_load_factor=1.0,
+    )
+    c_towing = synthesize_drive_cycle(
+        ike_route, "ike_2x", datetime(2026, 7, 15, 11, 0), style="moderate", traffic="free_flow",
+        temp_model=tm_den, dt_out_s=0.2, rng=np.random.default_rng(5), bottlenecks=[], grade_load_factor=2.0,
+    )
+    assert c_unladen.validate() == [] and c_towing.validate() == []
+    assert c_towing.summary_metrics()["mean_speed_kph"] < c_unladen.summary_metrics()["mean_speed_kph"] - 5.0
+    assert c_unladen.metadata["elevation_gain_m"] > 650.0
+
+    # 4. Verify fleet batch generation + charging & refueling stops on synthetic Detroit graph
+    G = _build_synthetic_detroit_graph()
+    provider = OSMnxRouteProvider(graph=G)
+    fleet = generate_fleet(
+        region=METRO_DETROIT_NORTH,
+        route_provider=provider,
+        n_drivers=4,
+        days=14,
+        personas=["non_plugger", "nightly_commuter"],
+        dt_s=0.5,
+        seed=42,
+        cache_dir=str(tmp_path / "cache"),
+    )
+    assert fleet.fleet_manifest["n_drivers"] == 4
+    assert len(fleet.schedules) == 4
+    assert fleet.fleet_manifest["summary"]["total_trips"] >= 60
+    # Over 14 days, non-pluggers accumulate >600 km and must trigger at least one refueling stop
+    assert fleet.fleet_manifest["summary"]["total_refuel_stops"] >= 1
+    assert sum(fleet.fleet_manifest["tier_counts"].values()) == 4

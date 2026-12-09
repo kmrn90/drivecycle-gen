@@ -271,6 +271,7 @@ def synthesize_drive_cycle(
     dt_out_s: float = 0.05,
     rng: np.random.Generator | None = None,
     bottlenecks: list[BottleneckZone] | None = None,
+    grade_load_factor: float = 1.0,
 ) -> DriveCycle:
     """Convert a spatial map Route into a physically consistent time-series DriveCycle.
 
@@ -334,7 +335,16 @@ def synthesize_drive_cycle(
 
         v_ff = _segment_freeflow_speed_mps(seg.highway_type, seg.speed_limit_mps, style)
         tfac = traffic_obj.highway_speed_factor if is_hwy else traffic_obj.arterial_speed_factor
-        v_cap[i0:i1] = float(np.clip(v_ff * tfac, 4.5, 42.5))
+        # Steep mountain grade speed moderation (uphill climbing load & downhill safety control)
+        g_pct = float(seg.grade_pct)
+        grade_speed_trim = 0.0
+        if g_pct > 4.0:
+            # e.g. on a 7% grade: ~1.5 m/s trim unladen (1.0x), ~4.5 m/s trim when towing (2.0x)
+            grade_speed_trim = (g_pct - 4.0) * (0.50 * max(1.0, grade_load_factor) ** 1.4)
+        elif g_pct < -4.5:
+            # Drivers moderate speed slightly on steep sustained mountain descents (-5%..-7%)
+            grade_speed_trim = (abs(g_pct) - 4.5) * (0.75 * max(1.0, grade_load_factor) ** 1.1)
+        v_cap[i0:i1] = float(np.clip(v_ff * tfac - grade_speed_trim, 4.5, 42.5))
         grade_grid[i0:i1] = seg.grade_pct
 
         if i1 > i0:
@@ -381,8 +391,8 @@ def synthesize_drive_cycle(
         is_hwy = seg.highway_type in HIGHWAY_CLASSES
         mid_c = float(np.interp(0.5 * (s_start + s_end), s_grid, cong_grid))
 
-        # Freeway passing / overtaking bursts only when local traffic is relatively open (c < 0.35)
-        if is_hwy and seg.length_m >= 400.0 and style.passing_burst_prob_per_km > 0.0 and mid_c < 0.35:
+        # Freeway passing / overtaking bursts only when local traffic is relatively open and grade is mild
+        if is_hwy and seg.length_m >= 400.0 and style.passing_burst_prob_per_km > 0.0 and mid_c < 0.35 and abs(seg.grade_pct) <= 4.0:
             flow_opp = max(0.0, 1.0 - mid_c / 0.35)
             expected_bursts = style.passing_burst_prob_per_km * (seg.length_m / 1000.0) * flow_opp
             n_bursts = int(rng.poisson(expected_bursts))
@@ -551,6 +561,7 @@ def synthesize_drive_cycle(
         v_cap_here = float(np.interp(s, s_grid, v_cap))
         v_limit_here = float(np.interp(s, s_grid, v_limit_grid))
         local_cong = float(np.interp(s, s_grid, cong_grid))
+        local_grade_pct = float(np.interp(s, s_grid, grade_grid))
 
         # Step virtual lead vehicle when inside a congested bottleneck or busy corridor
         has_lead, gap_m, v_lead = lead.step(
@@ -579,7 +590,10 @@ def synthesize_drive_cycle(
             jerk_cap = style.max_jerk_mps3 * 1.8
         elif v < v_target:
             ratio = min(1.0, v / max(v_target, 0.5))
-            a_free = style.nominal_accel_mps2 * (1.0 - ratio**4)
+            # Physical uphill gravity pull gently derates available climb acceleration on steep grades
+            g_pull = 9.81 * max(0.0, local_grade_pct / 100.0)
+            a_nom_eff = max(0.45, style.nominal_accel_mps2 - g_pull * 0.45 * max(1.0, grade_load_factor))
+            a_free = a_nom_eff * (1.0 - ratio**4)
             if v < 3.0 and v_target > 6.0:
                 a_free = min(style.max_accel_mps2, a_free * 1.15)
             a_des = min(style.max_accel_mps2, max(0.0, a_free))
@@ -681,6 +695,9 @@ def synthesize_drive_cycle(
                 }
             )
 
+    de_pos = float(np.sum(np.maximum(0.0, np.diff(elev_arr)))) if len(elev_arr) > 1 else 0.0
+    de_neg = float(np.sum(np.maximum(0.0, -np.diff(elev_arr)))) if len(elev_arr) > 1 else 0.0
+
     cycle = DriveCycle(
         trip_id=trip_id,
         time_s=t_arr,
@@ -705,6 +722,11 @@ def synthesize_drive_cycle(
             "signal_delay_s": round(signal_delay_s, 1),
             "turn_stops": turn_stops,
             "turn_delay_s": round(turn_delay_s, 1),
+            "grade_load_factor": round(float(grade_load_factor), 2),
+            "elev_min_m": round(float(np.min(elev_arr)), 1),
+            "elev_max_m": round(float(np.max(elev_arr)), 1),
+            "elevation_gain_m": round(de_pos, 1),
+            "elevation_loss_m": round(de_neg, 1),
             "start_time": start_time.isoformat(),
             "route_distance_m": route.total_distance_m,
         },

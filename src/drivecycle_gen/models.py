@@ -318,7 +318,7 @@ class TripEventRecord(BaseModel):
 
 
 class SoakEventRecord(BaseModel):
-    """Serializable parked/charging soak entry in a multi-day schedule."""
+    """Serializable parked, charging, or refueling stop entry in a multi-day schedule."""
 
     event_type: Literal["soak"] = "soak"
     event_index: int
@@ -326,8 +326,10 @@ class SoakEventRecord(BaseModel):
     start_time: datetime
     end_time: datetime
     duration_s: float
+    stop_type: Literal["park", "charge", "refuel", "charge_and_refuel"] = "park"
     plugged_in: bool
     charger_kw: float
+    refueled: bool = False
     ambient_temp_start_c: float
     ambient_temp_end_c: float
     # Scenario ground-truth metadata (kept separate from observable time-series signals)
