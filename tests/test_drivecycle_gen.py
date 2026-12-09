@@ -1,0 +1,192 @@
+"""Unit and integration tests for drivecycle-gen (runs completely offline)."""
+
+from __future__ import annotations
+
+from datetime import datetime
+from pathlib import Path
+
+import networkx as nx
+import numpy as np
+from scipy.io import loadmat
+
+from drivecycle_gen import (
+    METRO_DETROIT_NORTH,
+    OSMnxRouteProvider,
+    export_schedule,
+    generate_schedule,
+    synthesize_drive_cycle,
+    write_map_viewer,
+)
+from drivecycle_gen.models import SoakEventRecord, TripEventRecord
+from drivecycle_gen.routing import parse_maxspeed_mps
+
+
+def _build_synthetic_detroit_graph() -> nx.MultiDiGraph:
+    """Build a small realistic multi-node road graph connecting all Metro Detroit anchors."""
+    G = nx.MultiDiGraph()
+    anchors = list(METRO_DETROIT_NORTH.anchors.values())
+
+    # Create a hub-and-corridor road graph with intermediate arterial & highway nodes
+    node_id = 1
+    anchor_nodes: dict[str, int] = {}
+    for pt in anchors:
+        G.add_node(node_id, y=pt.lat, x=pt.lon, highway="traffic_signals")
+        anchor_nodes[pt.id] = node_id
+        node_id += 1
+
+    # Add an I-75 spine running north-south through the corridor
+    spine_coords = [
+        (42.340, -83.055),
+        (42.410, -83.105),
+        (42.480, -83.140),
+        (42.555, -83.170),
+        (42.630, -83.215),
+        (42.695, -83.290),
+    ]
+    spine_nodes: list[int] = []
+    for lat, lon in spine_coords:
+        G.add_node(node_id, y=lat, x=lon)
+        spine_nodes.append(node_id)
+        node_id += 1
+
+    def add_bidirectional(u: int, v: int, length_m: float, highway: str, maxspeed: str) -> None:
+        spd = parse_maxspeed_mps(maxspeed, highway)
+        for a, b in [(u, v), (v, u)]:
+            G.add_edge(
+                a,
+                b,
+                length=length_m,
+                highway=highway,
+                maxspeed=maxspeed,
+                speed_mps=spd,
+                travel_time=length_m / spd,
+                name="I-75" if highway == "motorway" else "Arterial Rd",
+            )
+
+    # Connect I-75 spine (5-8 km motorway hops)
+    for u, v in zip(spine_nodes[:-1], spine_nodes[1:]):
+        add_bidirectional(u, v, length_m=7500.0, highway="motorway", maxspeed="70 mph")
+
+    # Connect each anchor via 2 arterial segments (with a traffic signal node) to nearest spine node
+    for pt in anchors:
+        a_node = anchor_nodes[pt.id]
+        nearest_spine = min(
+            spine_nodes,
+            key=lambda s: (G.nodes[s]["y"] - pt.lat) ** 2 + (G.nodes[s]["x"] - pt.lon) ** 2,
+        )
+        mid_lat = 0.5 * (pt.lat + G.nodes[nearest_spine]["y"])
+        mid_lon = 0.5 * (pt.lon + G.nodes[nearest_spine]["x"])
+        mid_node = node_id
+        G.add_node(mid_node, y=mid_lat, x=mid_lon, highway="traffic_signals")
+        node_id += 1
+
+        add_bidirectional(a_node, mid_node, length_m=1200.0, highway="secondary", maxspeed="40 mph")
+        add_bidirectional(mid_node, nearest_spine, length_m=1800.0, highway="primary", maxspeed="45 mph")
+
+    return G
+
+
+def test_parse_maxspeed_units() -> None:
+    assert abs(parse_maxspeed_mps("70 mph", "motorway") - 70 * 0.44704) < 1e-6
+    assert abs(parse_maxspeed_mps("50", "primary") - 50 / 3.6) < 1e-6
+    assert abs(parse_maxspeed_mps(None, "residential") - 25 * 0.44704) < 1e-6
+
+
+def test_kinematics_validity_and_style_differentiation() -> None:
+    G = _build_synthetic_detroit_graph()
+    provider = OSMnxRouteProvider(graph=G)
+    route = provider.route(
+        METRO_DETROIT_NORTH.anchors["royal_oak_home"],
+        METRO_DETROIT_NORTH.anchors["auburn_hills_office"],
+        METRO_DETROIT_NORTH,
+    )
+    assert route.total_distance_m > 10_000.0
+
+    t0 = datetime(2026, 4, 6, 7, 45)
+    c_gentle = synthesize_drive_cycle(route, "g1", t0, style="gentle", traffic="free_flow", dt_out_s=0.05, rng=np.random.default_rng(7))
+    c_aggr = synthesize_drive_cycle(route, "a1", t0, style="aggressive", traffic="free_flow", dt_out_s=0.05, rng=np.random.default_rng(7))
+    c_rush = synthesize_drive_cycle(route, "r1", t0, style="mixed", traffic="rush_hour", dt_out_s=0.05, rng=np.random.default_rng(7))
+
+    for cyc in (c_gentle, c_aggr, c_rush):
+        assert cyc.validate() == []
+        assert abs(cyc.dt_s - 0.05) < 1e-9
+        # Distance covered should match route length within ~2%
+        assert abs(cyc.distance_m - route.total_distance_m) / route.total_distance_m < 0.02
+        assert cyc.lat is not None and cyc.lon is not None
+        assert float(np.min(cyc.lat)) > 42.0 and float(np.max(cyc.lat)) < 43.0
+        assert float(np.min(cyc.lon)) > -84.0 and float(np.max(cyc.lon)) < -82.5
+
+    m_g = c_gentle.summary_metrics()
+    m_a = c_aggr.summary_metrics()
+    m_r = c_rush.summary_metrics()
+
+    assert m_a["max_speed_kph"] > m_g["max_speed_kph"]
+    assert m_a["a_rms_mps2"] > m_g["a_rms_mps2"]
+    assert m_r["mean_speed_kph"] < m_a["mean_speed_kph"]
+
+
+def test_multiday_schedules_determinism_and_export(tmp_path: Path) -> None:
+    G = _build_synthetic_detroit_graph()
+    provider = OSMnxRouteProvider(graph=G)
+
+    s1 = generate_schedule(METRO_DETROIT_NORTH, provider, persona="nightly_commuter", days=7, dt_s=0.05, seed=123)
+    s2 = generate_schedule(METRO_DETROIT_NORTH, provider, persona="nightly_commuter", days=7, dt_s=0.05, seed=123)
+
+    assert len(s1.manifest.events) == len(s2.manifest.events)
+    trips = [e for e in s1.manifest.events if isinstance(e, TripEventRecord)]
+    soaks = [e for e in s1.manifest.events if isinstance(e, SoakEventRecord)]
+    assert len(trips) >= 10
+    assert sum(1 for s in soaks if s.plugged_in) >= 5
+
+    # Exact bit-level determinism for same seed
+    first_id = trips[0].trip_id
+    assert np.array_equal(s1.cycles[first_id].vel_mps, s2.cycles[first_id].vel_mps)
+
+    # Chronological monotonicity across all events
+    for prev, nxt in zip(s1.manifest.events[:-1], s1.manifest.events[1:]):
+        assert prev.end_time <= nxt.start_time
+
+    # Export to .npz and .mat and verify round-trip
+    out_dir = tmp_path / "nightly_7d"
+    manifest_path = export_schedule(s1, out_dir, formats=("npz", "mat"))
+    assert manifest_path.exists()
+
+    npz_data = np.load(out_dir / trips[0].cycle_files["npz"])
+    for key in ("time", "vel", "accel", "grade", "ambient_temp", "dt"):
+        assert key in npz_data
+
+    mat_data = loadmat(out_dir / trips[0].cycle_files["mat"])
+    for key in ("cyc_time", "cyc_vel", "cyc_accel", "cyc_grade", "cyc_amb_temp"):
+        assert key in mat_data
+        assert mat_data[key].shape[0] == len(npz_data["time"])
+
+    # Verify geo export and map-view HTML generation
+    assert "geo" in trips[0].cycle_files
+    assert (out_dir / trips[0].cycle_files["geo"]).exists()
+    map_html = write_map_viewer(out_dir, out_dir / "map_view.html", cache_dir=tmp_path / "cache", provider=provider)
+    assert map_html.exists()
+    html_text = map_html.read_text()
+    assert "traffic_ratio" in html_text
+    assert trips[0].trip_id in html_text
+
+
+def test_non_plugger_and_habit_shift_personas() -> None:
+    G = _build_synthetic_detroit_graph()
+    provider = OSMnxRouteProvider(graph=G)
+
+    np_sched = generate_schedule(METRO_DETROIT_NORTH, provider, persona="non_plugger", days=7, dt_s=0.2, seed=99)
+    np_soaks = [e for e in np_sched.manifest.events if isinstance(e, SoakEventRecord)]
+    assert all(not s.plugged_in for s in np_soaks)
+
+    hs_sched = generate_schedule(METRO_DETROIT_NORTH, provider, persona="habit_shift", days=14, dt_s=0.2, seed=11)
+    shift_trips = [
+        e for e in hs_sched.manifest.events
+        if isinstance(e, TripEventRecord) and e.ground_truth.get("in_habit_shift")
+    ]
+    normal_trips = [
+        e for e in hs_sched.manifest.events
+        if isinstance(e, TripEventRecord) and not e.ground_truth.get("in_habit_shift")
+    ]
+    assert len(shift_trips) > 0 and len(normal_trips) > 0
+    assert all(t.ground_truth["driving_style"] == "aggressive" for t in shift_trips)
+    assert all(t.ground_truth["driving_style"] == "gentle" for t in normal_trips)

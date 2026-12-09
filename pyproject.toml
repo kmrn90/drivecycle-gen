@@ -1,0 +1,33 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "drivecycle-gen"
+version = "0.1.0"
+description = "Map-based synthetic drive cycle and multi-day commute generator"
+readme = "README.md"
+license = { file = "LICENSE" }
+requires-python = ">=3.11"
+dependencies = [
+    "networkx>=3.2",
+    "numpy>=1.26",
+    "osmnx>=2.0",
+    "pydantic>=2.7",
+    "requests>=2.31",
+    "scipy>=1.11",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0",
+]
+
+[project.scripts]
+drivecycle-gen = "drivecycle_gen.cli:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/drivecycle_gen"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

@@ -1,0 +1,295 @@
+"""Data models for map-based drive cycle and multi-day commute generation."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from datetime import datetime
+from typing import Any, Literal
+
+import numpy as np
+from pydantic import BaseModel, Field
+
+
+class GeoPoint(BaseModel):
+    """A real-world geographic anchor point."""
+
+    id: str
+    name: str
+    lat: float
+    lon: float
+    location_type: Literal["home", "work", "errand", "highway_dest", "charger", "other"] = "other"
+    charger_kw: float = 0.0
+
+
+class RegionSpec(BaseModel):
+    """Geographic region definition and anchor locations."""
+
+    name: str
+    display_name: str
+    north: float
+    south: float
+    east: float
+    west: float
+    anchors: dict[str, GeoPoint]
+    default_season: str = "detroit_spring"
+    reference_elevation_m: float = 190.0
+
+
+class RouteSegment(BaseModel):
+    """One road edge along a routed path."""
+
+    length_m: float = Field(gt=0.0)
+    speed_limit_mps: float = Field(gt=0.0)
+    highway_type: str = "unclassified"
+    grade_pct: float = 0.0
+    start_elevation_m: float = 0.0
+    end_elevation_m: float = 0.0
+    has_signal: bool = False
+    has_stop_sign: bool = False
+    turn_angle_deg: float = 0.0
+    road_name: str = ""
+    start_lat: float = 0.0
+    start_lon: float = 0.0
+    end_lat: float = 0.0
+    end_lon: float = 0.0
+    # True curved polyline [(lat, lon), ...] from OSM edge geometry
+    geometry: list[tuple[float, float]] = Field(default_factory=list)
+
+
+class Route(BaseModel):
+    """An ordered sequence of road segments between two anchors."""
+
+    origin_id: str
+    destination_id: str
+    region: str
+    provider: str
+    total_distance_m: float
+    estimated_duration_s: float
+    segments: list[RouteSegment]
+
+
+class DrivingStyle(BaseModel):
+    """Longitudinal driving style parameters."""
+
+    name: str
+    speed_limit_factor: float = 1.0
+    highway_speed_offset_mps: float = 0.0
+    max_accel_mps2: float = 2.6
+    nominal_accel_mps2: float = 1.6
+    max_decel_mps2: float = 3.2
+    nominal_decel_mps2: float = 1.8
+    max_jerk_mps3: float = 2.0
+    max_lat_accel_mps2: float = 2.5
+    cruise_noise_std_mps: float = 0.35
+    cruise_noise_tau_s: float = 8.0
+    signal_stop_prob: float = 0.45
+    stop_dwell_mean_s: float = 22.0
+    stop_dwell_std_s: float = 10.0
+
+
+class TrafficProfile(BaseModel):
+    """Time-of-day traffic speed and congestion modifiers."""
+
+    name: str
+    arterial_speed_factor: float = 1.0
+    highway_speed_factor: float = 1.0
+    signal_stop_prob_mult: float = 1.0
+    congestion_wave_prob: float = 0.0
+    congestion_min_speed_mps: float = 6.0
+
+
+@dataclass
+class DriveCycle:
+    """Aligned drive-cycle time series ready for simulation and analysis."""
+
+    trip_id: str
+    time_s: np.ndarray
+    vel_mps: np.ndarray
+    accel_mps2: np.ndarray
+    grade_pct: np.ndarray
+    ambient_temp_c: np.ndarray
+    dt_s: float
+    metadata: dict[str, Any] = field(default_factory=dict)
+    lat: np.ndarray | None = None
+    lon: np.ndarray | None = None
+    speed_limit_mps: np.ndarray | None = None
+    route_segments_summary: list[dict[str, Any]] = field(default_factory=list)
+
+    @property
+    def duration_s(self) -> float:
+        return float(self.time_s[-1] - self.time_s[0]) if len(self.time_s) > 1 else 0.0
+
+    @property
+    def distance_m(self) -> float:
+        if len(self.time_s) < 2:
+            return 0.0
+        return float(np.trapezoid(self.vel_mps, self.time_s))
+
+    def resample(self, dt_s: float = 0.05) -> "DriveCycle":
+        """Resample onto a uniform fixed time step (e.g. 0.05 s / 20 Hz)."""
+        if abs(dt_s - self.dt_s) < 1e-9:
+            return self
+        t0, t1 = float(self.time_s[0]), float(self.time_s[-1])
+        n = int(np.floor((t1 - t0) / dt_s + 1e-9)) + 1
+        t_new = t0 + np.arange(n, dtype=float) * dt_s
+        v_new = np.maximum(0.0, np.interp(t_new, self.time_s, self.vel_mps))
+        g_new = np.interp(t_new, self.time_s, self.grade_pct)
+        temp_new = np.interp(t_new, self.time_s, self.ambient_temp_c)
+        a_new = np.gradient(v_new, dt_s) if n > 1 else np.zeros(n, dtype=float)
+        lat_new = np.interp(t_new, self.time_s, self.lat) if self.lat is not None else None
+        lon_new = np.interp(t_new, self.time_s, self.lon) if self.lon is not None else None
+        sl_new = np.interp(t_new, self.time_s, self.speed_limit_mps) if self.speed_limit_mps is not None else None
+        meta = dict(self.metadata)
+        meta["resampled_from_dt_s"] = self.dt_s
+        return DriveCycle(
+            trip_id=self.trip_id,
+            time_s=t_new,
+            vel_mps=v_new,
+            accel_mps2=a_new,
+            grade_pct=g_new,
+            ambient_temp_c=temp_new,
+            dt_s=dt_s,
+            metadata=meta,
+            lat=lat_new,
+            lon=lon_new,
+            speed_limit_mps=sl_new,
+            route_segments_summary=list(self.route_segments_summary),
+        )
+
+    def summary_metrics(self) -> dict[str, float]:
+        """Compute standard physical and drive-cycle validation metrics."""
+        v = self.vel_mps
+        a = self.accel_mps2
+        g = self.grade_pct
+        dt = self.dt_s
+        dist_m = self.distance_m
+        dist_km = dist_m / 1000.0
+        dur_s = self.duration_s
+
+        stopped = v < 0.25
+        # Count transitions from moving to stopped
+        stop_entries = int(np.sum((~stopped[:-1]) & stopped[1:])) if len(v) > 1 else 0
+        idle_share = float(np.mean(stopped)) if len(v) else 0.0
+
+        # Positive Kinetic Energy (PKE): sum(max(0, v_{i+1}^2 - v_i^2)) / distance
+        if len(v) > 1 and dist_m > 1.0:
+            dv2 = np.diff(v * v)
+            pke = float(np.sum(np.maximum(0.0, dv2)) / dist_m)
+        else:
+            pke = 0.0
+
+        # Relative Positive Acceleration (RPA): int(v * max(0, a) dt) / distance
+        if len(v) > 1 and dist_m > 1.0:
+            rpa = float(np.trapezoid(v * np.maximum(0.0, a), self.time_s) / dist_m)
+        else:
+            rpa = 0.0
+
+        jerk = np.diff(a) / dt if len(a) > 1 else np.zeros(1)
+        return {
+            "duration_s": round(dur_s, 2),
+            "distance_km": round(dist_km, 3),
+            "mean_speed_kph": round((dist_m / dur_s * 3.6) if dur_s > 0 else 0.0, 2),
+            "max_speed_kph": round(float(np.max(v) * 3.6) if len(v) else 0.0, 2),
+            "stop_count": float(stop_entries),
+            "stops_per_km": round(stop_entries / dist_km if dist_km > 0.05 else 0.0, 3),
+            "idle_share": round(idle_share, 4),
+            "a_rms_mps2": round(float(np.sqrt(np.mean(a * a))) if len(a) else 0.0, 3),
+            "a_max_mps2": round(float(np.max(a)) if len(a) else 0.0, 3),
+            "a_min_mps2": round(float(np.min(a)) if len(a) else 0.0, 3),
+            "jerk_p99_mps3": round(float(np.percentile(np.abs(jerk), 99)) if len(jerk) else 0.0, 3),
+            "pke_mps2": round(pke, 4),
+            "rpa_mps2": round(rpa, 4),
+            "grade_min_pct": round(float(np.min(g)) if len(g) else 0.0, 3),
+            "grade_max_pct": round(float(np.max(g)) if len(g) else 0.0, 3),
+            "amb_temp_mean_c": round(float(np.mean(self.ambient_temp_c)) if len(v) else 0.0, 2),
+        }
+
+    def validate(
+        self,
+        max_speed_mps: float = 45.0,
+        max_accel_mps2: float = 6.0,
+        max_decel_mps2: float = 8.0,
+        max_grade_pct: float = 18.0,
+    ) -> list[str]:
+        """Return a list of physical validity violations (empty means valid)."""
+        errors: list[str] = []
+        n = len(self.time_s)
+        for name, arr in [
+            ("vel_mps", self.vel_mps),
+            ("accel_mps2", self.accel_mps2),
+            ("grade_pct", self.grade_pct),
+            ("ambient_temp_c", self.ambient_temp_c),
+        ]:
+            if len(arr) != n:
+                errors.append(f"{name} length {len(arr)} != time_s length {n}")
+            if not np.all(np.isfinite(arr)):
+                errors.append(f"{name} contains NaN or Inf")
+        if n < 2:
+            errors.append("cycle has fewer than 2 samples")
+            return errors
+        if np.any(np.diff(self.time_s) <= 0):
+            errors.append("time_s is not strictly increasing")
+        if float(np.min(self.vel_mps)) < -1e-6:
+            errors.append(f"negative velocity detected: {float(np.min(self.vel_mps)):.3f} m/s")
+        if float(np.max(self.vel_mps)) > max_speed_mps:
+            errors.append(f"velocity exceeds {max_speed_mps} m/s: {float(np.max(self.vel_mps)):.2f}")
+        if float(np.max(self.accel_mps2)) > max_accel_mps2:
+            errors.append(f"accel exceeds {max_accel_mps2} m/s^2: {float(np.max(self.accel_mps2)):.2f}")
+        if float(np.min(self.accel_mps2)) < -max_decel_mps2:
+            errors.append(f"decel exceeds -{max_decel_mps2} m/s^2: {float(np.min(self.accel_mps2)):.2f}")
+        if float(np.max(np.abs(self.grade_pct))) > max_grade_pct:
+            errors.append(f"grade exceeds +/-{max_grade_pct}%: {float(np.max(np.abs(self.grade_pct))):.2f}%")
+        # Kinematic consistency check: compare integral of accel to velocity delta
+        v_from_a = self.vel_mps[0] + np.cumsum(0.5 * (self.accel_mps2[:-1] + self.accel_mps2[1:]) * np.diff(self.time_s))
+        max_v_err = float(np.max(np.abs(v_from_a - self.vel_mps[1:])))
+        if max_v_err > 1.5:
+            errors.append(f"kinematic mismatch between vel and accel: max error {max_v_err:.2f} m/s")
+        return errors
+
+
+class TripEventRecord(BaseModel):
+    """Serializable trip entry in a multi-day schedule."""
+
+    event_type: Literal["trip"] = "trip"
+    event_index: int
+    day_index: int
+    trip_id: str
+    start_time: datetime
+    end_time: datetime
+    duration_s: float
+    distance_km: float
+    cycle_files: dict[str, str] = Field(default_factory=dict)
+    summary_metrics: dict[str, float] = Field(default_factory=dict)
+    # Scenario ground-truth metadata (kept separate from observable time-series signals)
+    ground_truth: dict[str, Any] = Field(default_factory=dict)
+
+
+class SoakEventRecord(BaseModel):
+    """Serializable parked/charging soak entry in a multi-day schedule."""
+
+    event_type: Literal["soak"] = "soak"
+    event_index: int
+    day_index: int
+    start_time: datetime
+    end_time: datetime
+    duration_s: float
+    plugged_in: bool
+    charger_kw: float
+    ambient_temp_start_c: float
+    ambient_temp_end_c: float
+    # Scenario ground-truth metadata (kept separate from observable time-series signals)
+    ground_truth: dict[str, Any] = Field(default_factory=dict)
+
+
+class ScheduleManifest(BaseModel):
+    """Top-level chronological schedule manifest separating observable vs ground-truth data."""
+
+    schema_version: str = "0.1.0"
+    region: str
+    seed: int
+    days: int
+    start_time: datetime
+    dt_s: float
+    grade_unit: Literal["percent", "fraction"] = "percent"
+    events: list[TripEventRecord | SoakEventRecord]
+    ground_truth: dict[str, Any] = Field(default_factory=dict)

@@ -1,0 +1,323 @@
+"""Chronological multi-day commute, errand, soak/charging, and road-trip scheduler."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from datetime import datetime, timedelta
+from typing import Literal
+
+import numpy as np
+
+from drivecycle_gen.kinematics import synthesize_drive_cycle, traffic_for_time_of_day
+from drivecycle_gen.models import (
+    DriveCycle,
+    RegionSpec,
+    ScheduleManifest,
+    SoakEventRecord,
+    TripEventRecord,
+)
+from drivecycle_gen.personas import PersonaSpec, get_persona
+from drivecycle_gen.routing import RouteProvider
+from drivecycle_gen.weather import TemperatureModel, get_temperature_model
+
+
+@dataclass
+class GeneratedSchedule:
+    """In-memory multi-day schedule pairing the manifest with generated DriveCycle objects."""
+
+    manifest: ScheduleManifest
+    cycles: dict[str, DriveCycle]
+
+
+def _planned_day_legs(
+    day_index: int,
+    day_start: datetime,
+    persona: PersonaSpec,
+    rng: np.random.Generator,
+) -> tuple[list[tuple[datetime, str, str, str]], dict[str, object]]:
+    """Plan chronological (depart_time, origin_id, dest_id, purpose) legs for one day."""
+    in_shift = (
+        persona.shift_start_day is not None
+        and persona.shift_end_day is not None
+        and persona.shift_start_day <= day_index < persona.shift_end_day
+    )
+    active_style = (persona.shift_driving_style if in_shift and persona.shift_driving_style else persona.driving_style)
+    active_work = (persona.shift_work_id if in_shift and persona.shift_work_id else persona.work_id)
+    home_plug_prob = (
+        persona.shift_home_plug_prob
+        if in_shift and persona.shift_home_plug_prob is not None
+        else persona.home_plug_prob
+    )
+    work_plug_prob = (
+        persona.shift_work_plug_prob
+        if in_shift and persona.shift_work_plug_prob is not None
+        else persona.work_plug_prob
+    )
+
+    weekday = day_start.weekday()  # 0=Mon .. 6=Sun
+    legs: list[tuple[datetime, str, str, str]] = []
+
+    if weekday < 5:
+        # Weekday commute
+        dep_jitter = float(rng.normal(0.0, persona.depart_jitter_min))
+        ret_jitter = float(rng.normal(0.0, persona.depart_jitter_min))
+        dep_dt = day_start + timedelta(hours=persona.weekday_depart_hour, minutes=dep_jitter)
+        ret_dt = day_start + timedelta(hours=persona.weekday_return_hour, minutes=ret_jitter)
+
+        legs.append((dep_dt, persona.home_id, active_work, "commute_to_work"))
+
+        if persona.errand_ids and rng.random() < persona.weekday_errand_prob:
+            errand_id = str(rng.choice(persona.errand_ids))
+            if errand_id != active_work and errand_id != persona.home_id:
+                legs.append((ret_dt, active_work, errand_id, "post_work_errand"))
+                errand_dwell_min = float(rng.uniform(25.0, 60.0))
+                legs.append((ret_dt + timedelta(minutes=35.0 + errand_dwell_min), errand_id, persona.home_id, "errand_to_home"))
+            else:
+                legs.append((ret_dt, active_work, persona.home_id, "commute_to_home"))
+        else:
+            legs.append((ret_dt, active_work, persona.home_id, "commute_to_home"))
+
+    elif persona.weekend_road_trip_day is not None and weekday == persona.weekend_road_trip_day and persona.road_trip_legs:
+        # Multi-leg weekend highway excursion
+        t_cur = day_start + timedelta(hours=9.0, minutes=float(rng.normal(0.0, 20.0)))
+        prev = persona.home_id
+        for idx, wp in enumerate(persona.road_trip_legs):
+            if wp == prev:
+                continue
+            legs.append((t_cur, prev, wp, f"road_trip_leg_{idx + 1}"))
+            prev = wp
+            t_cur = t_cur + timedelta(minutes=float(rng.uniform(75.0, 120.0)))
+        legs.append((t_cur, prev, persona.home_id, "road_trip_return"))
+
+    else:
+        # Regular weekend errands
+        if persona.errand_ids and rng.random() < persona.weekend_errand_prob:
+            errand_1 = str(rng.choice(persona.errand_ids))
+            t1 = day_start + timedelta(hours=float(rng.uniform(10.0, 14.5)))
+            legs.append((t1, persona.home_id, errand_1, "weekend_errand_out"))
+            t2 = t1 + timedelta(minutes=float(rng.uniform(55.0, 110.0)))
+            if len(persona.errand_ids) > 1 and rng.random() < 0.45:
+                candidates = [e for e in persona.errand_ids if e != errand_1]
+                errand_2 = str(rng.choice(candidates))
+                legs.append((t2, errand_1, errand_2, "weekend_errand_hop"))
+                t3 = t2 + timedelta(minutes=float(rng.uniform(45.0, 90.0)))
+                legs.append((t3, errand_2, persona.home_id, "weekend_errand_home"))
+            else:
+                legs.append((t2, errand_1, persona.home_id, "weekend_errand_home"))
+
+    day_ctx = {
+        "in_shift": in_shift,
+        "driving_style": active_style,
+        "home_plug_prob": home_plug_prob,
+        "work_plug_prob": work_plug_prob,
+    }
+    return legs, day_ctx
+
+
+def generate_schedule(
+    region: RegionSpec,
+    route_provider: RouteProvider,
+    persona: PersonaSpec | str = "nightly_commuter",
+    days: int = 7,
+    start_date: datetime | None = None,
+    season: str | None = None,
+    temp_model: TemperatureModel | None = None,
+    driving_style_override: str | None = None,
+    dt_s: float = 0.05,
+    grade_unit: Literal["percent", "fraction"] = "percent",
+    seed: int = 42,
+) -> GeneratedSchedule:
+    """Generate a deterministic multi-day chronological schedule of trips and charging soaks."""
+    if isinstance(persona, str):
+        persona = get_persona(persona)
+    if start_date is None:
+        # Start on a Monday at 00:00 so Day 0..4 are Mon-Fri and Day 5..6 are Sat-Sun
+        start_date = datetime(2026, 4, 6, 0, 0, 0)
+    if temp_model is None:
+        temp_model = get_temperature_model(
+            season=season or region.default_season,
+            reference_elevation_m=region.reference_elevation_m,
+            seed=seed,
+        )
+
+    rng = np.random.default_rng(seed)
+    events: list[TripEventRecord | SoakEventRecord] = []
+    cycles: dict[str, DriveCycle] = {}
+
+    cur_time = start_date
+    cur_loc_id = persona.home_id
+    event_idx = 0
+    trip_num = 0
+
+    for day_idx in range(days):
+        day_start = start_date + timedelta(days=day_idx)
+        legs, day_ctx = _planned_day_legs(day_idx, day_start, persona, rng)
+        style_name = driving_style_override or str(day_ctx["driving_style"])
+        home_plug_prob = float(day_ctx["home_plug_prob"])
+        work_plug_prob = float(day_ctx["work_plug_prob"])
+
+        for planned_depart, orig_id, dest_id, purpose in legs:
+            # Ensure chronological monotonicity if a previous trip ran long
+            depart_time = max(planned_depart, cur_time + timedelta(minutes=10))
+            if orig_id != cur_loc_id:
+                orig_id = cur_loc_id
+
+            # Insert soak event between cur_time and depart_time
+            soak_dur_s = (depart_time - cur_time).total_seconds()
+            if soak_dur_s > 60.0:
+                loc = region.anchors[cur_loc_id]
+                plugged, charger_kw = _decide_charging(
+                    loc_id=cur_loc_id,
+                    soak_dur_s=soak_dur_s,
+                    persona=persona,
+                    home_plug_prob=home_plug_prob,
+                    work_plug_prob=work_plug_prob,
+                    anchor_charger_kw=loc.charger_kw,
+                    rng=rng,
+                )
+                events.append(
+                    SoakEventRecord(
+                        event_index=event_idx,
+                        day_index=day_idx,
+                        start_time=cur_time,
+                        end_time=depart_time,
+                        duration_s=round(soak_dur_s, 1),
+                        plugged_in=plugged,
+                        charger_kw=charger_kw,
+                        ambient_temp_start_c=temp_model.temperature_at(cur_time),
+                        ambient_temp_end_c=temp_model.temperature_at(depart_time),
+                        ground_truth={
+                            "location_id": cur_loc_id,
+                            "location_type": loc.location_type,
+                            "in_habit_shift": bool(day_ctx["in_shift"]),
+                        },
+                    )
+                )
+                event_idx += 1
+
+            # Route & synthesize drive cycle
+            orig_pt = region.anchors[orig_id]
+            dest_pt = region.anchors[dest_id]
+            route = route_provider.route(orig_pt, dest_pt, region)
+
+            trip_num += 1
+            trip_id = f"d{day_idx + 1:02d}_t{trip_num:03d}"
+            traffic = traffic_for_time_of_day(depart_time)
+            cycle = synthesize_drive_cycle(
+                route=route,
+                trip_id=trip_id,
+                start_time=depart_time,
+                style=style_name,
+                traffic=traffic,
+                temp_model=temp_model,
+                dt_out_s=dt_s,
+                rng=rng,
+            )
+            violations = cycle.validate()
+            if violations:
+                raise RuntimeError(f"Generated cycle {trip_id} failed validation: {violations}")
+
+            end_time = depart_time + timedelta(seconds=cycle.duration_s)
+            metrics = cycle.summary_metrics()
+            cycles[trip_id] = cycle
+
+            events.append(
+                TripEventRecord(
+                    event_index=event_idx,
+                    day_index=day_idx,
+                    trip_id=trip_id,
+                    start_time=depart_time,
+                    end_time=end_time,
+                    duration_s=round(cycle.duration_s, 2),
+                    distance_km=metrics["distance_km"],
+                    summary_metrics=metrics,
+                    ground_truth={
+                        "origin_id": orig_id,
+                        "destination_id": dest_id,
+                        "purpose": purpose,
+                        "driving_style": style_name,
+                        "traffic_profile": traffic.name,
+                        "in_habit_shift": bool(day_ctx["in_shift"]),
+                    },
+                )
+            )
+            event_idx += 1
+            cur_time = end_time
+            cur_loc_id = dest_id
+
+    # Final overnight soak through the end of the last day
+    schedule_end = start_date + timedelta(days=days)
+    if schedule_end > cur_time + timedelta(minutes=1):
+        soak_dur_s = (schedule_end - cur_time).total_seconds()
+        loc = region.anchors[cur_loc_id]
+        plugged, charger_kw = _decide_charging(
+            loc_id=cur_loc_id,
+            soak_dur_s=soak_dur_s,
+            persona=persona,
+            home_plug_prob=persona.home_plug_prob,
+            work_plug_prob=persona.work_plug_prob,
+            anchor_charger_kw=loc.charger_kw,
+            rng=rng,
+        )
+        events.append(
+            SoakEventRecord(
+                event_index=event_idx,
+                day_index=days - 1,
+                start_time=cur_time,
+                end_time=schedule_end,
+                duration_s=round(soak_dur_s, 1),
+                plugged_in=plugged,
+                charger_kw=charger_kw,
+                ambient_temp_start_c=temp_model.temperature_at(cur_time),
+                ambient_temp_end_c=temp_model.temperature_at(schedule_end),
+                ground_truth={
+                    "location_id": cur_loc_id,
+                    "location_type": loc.location_type,
+                    "in_habit_shift": False,
+                },
+            )
+        )
+
+    manifest = ScheduleManifest(
+        region=region.name,
+        seed=seed,
+        days=days,
+        start_time=start_date,
+        dt_s=dt_s,
+        grade_unit=grade_unit,
+        events=events,
+        ground_truth={
+            "persona": persona.name,
+            "persona_description": persona.description,
+            "home_id": persona.home_id,
+            "work_id": persona.work_id,
+            "season": getattr(temp_model, "name", "custom"),
+            "driving_style_override": driving_style_override,
+        },
+    )
+    return GeneratedSchedule(manifest=manifest, cycles=cycles)
+
+
+def _decide_charging(
+    loc_id: str,
+    soak_dur_s: float,
+    persona: PersonaSpec,
+    home_plug_prob: float,
+    work_plug_prob: float,
+    anchor_charger_kw: float,
+    rng: np.random.Generator,
+) -> tuple[bool, float]:
+    """Decide whether a parked soak connects to a charger and at what power (kW)."""
+    if soak_dur_s < 1800.0:  # < 30 min quick stops do not plug in by default
+        return False, 0.0
+    if loc_id == persona.home_id and persona.home_charger_kw > 0.0:
+        if rng.random() < home_plug_prob:
+            return True, persona.home_charger_kw
+        return False, 0.0
+    if loc_id == persona.work_id and persona.work_charger_kw > 0.0:
+        if rng.random() < work_plug_prob:
+            return True, persona.work_charger_kw
+        return False, 0.0
+    if anchor_charger_kw >= 50.0 and soak_dur_s >= 1800.0 and rng.random() < 0.25:
+        return True, anchor_charger_kw
+    return False, 0.0
