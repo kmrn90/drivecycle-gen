@@ -10,6 +10,7 @@ from drivecycle_gen.kinematics import (
 )
 from drivecycle_gen.map_view import build_map_viewer_html, extract_vector_basemap, write_map_viewer
 from drivecycle_gen.models import (
+    BottleneckZone,
     DriveCycle,
     DrivingStyle,
     GeoPoint,
@@ -25,6 +26,12 @@ from drivecycle_gen.personas import PERSONAS, PersonaSpec, get_persona
 from drivecycle_gen.regions import METRO_DETROIT_NORTH, REGIONS, get_region
 from drivecycle_gen.routing import OSMnxRouteProvider, RouteProvider, ValhallaRouteProvider
 from drivecycle_gen.scheduler import GeneratedSchedule, generate_schedule
+from drivecycle_gen.traffic import (
+    VirtualLeadVehicle,
+    compute_route_congestion,
+    idm_follow_accel,
+    time_of_day_weights,
+)
 from drivecycle_gen.weather import (
     DETROIT_MONTHLY_NORMALS_C,
     SEASON_PRESETS,
@@ -42,6 +49,7 @@ __all__ = [
     "REGIONS",
     "SEASON_PRESETS",
     "TRAFFIC_PROFILES",
+    "BottleneckZone",
     "ClimatologyTemperatureModel",
     "DiurnalTemperatureModel",
     "DriveCycle",
@@ -60,7 +68,9 @@ __all__ = [
     "TrafficProfile",
     "TripEventRecord",
     "ValhallaRouteProvider",
+    "VirtualLeadVehicle",
     "build_map_viewer_html",
+    "compute_route_congestion",
     "export_cycle_geo_json",
     "export_cycle_mat",
     "export_cycle_npz",
@@ -71,7 +81,9 @@ __all__ = [
     "get_persona",
     "get_region",
     "get_temperature_model",
+    "idm_follow_accel",
     "sample_driver_style",
     "synthesize_drive_cycle",
+    "time_of_day_weights",
     "write_map_viewer",
 ]

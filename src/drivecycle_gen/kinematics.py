@@ -1,10 +1,12 @@
-"""Longitudinal driver kinematics, empirical fleet style sampling, and traffic synthesis.
+"""Longitudinal driver kinematics, empirical fleet style sampling, and IDM traffic synthesis.
 
 Driver style cohorts and road-class additive speed offsets are anchored to:
 - NHTSA National Traffic Speeds Survey III (DOT HS 812 485)
 - SHRP2 Naturalistic Driving Study
 - MDOT / MSU freeway operating-speed evaluations
 
+Traffic congestion combines directional spatial bottlenecks (interchanges, merges, dense
+corridors) with virtual lead-vehicle IDM car-following and stop-and-go accordion waves.
 See docs/DRIVER_BEHAVIOR_MODEL.md for full parameter tables and references.
 """
 
@@ -16,7 +18,14 @@ from typing import Literal
 
 import numpy as np
 
-from drivecycle_gen.models import DriveCycle, DrivingStyle, Route, TrafficProfile
+from drivecycle_gen.models import BottleneckZone, DriveCycle, DrivingStyle, Route, TrafficProfile
+from drivecycle_gen.regions import REGIONS
+from drivecycle_gen.traffic import (
+    VirtualLeadVehicle,
+    compute_route_congestion,
+    idm_follow_accel,
+    time_of_day_weights,
+)
 from drivecycle_gen.weather import TemperatureModel, get_temperature_model
 
 MPH_TO_MPS = 0.44704
@@ -44,6 +53,8 @@ DRIVING_STYLES: dict[str, DrivingStyle] = {
         max_jerk_mps3=1.75,
         max_lat_accel_mps2=2.1,
         cruise_noise_std_mps=0.25,
+        idm_headway_s=1.80,
+        idm_min_gap_m=2.8,
         passing_burst_prob_per_km=0.03,
         passing_burst_delta_mps=round(5.0 * MPH_TO_MPS, 3),
         signal_stop_prob=0.45,
@@ -64,6 +75,8 @@ DRIVING_STYLES: dict[str, DrivingStyle] = {
         max_jerk_mps3=2.8,
         max_lat_accel_mps2=2.65,
         cruise_noise_std_mps=0.45,
+        idm_headway_s=1.30,
+        idm_min_gap_m=2.2,
         passing_burst_prob_per_km=0.10,
         passing_burst_delta_mps=round(8.0 * MPH_TO_MPS, 3),
         signal_stop_prob=0.45,
@@ -84,6 +97,8 @@ DRIVING_STYLES: dict[str, DrivingStyle] = {
         max_jerk_mps3=4.4,
         max_lat_accel_mps2=3.3,
         cruise_noise_std_mps=0.85,
+        idm_headway_s=0.80,
+        idm_min_gap_m=1.6,
         passing_burst_prob_per_km=0.25,
         passing_burst_delta_mps=round(12.5 * MPH_TO_MPS, 3),
         signal_stop_prob=0.42,
@@ -108,16 +123,16 @@ TRAFFIC_PROFILES: dict[str, TrafficProfile] = {
     ),
     "moderate": TrafficProfile(
         name="moderate",
-        arterial_speed_factor=0.92,
-        highway_speed_factor=0.93,
+        arterial_speed_factor=0.96,
+        highway_speed_factor=0.97,
         signal_stop_prob_mult=1.05,
         congestion_wave_prob=0.15,
         congestion_min_speed_mps=12.0,
     ),
     "rush_hour": TrafficProfile(
         name="rush_hour",
-        arterial_speed_factor=0.82,
-        highway_speed_factor=0.74,
+        arterial_speed_factor=0.92,
+        highway_speed_factor=0.94,
         signal_stop_prob_mult=1.35,
         congestion_wave_prob=0.45,
         congestion_min_speed_mps=4.5,
@@ -136,11 +151,7 @@ def sample_driver_style(
     rng: np.random.Generator | None = None,
     tier: Literal["calm", "moderate", "aggressive"] | None = None,
 ) -> DrivingStyle:
-    """Sample a continuous individual driver from the 25% Calm / 55% Moderate / 20% Aggressive fleet mix.
-
-    When `tier` is omitted, draws z ~ N(0, 1) across the full customer population.
-    When `tier` is specified, draws z within that cohort's quantile band.
-    """
+    """Sample a continuous individual driver from the 25% Calm / 55% Moderate / 20% Aggressive fleet mix."""
     if rng is None:
         rng = np.random.default_rng()
 
@@ -152,7 +163,6 @@ def sample_driver_style(
             "moderate": (Z_CALM_MAX, Z_MOD_MAX),
             "aggressive": (Z_MOD_MAX, 2.2),
         }[tier]
-        # Rejection-sample N(0, 1) inside the tier interval for faithful population density
         z = 0.5 * (lo + hi)
         for _ in range(64):
             cand = float(rng.standard_normal())
@@ -167,7 +177,6 @@ def sample_driver_style(
     else:
         assigned_tier = "aggressive"
 
-    # Piecewise-linear interpolation across empirical knots z = [-1.8, -1.2, 0.0, 1.35, 2.2]
     zk = np.array([-1.8, -1.2, 0.0, 1.35, 2.2])
 
     def interp(vals: list[float], jitter_frac: float = 0.05) -> float:
@@ -198,6 +207,8 @@ def sample_driver_style(
         max_jerk_mps3=round(interp([1.5, 1.75, 2.8, 4.4, 5.0]), 3),
         max_lat_accel_mps2=round(interp([1.9, 2.1, 2.65, 3.3, 3.6]), 3),
         cruise_noise_std_mps=round(interp([0.20, 0.25, 0.45, 0.85, 1.0]), 3),
+        idm_headway_s=round(max(0.60, interp([2.05, 1.80, 1.30, 0.80, 0.65])), 3),
+        idm_min_gap_m=round(max(1.30, interp([3.1, 2.8, 2.2, 1.6, 1.4])), 2),
         passing_burst_prob_per_km=round(interp([0.01, 0.03, 0.10, 0.25, 0.35], jitter_frac=0.08), 4),
         passing_burst_delta_mps=round(interp([4.0, 5.0, 8.0, 12.5, 15.0]) * MPH_TO_MPS, 3),
         signal_stop_prob=round(float(np.interp(z, zk, [0.46, 0.45, 0.45, 0.42, 0.40])), 3),
@@ -207,12 +218,11 @@ def sample_driver_style(
 
 
 def traffic_for_time_of_day(dt: datetime) -> TrafficProfile:
-    """Select a realistic Metro Detroit traffic profile from wall-clock day & hour."""
-    is_weekday = dt.weekday() < 5
-    hour = dt.hour + dt.minute / 60.0
-    if is_weekday and ((7.0 <= hour <= 9.25) or (16.0 <= hour <= 18.5)):
+    """Classify a datetime into a summary traffic regime label."""
+    am_w, pm_w, mid_w = time_of_day_weights(dt)
+    if max(am_w, pm_w) >= 0.45:
         return TRAFFIC_PROFILES["rush_hour"]
-    if (9.25 < hour < 16.0) or (not is_weekday and 11.0 <= hour <= 17.5):
+    if mid_w >= 0.30:
         return TRAFFIC_PROFILES["moderate"]
     return TRAFFIC_PROFILES["free_flow"]
 
@@ -244,24 +254,41 @@ def synthesize_drive_cycle(
     temp_model: TemperatureModel | None = None,
     dt_out_s: float = 0.05,
     rng: np.random.Generator | None = None,
+    bottlenecks: list[BottleneckZone] | None = None,
 ) -> DriveCycle:
-    """Convert a spatial map Route into a physically consistent time-series DriveCycle."""
+    """Convert a spatial map Route into a physically consistent time-series DriveCycle.
+
+    Uses directional spatial bottlenecks (`traffic.py`) combined with virtual lead-vehicle
+    IDM car-following so uncongested freeway stretches flow near true desired speeds while
+    interchanges and directional rush-hour corridors exhibit realistic stop-and-go waves.
+    """
     if rng is None:
         rng = np.random.default_rng(0)
     if isinstance(style, str):
         style = sample_driver_style(rng) if style == "sample" else get_driving_style(style)
-    if traffic is None:
-        traffic = traffic_for_time_of_day(start_time)
-    elif isinstance(traffic, str):
-        traffic = TRAFFIC_PROFILES[traffic]
+
+    forced_traffic: TrafficProfile | None = None
+    if isinstance(traffic, str):
+        forced_traffic = TRAFFIC_PROFILES[traffic]
+        traffic_obj = forced_traffic
+    elif isinstance(traffic, TrafficProfile):
+        forced_traffic = traffic
+        traffic_obj = traffic
+    else:
+        traffic_obj = traffic_for_time_of_day(start_time)
+
     if temp_model is None:
         temp_model = get_temperature_model("climatology")
+
+    if bottlenecks is None:
+        reg = REGIONS.get(route.region)
+        bottlenecks = reg.bottlenecks if reg is not None else []
 
     total_len = sum(seg.length_m for seg in route.segments)
     if total_len < 5.0:
         raise ValueError(f"Route {route.origin_id}->{route.destination_id} is too short ({total_len:.1f} m)")
 
-    # 1. Build spatial speed-cap, speed-limit, grade, elevation, and curved lat/lon grids every ds = 5 m
+    # 1. Build spatial speed-cap, speed-limit, grade, elevation, road-class, and curved lat/lon grids (ds = 5 m)
     ds = 5.0
     n_grid = int(math.ceil(total_len / ds)) + 1
     s_grid = np.linspace(0.0, total_len, n_grid)
@@ -271,13 +298,9 @@ def synthesize_drive_cycle(
     elev_grid = np.full(n_grid, route.segments[0].start_elevation_m, dtype=float)
     lat_grid = np.full(n_grid, route.segments[0].start_lat, dtype=float)
     lon_grid = np.full(n_grid, route.segments[0].start_lon, dtype=float)
+    hw_grid: list[str] = ["unclassified"] * n_grid
     is_hwy_grid = np.zeros(n_grid, dtype=bool)
     seg_s_bounds: list[tuple[float, float]] = []
-
-    # Track scheduled stops: list of (distance_m, dwell_s)
-    stops: list[tuple[float, float]] = []
-    min_stop_spacing_m = 90.0
-    last_stop_s = -min_stop_spacing_m
 
     s_cursor = 0.0
     for seg_idx, seg in enumerate(route.segments):
@@ -290,14 +313,14 @@ def synthesize_drive_cycle(
         is_hwy = seg.highway_type in HIGHWAY_CLASSES
         is_hwy_grid[i0:i1] = is_hwy
         v_limit_grid[i0:i1] = seg.speed_limit_mps
+        for k in range(i0, i1):
+            hw_grid[k] = seg.highway_type
 
         v_ff = _segment_freeflow_speed_mps(seg.highway_type, seg.speed_limit_mps, style)
-        tfac = traffic.highway_speed_factor if is_hwy else traffic.arterial_speed_factor
-        v_target = float(np.clip(v_ff * tfac, 4.5, 42.5))
-        v_cap[i0:i1] = v_target
+        tfac = traffic_obj.highway_speed_factor if is_hwy else traffic_obj.arterial_speed_factor
+        v_cap[i0:i1] = float(np.clip(v_ff * tfac, 4.5, 42.5))
         grade_grid[i0:i1] = seg.grade_pct
 
-        # Interpolate elevation and curved lat/lon polyline across the segment
         if i1 > i0:
             local_frac = np.clip((s_grid[i0:i1] - s_cursor) / max(seg.length_m, 1.0), 0.0, 1.0)
             elev_grid[i0:i1] = seg.start_elevation_m + local_frac * (seg.end_elevation_m - seg.start_elevation_m)
@@ -315,15 +338,38 @@ def synthesize_drive_cycle(
                 lat_grid[i0:i1] = np.interp(local_frac, p_frac, pt_arr[:, 0])
                 lon_grid[i0:i1] = np.interp(local_frac, p_frac, pt_arr[:, 1])
 
-        # Freeway passing / overtaking bursts (more frequent in free-flow/moderate traffic)
-        if is_hwy and seg.length_m >= 400.0 and style.passing_burst_prob_per_km > 0.0:
-            flow_opportunity = 1.0 if traffic.name == "free_flow" else (0.7 if traffic.name == "moderate" else 0.25)
-            expected_bursts = style.passing_burst_prob_per_km * (seg.length_m / 1000.0) * flow_opportunity
+        s_cursor = s_next
+
+    # 2. Compute directional bottleneck congestion field c(s) in [0, 1] along the route
+    cong_grid = compute_route_congestion(
+        s_grid=s_grid,
+        lat_grid=lat_grid,
+        lon_grid=lon_grid,
+        hw_grid=hw_grid,
+        dt=start_time,
+        bottlenecks=bottlenecks,
+        traffic=forced_traffic,
+        rng=rng,
+    )
+
+    # 3. Apply freeway passing bursts (where traffic is open) and junction corners/stops
+    stops: list[tuple[float, float]] = []
+    min_stop_spacing_m = 90.0
+    last_stop_s = -min_stop_spacing_m
+
+    for seg_idx, (seg, (s_start, s_end)) in enumerate(zip(route.segments, seg_s_bounds)):
+        is_hwy = seg.highway_type in HIGHWAY_CLASSES
+        mid_c = float(np.interp(0.5 * (s_start + s_end), s_grid, cong_grid))
+
+        # Freeway passing / overtaking bursts only when local traffic is relatively open (c < 0.35)
+        if is_hwy and seg.length_m >= 400.0 and style.passing_burst_prob_per_km > 0.0 and mid_c < 0.35:
+            flow_opp = max(0.0, 1.0 - mid_c / 0.35)
+            expected_bursts = style.passing_burst_prob_per_km * (seg.length_m / 1000.0) * flow_opp
             n_bursts = int(rng.poisson(expected_bursts))
             for _ in range(min(n_bursts, 3)):
                 b_len = float(rng.uniform(220.0, min(480.0, seg.length_m * 0.6)))
-                b_start = float(rng.uniform(s_cursor + 40.0, max(s_cursor + 50.0, s_next - b_len)))
-                b_end = min(s_next, b_start + b_len)
+                b_start = float(rng.uniform(s_start + 40.0, max(s_start + 50.0, s_end - b_len)))
+                b_end = min(s_end, b_start + b_len)
                 b0 = int(np.searchsorted(s_grid, b_start))
                 b1 = int(np.searchsorted(s_grid, b_end))
                 if b1 > b0 + 2:
@@ -331,60 +377,40 @@ def synthesize_drive_cycle(
                     boost = style.passing_burst_delta_mps * np.sin(phase)
                     v_cap[b0:b1] = np.minimum(43.5, v_cap[b0:b1] + boost)
 
-        # Highway congestion waves during rush hour / moderate traffic
-        if is_hwy and seg.length_m >= 500.0 and traffic.congestion_wave_prob > 0.0:
-            n_chances = max(1, int(seg.length_m // 1200.0))
-            for _ in range(n_chances):
-                if rng.random() < traffic.congestion_wave_prob:
-                    wave_len = float(rng.uniform(250.0, min(900.0, seg.length_m * 0.7)))
-                    wave_start = float(rng.uniform(s_cursor + 50.0, max(s_cursor + 60.0, s_next - wave_len)))
-                    wave_end = min(s_next, wave_start + wave_len)
-                    w0 = int(np.searchsorted(s_grid, wave_start))
-                    w1 = int(np.searchsorted(s_grid, wave_end))
-                    if w1 > w0 + 2:
-                        phase = np.linspace(0.0, math.pi, w1 - w0)
-                        dip_speed = float(
-                            rng.uniform(
-                                traffic.congestion_min_speed_mps,
-                                max(traffic.congestion_min_speed_mps + 2.0, v_target * 0.65),
-                            )
-                        )
-                        wave_v = v_target - (v_target - dip_speed) * np.sin(phase)
-                        v_cap[w0:w1] = np.minimum(v_cap[w0:w1], wave_v)
-
-        # Evaluate junction behavior at s_next (skip very end, handled as destination stop)
         is_last = seg_idx == len(route.segments) - 1
         if not is_last:
-            j_idx = min(n_grid - 1, int(round(s_next / ds)))
+            j_idx = min(n_grid - 1, int(round(s_end / ds)))
+            j_cong = float(cong_grid[j_idx])
             if seg.turn_angle_deg >= 22.0:
                 v_turn = _corner_speed_mps(seg.turn_angle_deg, style.max_lat_accel_mps2)
                 c0 = max(0, j_idx - 2)
                 c1 = min(n_grid, j_idx + 3)
                 v_cap[c0:c1] = np.minimum(v_cap[c0:c1], v_turn)
 
-            can_stop = (s_next - last_stop_s) >= min_stop_spacing_m and (total_len - s_next) >= 40.0
+            can_stop = (s_end - last_stop_s) >= min_stop_spacing_m and (total_len - s_end) >= 40.0
             if can_stop:
+                # Signal stop likelihood & queue dwell increase in congested corridors
+                sig_mult = 0.75 + 0.90 * j_cong
                 if seg.has_stop_sign:
-                    dwell = float(rng.uniform(2.5, 5.5))
-                    stops.append((s_next, dwell))
-                    last_stop_s = s_next
+                    dwell = float(rng.uniform(2.5, 5.5)) + (float(rng.uniform(1.0, 4.0)) if j_cong > 0.35 else 0.0)
+                    stops.append((s_end, dwell))
+                    last_stop_s = s_end
                 elif seg.has_signal:
-                    p_stop = min(0.95, style.signal_stop_prob * traffic.signal_stop_prob_mult)
+                    p_stop = min(0.95, style.signal_stop_prob * sig_mult)
                     if rng.random() < p_stop:
-                        dwell = float(np.clip(rng.normal(style.stop_dwell_mean_s, style.stop_dwell_std_s), 6.0, 65.0))
-                        stops.append((s_next, dwell))
-                        last_stop_s = s_next
-                elif (not is_hwy) and seg.turn_angle_deg >= 60.0 and rng.random() < 0.25 * traffic.signal_stop_prob_mult:
+                        queue_lag = float(rng.uniform(1.5, 6.0)) * j_cong
+                        dwell = float(np.clip(rng.normal(style.stop_dwell_mean_s, style.stop_dwell_std_s), 6.0, 65.0)) + queue_lag
+                        stops.append((s_end, dwell))
+                        last_stop_s = s_end
+                elif (not is_hwy) and seg.turn_angle_deg >= 60.0 and rng.random() < 0.22 * sig_mult:
                     dwell = float(rng.uniform(3.0, 12.0))
-                    stops.append((s_next, dwell))
-                    last_stop_s = s_next
-
-        s_cursor = s_next
+                    stops.append((s_end, dwell))
+                    last_stop_s = s_end
 
     # Destination stop at the end of the route
     stops.append((total_len, 3.0))
 
-    # 2. Backward braking envelope so the vehicle decelerates naturally into every stop/turn/zone
+    # 4. Backward braking envelope for stops and corners
     v_env = v_cap.copy()
     for s_stop, _ in stops:
         idx = min(n_grid - 1, int(round(s_stop / ds)))
@@ -396,9 +422,9 @@ def synthesize_drive_cycle(
         if v_env[k] > v_max_here:
             v_env[k] = v_max_here
 
-    # 3. Forward time-stepping integration (dt_sim = 0.2 s)
+    # 5. Forward time-stepping integration with virtual lead-vehicle IDM car-following (dt_sim = 0.2 s)
     dt_sim = 0.2
-    max_steps = int(max(3600.0, total_len / 1.5 + sum(d for _, d in stops) + 600.0) / dt_sim)
+    max_steps = int(max(4800.0, total_len / 1.0 + sum(d for _, d in stops) + 900.0) / dt_sim)
 
     t_list: list[float] = []
     v_list: list[float] = []
@@ -411,6 +437,8 @@ def synthesize_drive_cycle(
     eta = 0.0
     dwell_rem = 2.0
     stop_ptr = 0
+    lead = VirtualLeadVehicle()
+    idm_steps = 0
 
     ou_decay = math.exp(-dt_sim / max(style.cruise_noise_tau_s, 1.0))
     ou_scale = style.cruise_noise_std_mps * math.sqrt(max(0.0, 1.0 - ou_decay * ou_decay))
@@ -428,6 +456,7 @@ def synthesize_drive_cycle(
         if dwell_rem > 0.0:
             v = 0.0
             a = 0.0
+            lead.active = False  # Lead car clears intersection while ego waits at signal
             dwell_rem -= dt_sim
             t += dt_sim
             continue
@@ -437,6 +466,7 @@ def synthesize_drive_cycle(
             s = min(total_len, max(s, next_stop_s))
             v = 0.0
             a = 0.0
+            lead.active = False
             dwell_rem = next_dwell
             stop_ptr += 1
             t += dt_sim
@@ -450,30 +480,53 @@ def synthesize_drive_cycle(
             lookahead_s = min(lookahead_s, next_stop_s - 0.5)
         v_lim_ahead = float(np.interp(lookahead_s, s_grid, v_env))
         v_cap_here = float(np.interp(s, s_grid, v_cap))
+        v_limit_here = float(np.interp(s, s_grid, v_limit_grid))
+        local_cong = float(np.interp(s, s_grid, cong_grid))
+
+        # Step virtual lead vehicle when inside a congested bottleneck or busy corridor
+        has_lead, gap_m, v_lead = lead.step(
+            dt=dt_sim,
+            ego_s=s,
+            ego_v=v,
+            local_cong=local_cong,
+            v_limit_mps=v_limit_here,
+            ego_style=style,
+            rng=rng,
+        )
 
         v_stop_curve = math.sqrt(2.0 * a_brake_plan * max(dist_to_stop, 0.0))
 
-        free_cruise = (v > 4.0) and (dist_to_stop > max(35.0, v * v / (2.0 * a_brake_plan) + 15.0))
+        free_cruise = (not has_lead) and (v > 4.0) and (dist_to_stop > max(35.0, v * v / (2.0 * a_brake_plan) + 15.0))
         v_target = min(v_lim_here, v_lim_ahead, v_stop_curve)
         if free_cruise:
             v_target = float(np.clip(v_target + eta, 3.0, min(44.0, v_cap_here + 2.5)))
         elif dist_to_stop > 1.5:
             v_target = max(v_target, min(1.8, v_stop_curve))
 
+        # Free-road / stop-line desired acceleration
         a_req_stop = -(v * v) / (2.0 * max(dist_to_stop, 0.5)) if dist_to_stop > 0.0 else -style.max_decel_mps2
         if dist_to_stop <= 0.0 or (v > 0.05 and a_req_stop <= -a_brake_plan * 0.80):
             a_des = max(-style.max_decel_mps2, min(-0.2, a_req_stop * 1.10))
             jerk_cap = style.max_jerk_mps3 * 1.8
         elif v < v_target:
             ratio = min(1.0, v / max(v_target, 0.5))
-            a_idm = style.nominal_accel_mps2 * (1.0 - ratio**4)
+            a_free = style.nominal_accel_mps2 * (1.0 - ratio**4)
             if v < 3.0 and v_target > 6.0:
-                a_idm = min(style.max_accel_mps2, a_idm * 1.15)
-            a_des = min(style.max_accel_mps2, max(0.0, a_idm))
+                a_free = min(style.max_accel_mps2, a_free * 1.15)
+            a_des = min(style.max_accel_mps2, max(0.0, a_free))
             jerk_cap = style.max_jerk_mps3
         else:
             a_des = max(-style.max_decel_mps2, min(0.0, -(v - v_target) / 1.4))
             jerk_cap = style.max_jerk_mps3
+
+        # Blend IDM car-following constraint when following a virtual lead vehicle in traffic
+        if has_lead:
+            idm_steps += 1
+            a_follow = idm_follow_accel(v=v, v_target=max(v_target, 1.0), gap_m=gap_m, v_lead=v_lead, style=style)
+            if a_follow < a_des:
+                a_des = a_follow
+                if a_follow < -style.nominal_decel_mps2:
+                    jerk_cap = style.max_jerk_mps3 * 1.35
 
         da_max = jerk_cap * dt_sim
         a = float(np.clip(a_des, a - da_max, a + da_max))
@@ -486,6 +539,7 @@ def synthesize_drive_cycle(
                 s_next = min(total_len, max(s_next, next_stop_s))
                 v_next = 0.0
                 a = 0.0
+                lead.active = False
                 dwell_rem = next_dwell
                 stop_ptr += 1
 
@@ -559,7 +613,10 @@ def synthesize_drive_cycle(
             "driving_style": style.name,
             "driving_tier": style.tier,
             "aggressiveness_z": style.aggressiveness_z,
-            "traffic_profile": traffic.name,
+            "traffic_profile": traffic_obj.name,
+            "congestion_mean": round(float(np.mean(cong_grid)), 3),
+            "congestion_max": round(float(np.max(cong_grid)), 3),
+            "idm_active_share": round(idm_steps / max(len(t_arr), 1), 3),
             "start_time": start_time.isoformat(),
             "route_distance_m": route.total_distance_m,
         },

@@ -11,9 +11,10 @@ Generates physically consistent `vel(t)`, `accel(t)`, `grade(t)`, and `ambient_t
    - `OSMnxRouteProvider` downloads and locally caches OpenStreetMap road graphs (`.graphml`) with speed limits, road classes, traffic signals/stop signs, curved road geometry, turn angles, and optional elevation/grade profiles.
    - `ValhallaRouteProvider` client ready for multi-state routing and native DEM elevation.
    - Built-in **Metro Detroit → Royal Oak → Troy → Auburn Hills** region with real anchor locations along urban/suburban arterial and freeway corridors.
-2. **Real-World Driver Kinematics & Fleet Mix (`kinematics.py`, [docs/DRIVER_BEHAVIOR_MODEL.md](docs/DRIVER_BEHAVIOR_MODEL.md)):**
+2. **Real-World Driver Kinematics & Traffic (`kinematics.py`, `traffic.py`, [docs/DRIVER_BEHAVIOR_MODEL.md](docs/DRIVER_BEHAVIOR_MODEL.md)):**
    - Grounded in empirical U.S. field studies (**NHTSA National Traffic Speeds Survey III**, **SHRP2 Naturalistic Driving Study**, and **MDOT/MSU freeway speed evaluations**) rather than legacy chassis-dyno test cycles.
    - Uses **road-class additive speed offsets** (freeway, major arterial, local), freeway passing bursts, and continuous latent driver sampling across a **25% Calm / 55% Moderate / 20% Aggressive** population mix.
+   - Combines **directional spatial bottlenecks** (interchanges, merges, dense corridors with smooth weekday AM/PM and weekend curves) with a **virtual lead-vehicle IDM car-following** stream for realistic stop-and-go accordion waves while keeping uncongested stretches fast.
 3. **Date-Driven Ambient Weather & Multi-Day Scheduler (`weather.py`, `personas.py`, `scheduler.py`):**
    - Automatically maps any calendar date and time of day to Detroit NOAA monthly climatology normals (plus diurnal swing, multi-day synoptic fronts, and elevation lapse rate), with optional historical hourly lookup via Open-Meteo (`--weather open-meteo`).
    - Builds deterministic multi-day / multi-week timelines of trips and parked/charging soaks (`nightly_commuter`, `non_plugger`, `workplace_plugger`, `commuter_with_road_trip`, `habit_shift`).

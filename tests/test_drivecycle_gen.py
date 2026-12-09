@@ -11,12 +11,16 @@ from scipy.io import loadmat
 
 from drivecycle_gen import (
     METRO_DETROIT_NORTH,
+    BottleneckZone,
     ClimatologyTemperatureModel,
     OSMnxRouteProvider,
+    compute_route_congestion,
     export_schedule,
     generate_schedule,
+    get_driving_style,
     sample_driver_style,
     synthesize_drive_cycle,
+    time_of_day_weights,
     write_map_viewer,
 )
 from drivecycle_gen.cli import parse_location
@@ -222,3 +226,77 @@ def test_non_plugger_and_habit_shift_personas() -> None:
     assert len(shift_trips) > 0 and len(normal_trips) > 0
     assert all(t.ground_truth["driving_style"] == "aggressive" for t in shift_trips)
     assert all(t.ground_truth["driving_style"] == "calm" for t in normal_trips)
+
+
+def test_directional_bottleneck_and_idm_car_following() -> None:
+    # 1. Verify directional AM/PM rush-hour asymmetry on a synthetic north-south freeway corridor
+    s_grid = np.linspace(0.0, 10_000.0, 2001)
+    lat_sb = np.linspace(42.54, 42.45, 2001)  # Southbound (~180 deg)
+    lat_nb = lat_sb[::-1].copy()              # Northbound (~0 deg)
+    lon_const = np.full(2001, -83.12)
+    hw_grid = ["motorway"] * 2001
+
+    bn = [
+        BottleneckZone(
+            id="test_interchange",
+            name="Test Interchange",
+            lat=42.495,
+            lon=-83.12,
+            radius_m=1800.0,
+            road_classes=("motorway",),
+            am_severity=0.88,
+            pm_severity=0.88,
+            midday_severity=0.25,
+            am_peak_bearing_deg=180.0,  # Southbound heavier in AM; Northbound heavier in PM
+        )
+    ]
+
+    am_dt = datetime(2026, 4, 6, 8, 0)   # Monday 08:00
+    pm_dt = datetime(2026, 4, 6, 17, 15) # Monday 17:15
+    wknd_dt = datetime(2026, 4, 11, 8, 0) # Saturday 08:00
+
+    c_am_sb = compute_route_congestion(s_grid, lat_sb, lon_const, hw_grid, am_dt, bn, rng=np.random.default_rng(1))
+    c_am_nb = compute_route_congestion(s_grid, lat_nb, lon_const, hw_grid, am_dt, bn, rng=np.random.default_rng(1))
+    c_pm_sb = compute_route_congestion(s_grid, lat_sb, lon_const, hw_grid, pm_dt, bn, rng=np.random.default_rng(1))
+    c_pm_nb = compute_route_congestion(s_grid, lat_nb, lon_const, hw_grid, pm_dt, bn, rng=np.random.default_rng(1))
+    c_wknd = compute_route_congestion(s_grid, lat_sb, lon_const, hw_grid, wknd_dt, bn, rng=np.random.default_rng(1))
+
+    assert float(np.max(c_am_sb)) > float(np.max(c_am_nb)) + 0.20
+    assert float(np.max(c_pm_nb)) > float(np.max(c_pm_sb)) + 0.20
+    assert float(np.max(c_wknd)) < 0.25
+    # Open road far from the bottleneck should stay much lighter than the bottleneck core
+    assert float(c_am_sb[0]) < 0.30 and float(np.max(c_am_sb)) > 0.70
+
+    am_w, pm_w, _ = time_of_day_weights(am_dt)
+    assert am_w > 0.95 and pm_w < 0.05
+
+    # 2. End-to-end IDM car-following & bottleneck impact on synthetic Detroit route
+    G = _build_synthetic_detroit_graph()
+    provider = OSMnxRouteProvider(graph=G)
+    route_sb = provider.route(
+        METRO_DETROIT_NORTH.anchors["auburn_hills_office"],
+        METRO_DETROIT_NORTH.anchors["downtown_detroit"],
+        METRO_DETROIT_NORTH,
+    )
+
+    cyc_free = synthesize_drive_cycle(
+        route_sb, "free_sb", am_dt, style="moderate", traffic="free_flow", dt_out_s=0.1,
+        rng=np.random.default_rng(12), bottlenecks=[],
+    )
+    cyc_calm_jam = synthesize_drive_cycle(
+        route_sb, "calm_jam", am_dt, style="calm", traffic=None, dt_out_s=0.1,
+        rng=np.random.default_rng(12), bottlenecks=METRO_DETROIT_NORTH.bottlenecks,
+    )
+    cyc_aggr_jam = synthesize_drive_cycle(
+        route_sb, "aggr_jam", am_dt, style="aggressive", traffic=None, dt_out_s=0.1,
+        rng=np.random.default_rng(12), bottlenecks=METRO_DETROIT_NORTH.bottlenecks,
+    )
+
+    for cyc in (cyc_free, cyc_calm_jam, cyc_aggr_jam):
+        assert cyc.validate() == []
+
+    assert cyc_calm_jam.metadata["congestion_max"] > 0.65
+    assert cyc_calm_jam.metadata["idm_active_share"] > 0.20
+    assert cyc_calm_jam.summary_metrics()["mean_speed_kph"] < cyc_free.summary_metrics()["mean_speed_kph"] - 8.0
+    assert get_driving_style("aggressive").idm_headway_s < get_driving_style("calm").idm_headway_s
+    assert cyc_aggr_jam.summary_metrics()["a_rms_mps2"] > cyc_calm_jam.summary_metrics()["a_rms_mps2"]

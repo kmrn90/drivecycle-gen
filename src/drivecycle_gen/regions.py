@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from drivecycle_gen.models import GeoPoint, RegionSpec
+from drivecycle_gen.models import BottleneckZone, GeoPoint, RegionSpec
 
 
 METRO_DETROIT_NORTH = RegionSpec(
@@ -16,6 +16,92 @@ METRO_DETROIT_NORTH = RegionSpec(
     west=-83.335,
     default_season="detroit_spring",
     reference_elevation_m=195.0,
+    bottlenecks=[
+        BottleneckZone(
+            id="downtown_detroit_approaches",
+            name="Downtown / Midtown Detroit Approaches (I-75 / M-1)",
+            lat=42.3480,
+            lon=-83.0600,
+            radius_m=2400.0,
+            road_classes=["motorway", "motorway_link", "trunk", "primary"],
+            am_severity=0.88,
+            pm_severity=0.90,
+            midday_severity=0.35,
+            am_peak_bearing_deg=180.0,  # Southbound inbound heavy in AM, northbound outbound in PM
+        ),
+        BottleneckZone(
+            id="i75_i696_interchange",
+            name="I-75 & I-696 Interchange",
+            lat=42.4820,
+            lon=-83.1120,
+            radius_m=1800.0,
+            road_classes=["motorway", "motorway_link"],
+            am_severity=0.86,
+            pm_severity=0.92,
+            midday_severity=0.30,
+            am_peak_bearing_deg=180.0,
+        ),
+        BottleneckZone(
+            id="woodward_royal_oak",
+            name="Woodward Ave Corridor (Royal Oak / 11-12 Mile)",
+            lat=42.4970,
+            lon=-83.1550,
+            radius_m=1500.0,
+            road_classes=["trunk", "trunk_link", "primary", "secondary"],
+            am_severity=0.68,
+            pm_severity=0.80,
+            midday_severity=0.38,
+            am_peak_bearing_deg=145.0,  # Southeastbound toward Detroit in AM
+        ),
+        BottleneckZone(
+            id="woodward_birmingham",
+            name="Woodward Ave & Maple Rd (Birmingham)",
+            lat=42.5467,
+            lon=-83.2113,
+            radius_m=1300.0,
+            road_classes=["trunk", "trunk_link", "primary", "secondary"],
+            am_severity=0.62,
+            pm_severity=0.82,
+            midday_severity=0.45,
+            am_peak_bearing_deg=None,
+        ),
+        BottleneckZone(
+            id="i75_big_beaver",
+            name="I-75 & Big Beaver Rd (Troy)",
+            lat=42.5620,
+            lon=-83.1490,
+            radius_m=1700.0,
+            road_classes=["motorway", "motorway_link", "primary"],
+            am_severity=0.80,
+            pm_severity=0.88,
+            midday_severity=0.30,
+            am_peak_bearing_deg=None,
+        ),
+        BottleneckZone(
+            id="i75_square_lake_m59",
+            name="I-75 / Square Lake / M-59 Merge",
+            lat=42.6180,
+            lon=-83.2180,
+            radius_m=2200.0,
+            road_classes=["motorway", "motorway_link", "trunk"],
+            am_severity=0.78,
+            pm_severity=0.86,
+            midday_severity=0.28,
+            am_peak_bearing_deg=180.0,
+        ),
+        BottleneckZone(
+            id="i75_university_auburn_hills",
+            name="I-75 & University Dr (Auburn Hills)",
+            lat=42.6710,
+            lon=-83.2260,
+            radius_m=1300.0,
+            road_classes=["motorway", "motorway_link", "primary"],
+            am_severity=0.72,
+            pm_severity=0.80,
+            midday_severity=0.22,
+            am_peak_bearing_deg=0.0,  # Inbound to Auburn Hills offices in AM
+        ),
+    ],
     anchors={
         "downtown_detroit": GeoPoint(
             id="downtown_detroit",

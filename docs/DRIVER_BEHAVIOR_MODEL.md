@@ -34,6 +34,7 @@ Drivers apply **road-class additive speed offsets** (rather than a single flat p
 | **Max jerk (`|da/dt|`)** | `1.5–2.0 m/s³` | `2.4–3.2 m/s³` | `3.8–5.0 m/s³` |
 | **Freeway passing / surge bursts** | Rare (`~0.03 / km`, `+5 mph`) | Occasional (`~0.10 / km`, `+8 mph`) | Frequent (`~0.25 / km`, `+10–15 mph`) |
 | **Cruise speed fluctuation (`σ`)** | `0.25 m/s` (steady) | `0.45 m/s` | `0.85 m/s` (lane changes / surges) |
+| **IDM time headway (`T`) / jam gap (`s₀`)** | `1.80 s` / `2.8 m` (smooth damping) | `1.30 s` / `2.2 m` | `0.80 s` / `1.6 m` (tight, reactive) |
 
 ---
 
@@ -45,4 +46,19 @@ To avoid generating identical clones of three fixed templates when simulating a 
 * **Moderate:** $-0.674 \le z \le 0.842$ (middle 55%)
 * **Aggressive:** $z > 0.842$ (top 20%)
 
-Every behavioral parameter (freeway/arterial/local speed offsets, nominal & peak accel/decel, jerk limit, lateral cornering comfort, passing-burst rate & magnitude, and cruise speed noise) is smoothly interpolated along $z$ with small independent per-driver jitter so each sampled driver has a unique, reproducible kinematic signature.
+Every behavioral parameter (freeway/arterial/local speed offsets, nominal & peak accel/decel, jerk limit, lateral cornering comfort, IDM time headway & jam gap, passing-burst rate & magnitude, and cruise speed noise) is smoothly interpolated along $z$ with small independent per-driver jitter so each sampled driver has a unique, reproducible kinematic signature.
+
+---
+
+## 4. Directional Bottleneck & Virtual Lead-Vehicle Traffic Model (`traffic.py`)
+
+Rather than imposing a flat speed multiplier across an entire trip during rush hour, `drivecycle-gen` combines spatial bottleneck congestion with Intelligent Driver Model (IDM) car-following:
+
+1. **Directional Bottleneck Congestion Field $c(s) \in [0, 1]$:**
+   * Regions define real choke-point zones (`BottleneckZone`) for freeway interchanges, major merges, and dense arterial corridors (e.g., I-75 / I-696 interchange, I-75 / Big Beaver, I-75 / Square Lake–M-59, Downtown Detroit approaches, and Woodward Ave through Royal Oak & Birmingham).
+   * Smooth weekday AM (peak `08:00`) and PM (peak `17:15`) Gaussian curves plus midday/weekend curves modulate each bottleneck continuously by departure time—alongside day-to-day variability and occasional localized merge slowdowns.
+   * Directional alignment scales congestion by `[0.55, 1.0]` depending on travel bearing relative to the corridor's rush direction (inbound heavier in AM, outbound heavier in PM). Open freeway stretches outside bottlenecks remain fast.
+2. **Virtual Lead-Vehicle Stream & IDM Accordion Waves:**
+   * Whenever local congestion exceeds $c(s) \ge 0.20$, a `VirtualLeadVehicle` spawns ahead of the ego vehicle and follows a nonlinear fundamental-diagram stream speed with 20–45 s stop-and-go accordion waves (and periodic 3–10 s full freeway holds when $c(s) \ge 0.72$).
+   * The ego vehicle tracks the lead vehicle via the **Intelligent Driver Model (IDM)** parameterized by `DrivingStyle`: **Calm** drivers leave longer `1.80 s` headways and damp out traffic waves smoothly, while **Aggressive** drivers close to `0.80 s` headways with sharper braking/re-acceleration spikes.
+   * Local bottleneck congestion also scales arterial traffic-signal stop probabilities, queue-discharge lags, and suppresses freeway passing bursts when $c(s) \ge 0.35$.

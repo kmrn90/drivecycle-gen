@@ -21,8 +21,25 @@ class GeoPoint(BaseModel):
     charger_kw: float = 0.0
 
 
+class BottleneckZone(BaseModel):
+    """A real-world traffic pinch point (interchange, merge, or dense corridor)."""
+
+    id: str
+    name: str
+    lat: float
+    lon: float
+    radius_m: float = Field(default=1500.0, gt=0.0)
+    road_classes: list[str] = Field(default_factory=lambda: ["motorway", "motorway_link", "trunk", "primary"])
+    am_severity: float = Field(default=0.75, ge=0.0, le=1.0)
+    pm_severity: float = Field(default=0.80, ge=0.0, le=1.0)
+    midday_severity: float = Field(default=0.25, ge=0.0, le=1.0)
+    # Compass bearing (deg, 0=N, 180=S) of peak AM congestion flow; PM flips +180 deg.
+    # None indicates bidirectional congestion (e.g. major interchange).
+    am_peak_bearing_deg: float | None = None
+
+
 class RegionSpec(BaseModel):
-    """Geographic region definition and anchor locations."""
+    """Geographic region definition, anchor locations, and traffic bottlenecks."""
 
     name: str
     display_name: str
@@ -31,6 +48,7 @@ class RegionSpec(BaseModel):
     east: float
     west: float
     anchors: dict[str, GeoPoint]
+    bottlenecks: list[BottleneckZone] = Field(default_factory=list)
     default_season: str = "detroit_spring"
     reference_elevation_m: float = 190.0
 
@@ -86,6 +104,9 @@ class DrivingStyle(BaseModel):
     max_lat_accel_mps2: float = 2.6
     cruise_noise_std_mps: float = 0.45
     cruise_noise_tau_s: float = 8.0
+    # Intelligent Driver Model (IDM) car-following parameters
+    idm_headway_s: float = 1.30       # Desired time gap to lead vehicle (s)
+    idm_min_gap_m: float = 2.2        # Minimum bumper-to-bumper jam spacing (m)
     # Highway overtaking / surge bursts (rate per km, speed increment m/s)
     passing_burst_prob_per_km: float = 0.10
     passing_burst_delta_mps: float = 3.6  # ~+8 mph

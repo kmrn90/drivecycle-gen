@@ -12,7 +12,6 @@ from drivecycle_gen.kinematics import (
     get_driving_style,
     sample_driver_style,
     synthesize_drive_cycle,
-    traffic_for_time_of_day,
 )
 from drivecycle_gen.models import (
     DriveCycle,
@@ -225,16 +224,16 @@ def generate_schedule(
 
             trip_num += 1
             trip_id = f"d{day_idx + 1:02d}_t{trip_num:03d}"
-            traffic = traffic_for_time_of_day(depart_time)
             cycle = synthesize_drive_cycle(
                 route=route,
                 trip_id=trip_id,
                 start_time=depart_time,
                 style=style_obj,
-                traffic=traffic,
+                traffic=None,
                 temp_model=temp_model,
                 dt_out_s=dt_s,
                 rng=rng,
+                bottlenecks=region.bottlenecks,
             )
             violations = cycle.validate()
             if violations:
@@ -261,7 +260,10 @@ def generate_schedule(
                         "driving_style": style_obj.name,
                         "driving_tier": style_obj.tier,
                         "aggressiveness_z": style_obj.aggressiveness_z,
-                        "traffic_profile": traffic.name,
+                        "traffic_profile": cycle.metadata["traffic_profile"],
+                        "congestion_mean": cycle.metadata["congestion_mean"],
+                        "congestion_max": cycle.metadata["congestion_max"],
+                        "idm_active_share": cycle.metadata["idm_active_share"],
                         "in_habit_shift": bool(day_ctx["in_shift"]),
                     },
                 )

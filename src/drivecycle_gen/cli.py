@@ -16,7 +16,6 @@ from drivecycle_gen.kinematics import (
     get_driving_style,
     sample_driver_style,
     synthesize_drive_cycle,
-    traffic_for_time_of_day,
 )
 from drivecycle_gen.map_view import write_map_viewer
 from drivecycle_gen.models import (
@@ -151,7 +150,6 @@ def main(argv: list[str] | None = None) -> int:
         rng = np.random.default_rng(args.seed)
 
         style_obj = sample_driver_style(rng) if args.style == "sample" else get_driving_style(args.style)
-        traffic_obj = TRAFFIC_PROFILES[args.traffic] if args.traffic else traffic_for_time_of_day(depart_dt)
         temp_model = get_temperature_model(
             mode=args.weather,
             reference_elevation_m=region.reference_elevation_m,
@@ -173,16 +171,18 @@ def main(argv: list[str] | None = None) -> int:
             trip_id=trip_id,
             start_time=depart_dt,
             style=style_obj,
-            traffic=traffic_obj,
+            traffic=args.traffic,
             temp_model=temp_model,
             dt_out_s=args.dt,
             rng=rng,
+            bottlenecks=region.bottlenecks,
         )
         violations = cycle.validate()
         if violations:
             raise RuntimeError(f"Generated trip failed validation: {violations}")
 
         metrics = cycle.summary_metrics()
+        traffic_label = str(cycle.metadata["traffic_profile"])
         trip_rec = TripEventRecord(
             event_index=0,
             day_index=0,
@@ -199,7 +199,10 @@ def main(argv: list[str] | None = None) -> int:
                 "driving_style": style_obj.name,
                 "driving_tier": style_obj.tier,
                 "aggressiveness_z": style_obj.aggressiveness_z,
-                "traffic_profile": traffic_obj.name,
+                "traffic_profile": traffic_label,
+                "congestion_mean": cycle.metadata["congestion_mean"],
+                "congestion_max": cycle.metadata["congestion_max"],
+                "idm_active_share": cycle.metadata["idm_active_share"],
             },
         )
         manifest = ScheduleManifest(
@@ -221,9 +224,11 @@ def main(argv: list[str] | None = None) -> int:
         manifest_path = export_schedule(generated, args.out, formats=formats)
         print(
             f"Generated {trip_id} ({orig_pt.id} -> {dest_pt.id}) | style={style_obj.name} | "
-            f"traffic={traffic_obj.name} | {metrics['distance_km']:.1f} km | {metrics['duration_s']/60:.1f} min | "
-            f"avg {metrics['mean_speed_kph']:.1f} kph | max {metrics['max_speed_kph']:.1f} kph | "
-            f"stops {int(metrics['stop_count'])} | T={metrics['amb_temp_mean_c']:.1f} C"
+            f"traffic={traffic_label} (cong {cycle.metadata['congestion_mean']:.2f}/max {cycle.metadata['congestion_max']:.2f}, "
+            f"IDM {cycle.metadata['idm_active_share']:.0%}) | {metrics['distance_km']:.1f} km | "
+            f"{metrics['duration_s']/60:.1f} min | avg {metrics['mean_speed_kph']:.1f} kph | "
+            f"max {metrics['max_speed_kph']:.1f} kph | stops {int(metrics['stop_count'])} | "
+            f"T={metrics['amb_temp_mean_c']:.1f} C"
         )
         print(f"Manifest written to {manifest_path}")
         if args.make_map:
