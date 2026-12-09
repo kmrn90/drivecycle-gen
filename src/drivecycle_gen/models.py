@@ -69,22 +69,29 @@ class Route(BaseModel):
 
 
 class DrivingStyle(BaseModel):
-    """Longitudinal driving style parameters."""
+    """Longitudinal driving style parameters with road-class additive speed offsets."""
 
     name: str
-    speed_limit_factor: float = 1.0
-    highway_speed_offset_mps: float = 0.0
-    max_accel_mps2: float = 2.6
-    nominal_accel_mps2: float = 1.6
-    max_decel_mps2: float = 3.2
-    nominal_decel_mps2: float = 1.8
-    max_jerk_mps3: float = 2.0
-    max_lat_accel_mps2: float = 2.5
-    cruise_noise_std_mps: float = 0.35
+    tier: Literal["calm", "moderate", "aggressive"] = "moderate"
+    aggressiveness_z: float = 0.0
+    # Additive free-flow speed offsets over posted limits (m/s) by road class
+    freeway_offset_mps: float = 3.2   # ~+7 mph over 70 mph limit
+    arterial_offset_mps: float = 2.7  # ~+6 mph over 45 mph limit
+    local_offset_mps: float = 1.6     # ~+3.5 mph over 25-30 mph limit
+    max_accel_mps2: float = 3.2
+    nominal_accel_mps2: float = 2.2
+    max_decel_mps2: float = 3.6
+    nominal_decel_mps2: float = 2.25
+    max_jerk_mps3: float = 2.8
+    max_lat_accel_mps2: float = 2.6
+    cruise_noise_std_mps: float = 0.45
     cruise_noise_tau_s: float = 8.0
+    # Highway overtaking / surge bursts (rate per km, speed increment m/s)
+    passing_burst_prob_per_km: float = 0.10
+    passing_burst_delta_mps: float = 3.6  # ~+8 mph
     signal_stop_prob: float = 0.45
-    stop_dwell_mean_s: float = 22.0
-    stop_dwell_std_s: float = 10.0
+    stop_dwell_mean_s: float = 21.0
+    stop_dwell_std_s: float = 9.0
 
 
 class TrafficProfile(BaseModel):

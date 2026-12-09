@@ -11,12 +11,12 @@ Generates physically consistent `vel(t)`, `accel(t)`, `grade(t)`, and `ambient_t
    - `OSMnxRouteProvider` downloads and locally caches OpenStreetMap road graphs (`.graphml`) with speed limits, road classes, traffic signals/stop signs, curved road geometry, turn angles, and optional elevation/grade profiles.
    - `ValhallaRouteProvider` client ready for multi-state routing and native DEM elevation.
    - Built-in **Metro Detroit → Royal Oak → Troy → Auburn Hills** region with real anchor locations along urban/suburban arterial and freeway corridors.
-2. **Driver Kinematics & Traffic (`kinematics.py`):**
-   - Converts spatial route segments into smooth, physically realistic time-series drive cycles (default `50 ms` / `20 Hz` uniform output, configurable via `--dt`).
-   - Parameterized driving styles (`gentle`, `mixed`, `aggressive`) and time-of-day congestion/signal stops.
-3. **Weather & Multi-Day Scheduler (`weather.py`, `personas.py`, `scheduler.py`):**
+2. **Real-World Driver Kinematics & Fleet Mix (`kinematics.py`, [docs/DRIVER_BEHAVIOR_MODEL.md](docs/DRIVER_BEHAVIOR_MODEL.md)):**
+   - Grounded in empirical U.S. field studies (**NHTSA National Traffic Speeds Survey III**, **SHRP2 Naturalistic Driving Study**, and **MDOT/MSU freeway speed evaluations**) rather than legacy chassis-dyno test cycles.
+   - Uses **road-class additive speed offsets** (freeway, major arterial, local), freeway passing bursts, and continuous latent driver sampling across a **25% Calm / 55% Moderate / 20% Aggressive** population mix.
+3. **Date-Driven Ambient Weather & Multi-Day Scheduler (`weather.py`, `personas.py`, `scheduler.py`):**
+   - Automatically maps any calendar date and time of day to Detroit NOAA monthly climatology normals (plus diurnal swing, multi-day synoptic fronts, and elevation lapse rate), with optional historical hourly lookup via Open-Meteo (`--weather open-meteo`).
    - Builds deterministic multi-day / multi-week timelines of trips and parked/charging soaks (`nightly_commuter`, `non_plugger`, `workplace_plugger`, `commuter_with_road_trip`, `habit_shift`).
-   - Cleanly separates scenario `ground_truth` metadata from observable time-series signals.
 4. **Exporters, Offline Map Viewer & CLI (`export.py`, `map_view.py`, `cli.py`):**
    - Exports NumPy `.npz`, MATLAB `.mat`, per-trip route/traffic telemetry `*_geo.json`, and `schedule.json` manifests with built-in kinematic validation and summary metrics.
    - Generates a zero-dependency offline HTML traffic map viewer with pan/zoom, road-segment traffic colors, and animated playback.
@@ -32,13 +32,19 @@ uv pip install -e ".[dev]"
 # 2. Cache the Metro Detroit -> Troy -> Auburn Hills map once (requires internet)
 drivecycle-gen fetch-map --region metro_detroit_north
 
-# 3. Generate a 7-day commuter schedule (exports .npz, .mat, *_geo.json, and schedule.json)
+# 3. Generate a single point-to-point trip (anchor IDs or 'lat,lon', any date/time, optional map)
+drivecycle-gen trip \
+  --from 42.5048,-83.1642 --to 42.6685,-83.2285 \
+  --datetime 2026-01-15T07:45 --style aggressive --map \
+  --out outputs/jan_commute
+
+# 4. Generate a 7-day commuter schedule (or pass --style sample for the 25/55/20% fleet mix)
 drivecycle-gen generate --region metro_detroit_north --persona nightly_commuter --days 7 --out outputs/nightly_7d
 
-# 4. Build an offline interactive traffic map viewer HTML
+# 5. Build an offline interactive traffic map viewer HTML
 drivecycle-gen map-view outputs/nightly_7d --cache-dir cache
 
-# 5. Run tests
+# 6. Run tests
 pytest
 ```
 
@@ -47,5 +53,6 @@ pytest
 * **Code:** Released under the [MIT License](LICENSE).
 * **Map Data (fetched at runtime, not redistributed in this repository):** Road networks downloaded via `OSMnx` come from [OpenStreetMap](https://www.openstreetmap.org/copyright) under the **ODbL 1.0** license (`© OpenStreetMap contributors`). Generated map views include OpenStreetMap attribution automatically.
 * **Elevation Data (optional):** `OpenTopoDataProvider` queries public-domain USGS 3DEP / SRTM elevation datasets.
+* **Historical Weather Data (optional `--weather open-meteo`):** Queries the [Open-Meteo](https://open-meteo.com/) Archive API (CC BY 4.0; free tier is non-commercial). Default `--weather climatology` runs 100% offline from NOAA monthly climate normals.
 
-See [REQUIREMENTS.md](REQUIREMENTS.md) for the full design specification and signal contract.
+See [REQUIREMENTS.md](REQUIREMENTS.md) and [docs/DRIVER_BEHAVIOR_MODEL.md](docs/DRIVER_BEHAVIOR_MODEL.md) for full specifications.

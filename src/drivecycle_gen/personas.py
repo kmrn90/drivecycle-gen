@@ -14,7 +14,7 @@ class PersonaSpec(BaseModel):
     work_id: str
     errand_ids: list[str]
     road_trip_legs: list[str] = Field(default_factory=list)
-    driving_style: str = "mixed"
+    driving_style: str = "moderate"
     home_plug_prob: float = 0.0
     home_charger_kw: float = 7.2
     work_plug_prob: float = 0.0
@@ -41,7 +41,7 @@ PERSONAS: dict[str, PersonaSpec] = {
         home_id="royal_oak_home",
         work_id="auburn_hills_office",
         errand_ids=["royal_oak_errands", "troy_somerset", "birmingham_errands"],
-        driving_style="mixed",
+        driving_style="moderate",
         home_plug_prob=0.98,
         home_charger_kw=7.2,
         work_plug_prob=0.0,
@@ -54,7 +54,7 @@ PERSONAS: dict[str, PersonaSpec] = {
         home_id="midtown_detroit",
         work_id="troy_office",
         errand_ids=["royal_oak_errands", "troy_somerset", "downtown_detroit"],
-        driving_style="mixed",
+        driving_style="moderate",
         home_plug_prob=0.0,
         home_charger_kw=0.0,
         work_plug_prob=0.0,
@@ -64,11 +64,11 @@ PERSONAS: dict[str, PersonaSpec] = {
     ),
     "workplace_plugger": PersonaSpec(
         name="workplace_plugger",
-        description="Ferndale <-> Auburn Hills gentle commuter charging primarily at work (L2).",
+        description="Ferndale <-> Auburn Hills calm commuter charging primarily at work (L2).",
         home_id="ferndale_home",
         work_id="auburn_hills_office",
         errand_ids=["royal_oak_errands", "birmingham_errands", "rochester_hills_errands"],
-        driving_style="gentle",
+        driving_style="calm",
         home_plug_prob=0.0,
         home_charger_kw=0.0,
         work_plug_prob=0.92,
@@ -83,7 +83,7 @@ PERSONAS: dict[str, PersonaSpec] = {
         work_id="troy_office",
         errand_ids=["royal_oak_errands", "troy_somerset", "birmingham_errands"],
         road_trip_legs=["downtown_detroit", "great_lakes_crossing", "rochester_hills_errands"],
-        driving_style="mixed",
+        driving_style="moderate",
         home_plug_prob=0.95,
         home_charger_kw=7.2,
         work_plug_prob=0.0,
@@ -91,11 +91,11 @@ PERSONAS: dict[str, PersonaSpec] = {
     ),
     "habit_shift": PersonaSpec(
         name="habit_shift",
-        description="A -> B -> A persona: nightly gentle commuter -> unplugged aggressive week -> back to normal.",
+        description="A -> B -> A persona: nightly calm commuter -> unplugged aggressive week -> back to normal.",
         home_id="royal_oak_home",
         work_id="auburn_hills_office",
         errand_ids=["royal_oak_errands", "troy_somerset", "great_lakes_crossing"],
-        driving_style="gentle",
+        driving_style="calm",
         home_plug_prob=0.98,
         home_charger_kw=7.2,
         work_plug_prob=0.0,

@@ -8,9 +8,15 @@ from typing import Literal
 
 import numpy as np
 
-from drivecycle_gen.kinematics import synthesize_drive_cycle, traffic_for_time_of_day
+from drivecycle_gen.kinematics import (
+    get_driving_style,
+    sample_driver_style,
+    synthesize_drive_cycle,
+    traffic_for_time_of_day,
+)
 from drivecycle_gen.models import (
     DriveCycle,
+    DrivingStyle,
     RegionSpec,
     ScheduleManifest,
     SoakEventRecord,
@@ -121,11 +127,13 @@ def generate_schedule(
     days: int = 7,
     start_date: datetime | None = None,
     season: str | None = None,
+    weather: str | None = None,
     temp_model: TemperatureModel | None = None,
-    driving_style_override: str | None = None,
+    driving_style_override: DrivingStyle | str | None = None,
     dt_s: float = 0.05,
     grade_unit: Literal["percent", "fraction"] = "percent",
     seed: int = 42,
+    cache_dir: str = "cache",
 ) -> GeneratedSchedule:
     """Generate a deterministic multi-day chronological schedule of trips and charging soaks."""
     if isinstance(persona, str):
@@ -134,13 +142,28 @@ def generate_schedule(
         # Start on a Monday at 00:00 so Day 0..4 are Mon-Fri and Day 5..6 are Sat-Sun
         start_date = datetime(2026, 4, 6, 0, 0, 0)
     if temp_model is None:
+        weather_mode = weather or season or "climatology"
+        center_lat = 0.5 * (region.south + region.north)
+        center_lon = 0.5 * (region.west + region.east)
         temp_model = get_temperature_model(
-            season=season or region.default_season,
+            mode=weather_mode,
             reference_elevation_m=region.reference_elevation_m,
             seed=seed,
+            lat=center_lat,
+            lon=center_lon,
+            cache_dir=cache_dir,
         )
 
     rng = np.random.default_rng(seed)
+
+    resolved_override: DrivingStyle | None = None
+    if isinstance(driving_style_override, DrivingStyle):
+        resolved_override = driving_style_override
+    elif isinstance(driving_style_override, str):
+        resolved_override = (
+            sample_driver_style(rng) if driving_style_override == "sample" else get_driving_style(driving_style_override)
+        )
+
     events: list[TripEventRecord | SoakEventRecord] = []
     cycles: dict[str, DriveCycle] = {}
 
@@ -152,7 +175,7 @@ def generate_schedule(
     for day_idx in range(days):
         day_start = start_date + timedelta(days=day_idx)
         legs, day_ctx = _planned_day_legs(day_idx, day_start, persona, rng)
-        style_name = driving_style_override or str(day_ctx["driving_style"])
+        style_obj = resolved_override or get_driving_style(str(day_ctx["driving_style"]))
         home_plug_prob = float(day_ctx["home_plug_prob"])
         work_plug_prob = float(day_ctx["work_plug_prob"])
 
@@ -207,7 +230,7 @@ def generate_schedule(
                 route=route,
                 trip_id=trip_id,
                 start_time=depart_time,
-                style=style_name,
+                style=style_obj,
                 traffic=traffic,
                 temp_model=temp_model,
                 dt_out_s=dt_s,
@@ -235,7 +258,9 @@ def generate_schedule(
                         "origin_id": orig_id,
                         "destination_id": dest_id,
                         "purpose": purpose,
-                        "driving_style": style_name,
+                        "driving_style": style_obj.name,
+                        "driving_tier": style_obj.tier,
+                        "aggressiveness_z": style_obj.aggressiveness_z,
                         "traffic_profile": traffic.name,
                         "in_habit_shift": bool(day_ctx["in_shift"]),
                     },
@@ -291,8 +316,8 @@ def generate_schedule(
             "persona_description": persona.description,
             "home_id": persona.home_id,
             "work_id": persona.work_id,
-            "season": getattr(temp_model, "name", "custom"),
-            "driving_style_override": driving_style_override,
+            "weather": getattr(temp_model, "name", "custom"),
+            "driving_style_override": resolved_override.name if resolved_override else None,
         },
     )
     return GeneratedSchedule(manifest=manifest, cycles=cycles)

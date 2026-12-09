@@ -11,12 +11,15 @@ from scipy.io import loadmat
 
 from drivecycle_gen import (
     METRO_DETROIT_NORTH,
+    ClimatologyTemperatureModel,
     OSMnxRouteProvider,
     export_schedule,
     generate_schedule,
+    sample_driver_style,
     synthesize_drive_cycle,
     write_map_viewer,
 )
+from drivecycle_gen.cli import parse_location
 from drivecycle_gen.models import SoakEventRecord, TripEventRecord
 from drivecycle_gen.routing import parse_maxspeed_mps
 
@@ -103,11 +106,12 @@ def test_kinematics_validity_and_style_differentiation() -> None:
     assert route.total_distance_m > 10_000.0
 
     t0 = datetime(2026, 4, 6, 7, 45)
-    c_gentle = synthesize_drive_cycle(route, "g1", t0, style="gentle", traffic="free_flow", dt_out_s=0.05, rng=np.random.default_rng(7))
+    c_calm = synthesize_drive_cycle(route, "c1", t0, style="calm", traffic="free_flow", dt_out_s=0.05, rng=np.random.default_rng(7))
+    c_mod = synthesize_drive_cycle(route, "m1", t0, style="moderate", traffic="free_flow", dt_out_s=0.05, rng=np.random.default_rng(7))
     c_aggr = synthesize_drive_cycle(route, "a1", t0, style="aggressive", traffic="free_flow", dt_out_s=0.05, rng=np.random.default_rng(7))
-    c_rush = synthesize_drive_cycle(route, "r1", t0, style="mixed", traffic="rush_hour", dt_out_s=0.05, rng=np.random.default_rng(7))
+    c_rush = synthesize_drive_cycle(route, "r1", t0, style="moderate", traffic="rush_hour", dt_out_s=0.05, rng=np.random.default_rng(7))
 
-    for cyc in (c_gentle, c_aggr, c_rush):
+    for cyc in (c_calm, c_mod, c_aggr, c_rush):
         assert cyc.validate() == []
         assert abs(cyc.dt_s - 0.05) < 1e-9
         # Distance covered should match route length within ~2%
@@ -116,13 +120,41 @@ def test_kinematics_validity_and_style_differentiation() -> None:
         assert float(np.min(cyc.lat)) > 42.0 and float(np.max(cyc.lat)) < 43.0
         assert float(np.min(cyc.lon)) > -84.0 and float(np.max(cyc.lon)) < -82.5
 
-    m_g = c_gentle.summary_metrics()
+    m_c = c_calm.summary_metrics()
+    m_m = c_mod.summary_metrics()
     m_a = c_aggr.summary_metrics()
     m_r = c_rush.summary_metrics()
 
-    assert m_a["max_speed_kph"] > m_g["max_speed_kph"]
-    assert m_a["a_rms_mps2"] > m_g["a_rms_mps2"]
+    # Real-world NHTSA/MDOT behavior: even calm drivers cruise slightly above a 70 mph (112.7 kph) limit in free-flow
+    assert m_c["max_speed_kph"] > 113.0
+    assert m_m["max_speed_kph"] > m_c["max_speed_kph"]
+    assert m_a["max_speed_kph"] > m_m["max_speed_kph"]
+    assert m_a["a_rms_mps2"] > m_c["a_rms_mps2"]
     assert m_r["mean_speed_kph"] < m_a["mean_speed_kph"]
+
+
+def test_fleet_driver_distribution_and_climatology() -> None:
+    rng = np.random.default_rng(2026)
+    counts = {"calm": 0, "moderate": 0, "aggressive": 0}
+    for _ in range(2000):
+        st = sample_driver_style(rng)
+        counts[st.tier] += 1
+        assert st.freeway_offset_mps >= 0.0
+    assert 0.21 <= counts["calm"] / 2000 <= 0.29
+    assert 0.50 <= counts["moderate"] / 2000 <= 0.60
+    assert 0.16 <= counts["aggressive"] / 2000 <= 0.24
+
+    clim = ClimatologyTemperatureModel(phase_offset_rad=0.0)
+    t_jan_am = clim.temperature_at(datetime(2026, 1, 15, 5, 0))
+    t_jan_pm = clim.temperature_at(datetime(2026, 1, 15, 15, 0))
+    t_jul_pm = clim.temperature_at(datetime(2026, 7, 15, 15, 0))
+    assert t_jan_am < t_jan_pm < 8.0
+    assert t_jul_pm > 22.0
+
+    pt_coord = parse_location("42.5048,-83.1642", METRO_DETROIT_NORTH, "from")
+    assert abs(pt_coord.lat - 42.5048) < 1e-6 and abs(pt_coord.lon + 83.1642) < 1e-6
+    pt_anchor = parse_location("royal_oak_home", METRO_DETROIT_NORTH, "from")
+    assert pt_anchor.id == "royal_oak_home"
 
 
 def test_multiday_schedules_determinism_and_export(tmp_path: Path) -> None:
@@ -189,4 +221,4 @@ def test_non_plugger_and_habit_shift_personas() -> None:
     ]
     assert len(shift_trips) > 0 and len(normal_trips) > 0
     assert all(t.ground_truth["driving_style"] == "aggressive" for t in shift_trips)
-    assert all(t.ground_truth["driving_style"] == "gentle" for t in normal_trips)
+    assert all(t.ground_truth["driving_style"] == "calm" for t in normal_trips)

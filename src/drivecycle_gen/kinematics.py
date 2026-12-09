@@ -1,63 +1,100 @@
-"""Longitudinal driver kinematics and time-of-day traffic synthesizer."""
+"""Longitudinal driver kinematics, empirical fleet style sampling, and traffic synthesis.
+
+Driver style cohorts and road-class additive speed offsets are anchored to:
+- NHTSA National Traffic Speeds Survey III (DOT HS 812 485)
+- SHRP2 Naturalistic Driving Study
+- MDOT / MSU freeway operating-speed evaluations
+
+See docs/DRIVER_BEHAVIOR_MODEL.md for full parameter tables and references.
+"""
 
 from __future__ import annotations
 
 import math
 from datetime import datetime, timedelta
+from typing import Literal
 
 import numpy as np
 
 from drivecycle_gen.models import DriveCycle, DrivingStyle, Route, TrafficProfile
 from drivecycle_gen.weather import TemperatureModel, get_temperature_model
 
+MPH_TO_MPS = 0.44704
+
+FREEWAY_CLASSES = {"motorway", "motorway_link"}
+ARTERIAL_CLASSES = {"trunk", "trunk_link", "primary", "primary_link", "secondary", "secondary_link"}
 HIGHWAY_CLASSES = {"motorway", "motorway_link", "trunk", "trunk_link"}
 
+# Standard normal quantile thresholds for 25% Calm / 55% Moderate / 20% Aggressive
+Z_CALM_MAX = -0.6745
+Z_MOD_MAX = 0.8416
+
 DRIVING_STYLES: dict[str, DrivingStyle] = {
-    "gentle": DrivingStyle(
-        name="gentle",
-        speed_limit_factor=0.95,
-        highway_speed_offset_mps=-1.5,
-        max_accel_mps2=2.0,
-        nominal_accel_mps2=1.25,
-        max_decel_mps2=2.6,
-        nominal_decel_mps2=1.45,
-        max_jerk_mps3=1.4,
-        max_lat_accel_mps2=2.0,
+    "calm": DrivingStyle(
+        name="calm",
+        tier="calm",
+        aggressiveness_z=-1.2,
+        freeway_offset_mps=round(2.5 * MPH_TO_MPS, 3),    # +2.5 mph (~72.5 mph in 70)
+        arterial_offset_mps=round(2.0 * MPH_TO_MPS, 3),   # +2.0 mph
+        local_offset_mps=round(1.0 * MPH_TO_MPS, 3),      # +1.0 mph
+        max_accel_mps2=2.3,
+        nominal_accel_mps2=1.5,
+        max_decel_mps2=2.8,
+        nominal_decel_mps2=1.6,
+        max_jerk_mps3=1.75,
+        max_lat_accel_mps2=2.1,
         cruise_noise_std_mps=0.25,
+        passing_burst_prob_per_km=0.03,
+        passing_burst_delta_mps=round(5.0 * MPH_TO_MPS, 3),
         signal_stop_prob=0.45,
-        stop_dwell_mean_s=24.0,
+        stop_dwell_mean_s=23.0,
         stop_dwell_std_s=10.0,
     ),
-    "mixed": DrivingStyle(
-        name="mixed",
-        speed_limit_factor=1.03,
-        highway_speed_offset_mps=1.5,
-        max_accel_mps2=2.8,
-        nominal_accel_mps2=1.75,
-        max_decel_mps2=3.4,
-        nominal_decel_mps2=1.95,
-        max_jerk_mps3=2.2,
-        max_lat_accel_mps2=2.6,
-        cruise_noise_std_mps=0.40,
+    "moderate": DrivingStyle(
+        name="moderate",
+        tier="moderate",
+        aggressiveness_z=0.0,
+        freeway_offset_mps=round(7.5 * MPH_TO_MPS, 3),    # +7.5 mph (~77.5 mph in 70)
+        arterial_offset_mps=round(6.5 * MPH_TO_MPS, 3),   # +6.5 mph
+        local_offset_mps=round(4.0 * MPH_TO_MPS, 3),      # +4.0 mph
+        max_accel_mps2=3.25,
+        nominal_accel_mps2=2.2,
+        max_decel_mps2=3.6,
+        nominal_decel_mps2=2.25,
+        max_jerk_mps3=2.8,
+        max_lat_accel_mps2=2.65,
+        cruise_noise_std_mps=0.45,
+        passing_burst_prob_per_km=0.10,
+        passing_burst_delta_mps=round(8.0 * MPH_TO_MPS, 3),
         signal_stop_prob=0.45,
         stop_dwell_mean_s=21.0,
         stop_dwell_std_s=9.0,
     ),
     "aggressive": DrivingStyle(
         name="aggressive",
-        speed_limit_factor=1.10,
-        highway_speed_offset_mps=3.5,
-        max_accel_mps2=3.8,
-        nominal_accel_mps2=2.55,
-        max_decel_mps2=4.4,
-        nominal_decel_mps2=2.65,
-        max_jerk_mps3=3.5,
-        max_lat_accel_mps2=3.2,
-        cruise_noise_std_mps=0.65,
+        tier="aggressive",
+        aggressiveness_z=1.35,
+        freeway_offset_mps=round(13.0 * MPH_TO_MPS, 3),   # +13.0 mph (~83.0 mph in 70)
+        arterial_offset_mps=round(11.5 * MPH_TO_MPS, 3),  # +11.5 mph
+        local_offset_mps=round(7.5 * MPH_TO_MPS, 3),      # +7.5 mph
+        max_accel_mps2=4.5,
+        nominal_accel_mps2=3.2,
+        max_decel_mps2=4.8,
+        nominal_decel_mps2=3.05,
+        max_jerk_mps3=4.4,
+        max_lat_accel_mps2=3.3,
+        cruise_noise_std_mps=0.85,
+        passing_burst_prob_per_km=0.25,
+        passing_burst_delta_mps=round(12.5 * MPH_TO_MPS, 3),
         signal_stop_prob=0.42,
         stop_dwell_mean_s=18.0,
         stop_dwell_std_s=8.0,
     ),
+}
+
+STYLE_ALIASES: dict[str, str] = {
+    "gentle": "calm",
+    "mixed": "moderate",
 }
 
 TRAFFIC_PROFILES: dict[str, TrafficProfile] = {
@@ -89,9 +126,84 @@ TRAFFIC_PROFILES: dict[str, TrafficProfile] = {
 
 
 def get_driving_style(name: str) -> DrivingStyle:
-    if name not in DRIVING_STYLES:
+    canonical = STYLE_ALIASES.get(name, name)
+    if canonical not in DRIVING_STYLES:
         raise KeyError(f"Unknown driving style {name!r}. Available: {sorted(DRIVING_STYLES)}")
-    return DRIVING_STYLES[name]
+    return DRIVING_STYLES[canonical]
+
+
+def sample_driver_style(
+    rng: np.random.Generator | None = None,
+    tier: Literal["calm", "moderate", "aggressive"] | None = None,
+) -> DrivingStyle:
+    """Sample a continuous individual driver from the 25% Calm / 55% Moderate / 20% Aggressive fleet mix.
+
+    When `tier` is omitted, draws z ~ N(0, 1) across the full customer population.
+    When `tier` is specified, draws z within that cohort's quantile band.
+    """
+    if rng is None:
+        rng = np.random.default_rng()
+
+    if tier is None:
+        z = float(np.clip(rng.standard_normal(), -2.2, 2.2))
+    else:
+        lo, hi = {
+            "calm": (-2.2, Z_CALM_MAX),
+            "moderate": (Z_CALM_MAX, Z_MOD_MAX),
+            "aggressive": (Z_MOD_MAX, 2.2),
+        }[tier]
+        # Rejection-sample N(0, 1) inside the tier interval for faithful population density
+        z = 0.5 * (lo + hi)
+        for _ in range(64):
+            cand = float(rng.standard_normal())
+            if lo <= cand <= hi:
+                z = cand
+                break
+
+    if z < Z_CALM_MAX:
+        assigned_tier: Literal["calm", "moderate", "aggressive"] = "calm"
+    elif z <= Z_MOD_MAX:
+        assigned_tier = "moderate"
+    else:
+        assigned_tier = "aggressive"
+
+    # Piecewise-linear interpolation across empirical knots z = [-1.8, -1.2, 0.0, 1.35, 2.2]
+    zk = np.array([-1.8, -1.2, 0.0, 1.35, 2.2])
+
+    def interp(vals: list[float], jitter_frac: float = 0.05) -> float:
+        base = float(np.interp(z, zk, vals))
+        j = 1.0 + float(rng.normal(0.0, jitter_frac))
+        return max(0.0, base * max(0.85, min(1.15, j)))
+
+    fwy_mph = float(np.interp(z, zk, [0.0, 2.5, 7.5, 13.0, 17.0])) + float(rng.normal(0.0, 0.6))
+    art_mph = float(np.interp(z, zk, [0.0, 2.0, 6.5, 11.5, 14.0])) + float(rng.normal(0.0, 0.5))
+    loc_mph = float(np.interp(z, zk, [-1.0, 1.0, 4.0, 7.5, 10.0])) + float(rng.normal(0.0, 0.4))
+
+    nom_acc = interp([1.3, 1.5, 2.2, 3.2, 3.6])
+    max_acc = max(nom_acc + 0.6, interp([2.1, 2.3, 3.25, 4.5, 5.0]))
+    nom_dec = interp([1.4, 1.6, 2.25, 3.05, 3.4])
+    max_dec = max(nom_dec + 0.8, interp([2.6, 2.8, 3.6, 4.8, 5.2]))
+
+    return DrivingStyle(
+        name=f"{assigned_tier}_z{z:+.2f}",
+        tier=assigned_tier,
+        aggressiveness_z=round(z, 3),
+        freeway_offset_mps=round(max(0.0, fwy_mph) * MPH_TO_MPS, 3),
+        arterial_offset_mps=round(max(0.0, art_mph) * MPH_TO_MPS, 3),
+        local_offset_mps=round(max(-0.5, loc_mph) * MPH_TO_MPS, 3),
+        nominal_accel_mps2=round(nom_acc, 3),
+        max_accel_mps2=round(min(5.2, max_acc), 3),
+        nominal_decel_mps2=round(nom_dec, 3),
+        max_decel_mps2=round(min(5.5, max_dec), 3),
+        max_jerk_mps3=round(interp([1.5, 1.75, 2.8, 4.4, 5.0]), 3),
+        max_lat_accel_mps2=round(interp([1.9, 2.1, 2.65, 3.3, 3.6]), 3),
+        cruise_noise_std_mps=round(interp([0.20, 0.25, 0.45, 0.85, 1.0]), 3),
+        passing_burst_prob_per_km=round(interp([0.01, 0.03, 0.10, 0.25, 0.35], jitter_frac=0.08), 4),
+        passing_burst_delta_mps=round(interp([4.0, 5.0, 8.0, 12.5, 15.0]) * MPH_TO_MPS, 3),
+        signal_stop_prob=round(float(np.interp(z, zk, [0.46, 0.45, 0.45, 0.42, 0.40])), 3),
+        stop_dwell_mean_s=round(float(np.interp(z, zk, [24.0, 23.0, 21.0, 18.0, 17.0])), 1),
+        stop_dwell_std_s=9.0,
+    )
 
 
 def traffic_for_time_of_day(dt: datetime) -> TrafficProfile:
@@ -109,33 +221,41 @@ def _corner_speed_mps(turn_angle_deg: float, max_lat_accel_mps2: float) -> float
     """Target cornering speed for a road junction deflection angle."""
     if turn_angle_deg < 22.0:
         return 100.0
-    # Effective turning radius shrinks from ~55 m (gentle 25 deg bend) to ~11 m (90 deg turn)
     frac = min(1.0, max(0.0, (turn_angle_deg - 22.0) / 68.0))
     radius_m = 55.0 * (1.0 - frac) + 11.0 * frac
     return max(3.5, math.sqrt(max_lat_accel_mps2 * radius_m))
+
+
+def _segment_freeflow_speed_mps(highway_type: str, speed_limit_mps: float, style: DrivingStyle) -> float:
+    """Compute free-flow target speed using road-class additive speed offsets."""
+    if highway_type in FREEWAY_CLASSES:
+        return speed_limit_mps + style.freeway_offset_mps
+    if highway_type in ARTERIAL_CLASSES:
+        return speed_limit_mps + style.arterial_offset_mps
+    return speed_limit_mps + style.local_offset_mps
 
 
 def synthesize_drive_cycle(
     route: Route,
     trip_id: str,
     start_time: datetime,
-    style: DrivingStyle | str = "mixed",
+    style: DrivingStyle | str = "moderate",
     traffic: TrafficProfile | str | None = None,
     temp_model: TemperatureModel | None = None,
     dt_out_s: float = 0.05,
     rng: np.random.Generator | None = None,
 ) -> DriveCycle:
     """Convert a spatial map Route into a physically consistent time-series DriveCycle."""
+    if rng is None:
+        rng = np.random.default_rng(0)
     if isinstance(style, str):
-        style = get_driving_style(style)
+        style = sample_driver_style(rng) if style == "sample" else get_driving_style(style)
     if traffic is None:
         traffic = traffic_for_time_of_day(start_time)
     elif isinstance(traffic, str):
         traffic = TRAFFIC_PROFILES[traffic]
     if temp_model is None:
-        temp_model = get_temperature_model("detroit_spring")
-    if rng is None:
-        rng = np.random.default_rng(0)
+        temp_model = get_temperature_model("climatology")
 
     total_len = sum(seg.length_m for seg in route.segments)
     if total_len < 5.0:
@@ -171,15 +291,13 @@ def synthesize_drive_cycle(
         is_hwy_grid[i0:i1] = is_hwy
         v_limit_grid[i0:i1] = seg.speed_limit_mps
 
-        if is_hwy:
-            v_target = (seg.speed_limit_mps * style.speed_limit_factor + style.highway_speed_offset_mps) * traffic.highway_speed_factor
-        else:
-            v_target = seg.speed_limit_mps * style.speed_limit_factor * traffic.arterial_speed_factor
-        v_target = float(np.clip(v_target, 4.5, 38.0))
+        v_ff = _segment_freeflow_speed_mps(seg.highway_type, seg.speed_limit_mps, style)
+        tfac = traffic.highway_speed_factor if is_hwy else traffic.arterial_speed_factor
+        v_target = float(np.clip(v_ff * tfac, 4.5, 42.5))
         v_cap[i0:i1] = v_target
         grade_grid[i0:i1] = seg.grade_pct
 
-        # Linearly interpolate elevation and curved lat/lon polyline across the segment
+        # Interpolate elevation and curved lat/lon polyline across the segment
         if i1 > i0:
             local_frac = np.clip((s_grid[i0:i1] - s_cursor) / max(seg.length_m, 1.0), 0.0, 1.0)
             elev_grid[i0:i1] = seg.start_elevation_m + local_frac * (seg.end_elevation_m - seg.start_elevation_m)
@@ -197,6 +315,22 @@ def synthesize_drive_cycle(
                 lat_grid[i0:i1] = np.interp(local_frac, p_frac, pt_arr[:, 0])
                 lon_grid[i0:i1] = np.interp(local_frac, p_frac, pt_arr[:, 1])
 
+        # Freeway passing / overtaking bursts (more frequent in free-flow/moderate traffic)
+        if is_hwy and seg.length_m >= 400.0 and style.passing_burst_prob_per_km > 0.0:
+            flow_opportunity = 1.0 if traffic.name == "free_flow" else (0.7 if traffic.name == "moderate" else 0.25)
+            expected_bursts = style.passing_burst_prob_per_km * (seg.length_m / 1000.0) * flow_opportunity
+            n_bursts = int(rng.poisson(expected_bursts))
+            for _ in range(min(n_bursts, 3)):
+                b_len = float(rng.uniform(220.0, min(480.0, seg.length_m * 0.6)))
+                b_start = float(rng.uniform(s_cursor + 40.0, max(s_cursor + 50.0, s_next - b_len)))
+                b_end = min(s_next, b_start + b_len)
+                b0 = int(np.searchsorted(s_grid, b_start))
+                b1 = int(np.searchsorted(s_grid, b_end))
+                if b1 > b0 + 2:
+                    phase = np.linspace(0.0, math.pi, b1 - b0)
+                    boost = style.passing_burst_delta_mps * np.sin(phase)
+                    v_cap[b0:b1] = np.minimum(43.5, v_cap[b0:b1] + boost)
+
         # Highway congestion waves during rush hour / moderate traffic
         if is_hwy and seg.length_m >= 500.0 and traffic.congestion_wave_prob > 0.0:
             n_chances = max(1, int(seg.length_m // 1200.0))
@@ -209,7 +343,12 @@ def synthesize_drive_cycle(
                     w1 = int(np.searchsorted(s_grid, wave_end))
                     if w1 > w0 + 2:
                         phase = np.linspace(0.0, math.pi, w1 - w0)
-                        dip_speed = float(rng.uniform(traffic.congestion_min_speed_mps, max(traffic.congestion_min_speed_mps + 2.0, v_target * 0.65)))
+                        dip_speed = float(
+                            rng.uniform(
+                                traffic.congestion_min_speed_mps,
+                                max(traffic.congestion_min_speed_mps + 2.0, v_target * 0.65),
+                            )
+                        )
                         wave_v = v_target - (v_target - dip_speed) * np.sin(phase)
                         v_cap[w0:w1] = np.minimum(v_cap[w0:w1], wave_v)
 
@@ -219,7 +358,6 @@ def synthesize_drive_cycle(
             j_idx = min(n_grid - 1, int(round(s_next / ds)))
             if seg.turn_angle_deg >= 22.0:
                 v_turn = _corner_speed_mps(seg.turn_angle_deg, style.max_lat_accel_mps2)
-                # Apply corner cap across 15 m around junction
                 c0 = max(0, j_idx - 2)
                 c1 = min(n_grid, j_idx + 3)
                 v_cap[c0:c1] = np.minimum(v_cap[c0:c1], v_turn)
@@ -260,7 +398,6 @@ def synthesize_drive_cycle(
 
     # 3. Forward time-stepping integration (dt_sim = 0.2 s)
     dt_sim = 0.2
-    # Safety ceiling on steps so degenerate graphs can never loop infinitely
     max_steps = int(max(3600.0, total_len / 1.5 + sum(d for _, d in stops) + 600.0) / dt_sim)
 
     t_list: list[float] = []
@@ -272,7 +409,7 @@ def synthesize_drive_cycle(
     v = 0.0
     a = 0.0
     eta = 0.0
-    dwell_rem = 2.0  # brief key-on idle before moving
+    dwell_rem = 2.0
     stop_ptr = 0
 
     ou_decay = math.exp(-dt_sim / max(style.cruise_noise_tau_s, 1.0))
@@ -305,10 +442,8 @@ def synthesize_drive_cycle(
             t += dt_sim
             continue
 
-        # Update human cruise speed modulation (OU process)
         eta = ou_decay * eta + ou_scale * float(rng.standard_normal())
 
-        # Spatial envelope lookahead (clamped just short of the stop so we never stall short of the line)
         v_lim_here = float(np.interp(s, s_grid, v_env))
         lookahead_s = min(total_len, s + max(6.0, v * 1.1))
         if next_stop_s > s + 1.0:
@@ -318,42 +453,34 @@ def synthesize_drive_cycle(
 
         v_stop_curve = math.sqrt(2.0 * a_brake_plan * max(dist_to_stop, 0.0))
 
-        # Apply subtle cruise noise only when cruising freely away from stops
         free_cruise = (v > 4.0) and (dist_to_stop > max(35.0, v * v / (2.0 * a_brake_plan) + 15.0))
         v_target = min(v_lim_here, v_lim_ahead, v_stop_curve)
         if free_cruise:
-            v_target = float(np.clip(v_target + eta, 3.0, min(39.0, v_cap_here + 2.0)))
+            v_target = float(np.clip(v_target + eta, 3.0, min(44.0, v_cap_here + 2.5)))
         elif dist_to_stop > 1.5:
-            # Ensure smooth approach to the stop line instead of stalling early
             v_target = max(v_target, min(1.8, v_stop_curve))
 
-        # Decelerate smoothly along the stopping parabola (with margin for jerk-ramp lag)
         a_req_stop = -(v * v) / (2.0 * max(dist_to_stop, 0.5)) if dist_to_stop > 0.0 else -style.max_decel_mps2
         if dist_to_stop <= 0.0 or (v > 0.05 and a_req_stop <= -a_brake_plan * 0.80):
             a_des = max(-style.max_decel_mps2, min(-0.2, a_req_stop * 1.10))
             jerk_cap = style.max_jerk_mps3 * 1.8
         elif v < v_target:
-            # Smooth IDM-inspired acceleration tapering into cruise
             ratio = min(1.0, v / max(v_target, 0.5))
             a_idm = style.nominal_accel_mps2 * (1.0 - ratio**4)
-            # Gentle boost off the line for realistic launch feel
             if v < 3.0 and v_target > 6.0:
                 a_idm = min(style.max_accel_mps2, a_idm * 1.15)
             a_des = min(style.max_accel_mps2, max(0.0, a_idm))
             jerk_cap = style.max_jerk_mps3
         else:
-            # Decelerating to a lower speed zone or corner
             a_des = max(-style.max_decel_mps2, min(0.0, -(v - v_target) / 1.4))
             jerk_cap = style.max_jerk_mps3
 
-        # Apply jerk limit
         da_max = jerk_cap * dt_sim
         a = float(np.clip(a_des, a - da_max, a + da_max))
 
         v_next = max(0.0, v + a * dt_sim)
         s_next = min(total_len, s + 0.5 * (v + v_next) * dt_sim)
 
-        # Enter stop dwell once smoothly stopped at/near the stop line (never snap velocity discontinuously)
         if s_next >= next_stop_s:
             if v_next <= style.max_decel_mps2 * dt_sim:
                 s_next = min(total_len, max(s_next, next_stop_s))
@@ -377,7 +504,6 @@ def synthesize_drive_cycle(
     sl_arr = np.interp(s_arr, s_grid, v_limit_grid)
     a_arr = np.gradient(v_arr, dt_sim) if len(v_arr) > 1 else np.zeros_like(v_arr)
 
-    # Ambient temperature along trip (accounting for wall-clock progression & elevation)
     amb_arr = np.array(
         [
             temp_model.temperature_at(start_time + timedelta(seconds=float(tk)), elevation_m=float(ek))
@@ -386,8 +512,6 @@ def synthesize_drive_cycle(
         dtype=float,
     )
 
-    # Build spatially-binned traffic segments (subdividing long highway edges every ~300 m
-    # so rush-hour congestion waves show up as Google/Apple Maps color bands along the highway)
     seg_summaries: list[dict[str, object]] = []
     for seg, (s0, s1) in zip(route.segments, seg_s_bounds):
         n_sub = max(1, int(round(seg.length_m / 300.0)))
@@ -399,7 +523,6 @@ def synthesize_drive_cycle(
             else:
                 v_mean = float(np.interp(0.5 * (a_s + b_s), s_grid, v_cap))
             ratio = float(np.clip(v_mean / max(seg.speed_limit_mps, 1.0), 0.0, 1.4))
-            # Extract polyline coordinates spanning [a_s, b_s]
             g0 = int(np.searchsorted(s_grid, a_s, side="left"))
             g1 = int(np.searchsorted(s_grid, b_s, side="right"))
             g1 = min(n_grid - 1, max(g0 + 1, g1))
@@ -434,6 +557,8 @@ def synthesize_drive_cycle(
             "region": route.region,
             "route_provider": route.provider,
             "driving_style": style.name,
+            "driving_tier": style.tier,
+            "aggressiveness_z": style.aggressiveness_z,
             "traffic_profile": traffic.name,
             "start_time": start_time.isoformat(),
             "route_distance_m": route.total_distance_m,
