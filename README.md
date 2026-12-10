@@ -2,7 +2,7 @@
 
 Map-based synthetic drive cycle and multi-day commute generator (MIT license).
 
-Generates physically consistent `vel(t)`, `accel(t)`, `grade(t)`, and `ambient_temp(t)` drive cycles from real OpenStreetMap road networks, schedules multi-day commutes, errands, parked/charging soaks, and occasional road trips, and renders an offline interactive traffic map viewer.
+Generates physically consistent `vel(t)`, `accel(t)`, `grade(t)`, `elevation(t)` and `ambient_temp(t)` drive cycles from real OpenStreetMap road networks, schedules multi-day commutes, errands, parked/charging soaks, and occasional road trips, and renders an offline interactive traffic map viewer.
 
 ## Architecture
 
@@ -12,7 +12,7 @@ Generates physically consistent `vel(t)`, `accel(t)`, `grade(t)`, and `ambient_t
    - `ValhallaRouteProvider` connects to a public or self-hosted Valhalla server (`/route`, `/trace_attributes`, `/height`) with local JSON route caching for multi-state commutes and interstate road trips with real DEM elevation profiles.
    - Built-in **Metro Detroit → Royal Oak → Troy → Auburn Hills** (`metro_detroit_north`), **Great Lakes Road-Trip Corridors** (`great_lakes_corridor`: Detroit ↔ Chicago & Detroit ↔ Traverse City), and **Denver Front Range & I-70 Rocky Mountain Corridor** (`colorado_i70_corridor`: Denver Metro + Ike Gauntlet & Vail Pass) regions.
 2. **Real-World Driver Kinematics & Traffic (`kinematics.py`, `traffic.py`, [docs/DRIVER_BEHAVIOR_MODEL.md](docs/DRIVER_BEHAVIOR_MODEL.md)):**
-   - Grounded in empirical U.S. field studies (**NHTSA National Traffic Speeds Survey III**, **SHRP2 Naturalistic Driving Study**, and **MDOT/MSU freeway speed evaluations**) rather than legacy chassis-dyno test cycles.
+   - Grounded in empirical U.S. field studies (**NHTSA National Traffic Speeds Survey III**, **SHRP2 Naturalistic Driving Study**, and **MDOT/MSU freeway speed evaluations**).
    - Uses **road-class additive speed offsets** (freeway, major arterial, local), freeway passing bursts, and continuous latent driver sampling across a **25% Calm / 55% Moderate / 20% Aggressive** population mix.
    - Combines **directional spatial bottlenecks** (interchanges, merges, dense corridors with smooth weekday AM/PM and weekend curves) with a **virtual lead-vehicle IDM car-following** stream for realistic stop-and-go accordion waves while keeping uncongested stretches fast.
 3. **Weather, Road-Surface Friction, Seasonal Traffic & Real-World Stations (`weather.py`, `traffic.py`, `stations.py`, `scheduler.py`):**
