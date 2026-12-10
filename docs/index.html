@@ -303,6 +303,14 @@
           </div>
 
           <div class="field full route-only">
+            <label>
+              <span>Intermediate Stops (0m = Pass-Through Via)</span>
+              <button id="addStopBtn" type="button" style="padding:2px 8px;font-size:11px;">+ Add Stop</button>
+            </label>
+            <div id="stopsList" style="display:flex;flex-direction:column;gap:5px;"></div>
+          </div>
+
+          <div class="field full route-only">
             <label>Departure Date &amp; Time</label>
             <input id="dtInput" type="datetime-local" value="2026-07-11T08:30" />
           </div>
@@ -410,6 +418,10 @@
           <div class="field rt-only hidden">
             <label>Stop Dwell (min)</label>
             <input id="dwellInput" type="number" min="5" max="60" step="1" value="20" />
+          </div>
+          <div class="field rt-only hidden">
+            <label>Max Daily Drive (hrs)</label>
+            <input id="maxDriveHrsInput" type="number" min="0" max="16" step="0.5" placeholder="Auto (9.5 cross-US)" />
           </div>
           <div class="field rt-only hidden">
             <label>Seed</label>
@@ -571,6 +583,53 @@ function populateAnchors(origVal, destVal) {
   if (origVal && reg.anchors.some(a => a.id === origVal)) oSel.value = origVal;
   if (destVal && reg.anchors.some(a => a.id === destVal)) dSel.value = destVal;
   else if (reg.anchors.length > 1) dSel.selectedIndex = Math.min(1, reg.anchors.length - 1);
+  renderStopRows();
+}
+
+let customStops = [];
+function renderStopRows() {
+  const wrap = $('stopsList');
+  if (!wrap || !appConfig) return;
+  const reg = appConfig.regions[$('regionSel').value];
+  const anchors = reg ? reg.anchors : [];
+  wrap.innerHTML = '';
+  customStops.forEach((st, idx) => {
+    const row = document.createElement('div');
+    row.style.cssText = 'display:grid;grid-template-columns:1fr 56px 86px 26px;gap:4px;align-items:center;';
+    const locSel = document.createElement('select');
+    for (const a of anchors) {
+      const o = document.createElement('option');
+      o.value = a.id; o.textContent = a.name.split('(')[0].trim();
+      locSel.appendChild(o);
+    }
+    if (st.location && anchors.some(a => a.id === st.location)) locSel.value = st.location;
+    else if (anchors.length) st.location = locSel.value;
+    locSel.addEventListener('change', () => { st.location = locSel.value; $('cliCode').textContent = buildCliCommand(); });
+
+    const dwIn = document.createElement('input');
+    dwIn.type = 'number'; dwIn.min = '0'; dwIn.max = '960'; dwIn.step = '5';
+    dwIn.value = String(st.dwell_min ?? 10); dwIn.title = 'Dwell minutes (0 = pass-through via)';
+    dwIn.addEventListener('input', () => { st.dwell_min = parseFloat(dwIn.value || '0'); $('cliCode').textContent = buildCliCommand(); });
+
+    const mSel = document.createElement('select');
+    for (const [mv, ml] of [['auto', 'Auto'], ['pass_through', 'Via (0m)'], ['park', 'Park'], ['charge', 'Charge'], ['refuel', 'Refuel'], ['hotel', 'Hotel']]) {
+      const o = document.createElement('option'); o.value = mv; o.textContent = ml; mSel.appendChild(o);
+    }
+    mSel.value = st.mode || 'auto';
+    mSel.addEventListener('change', () => {
+      st.mode = mSel.value;
+      if (st.mode === 'pass_through') { st.dwell_min = 0; dwIn.value = '0'; }
+      else if (st.mode === 'hotel' && (!st.dwell_min || st.dwell_min < 120)) { st.dwell_min = 600; dwIn.value = '600'; }
+      $('cliCode').textContent = buildCliCommand();
+    });
+
+    const delBtn = document.createElement('button');
+    delBtn.type = 'button'; delBtn.textContent = '×'; delBtn.style.cssText = 'padding:4px;font-size:12px;';
+    delBtn.addEventListener('click', () => { customStops.splice(idx, 1); renderStopRows(); $('cliCode').textContent = buildCliCommand(); });
+
+    row.append(locSel, dwIn, mSel, delBtn);
+    wrap.appendChild(row);
+  });
 }
 
 function buildPresetPills() {
@@ -615,6 +674,7 @@ function loadPreset(pid) {
   syncModeUI();
   highlightPills();
   $('regionSel').value = pa.region || pr.region;
+  customStops = (pa.stops || []).map(s => typeof s === 'string' ? { location: s, dwell_min: pa.stop_min || 15, mode: 'auto' } : structuredClone(s));
   populateAnchors(pa.origin, pa.destination);
   if (pa.datetime) $('dtInput').value = pa.datetime;
   if (pa.style) $('styleSel').value = pa.style;
@@ -660,6 +720,10 @@ function buildCliCommand() {
   const evRng = $('evRangeInput').value.trim();
   const cad = $('cadenceSel').value;
   const vehFlags = ` --segment ${vSeg} --vehicle-type ${vType}` + (evRng ? ` --ev-range-mi ${evRng}` : '');
+  const stopSpec = customStops.length
+    ? ' --stops "' + customStops.map(s => `${s.location}:${Math.round(s.dwell_min ?? 10)}m:${s.mode || 'auto'}`).join(';') + '"'
+    : '';
+  const maxHrs = ($('maxDriveHrsInput') && $('maxDriveHrsInput').value.trim()) ? ` --max-drive-hours ${$('maxDriveHrsInput').value.trim()}` : '';
 
   if (activeMode === 'fleet') {
     return `drivecycle-gen fleet --region ${region} --drivers ${$('fleetDrivers').value} --days ${$('fleetDays').value} --start-date ${$('fleetStartDate').value}${vehFlags} --plug-in ${cad} --weather ${weather} --condition ${cond} --seed ${seed}`;
@@ -668,12 +732,14 @@ function buildCliCommand() {
     const sm = $('stopModeSel').value;
     const akm = parseFloat($('autoKmInput').value || '0');
     return `drivecycle-gen road-trip --region ${region} --from ${orig} --to ${dest}`
+      + stopSpec
       + (akm > 0 ? ` --auto-stops-km ${akm}` : '')
+      + maxHrs
       + vehFlags
       + (sm === 'refuel' ? ' --no-plug --refuel-stops' : (sm === 'both' ? ' --refuel-stops' : ''))
       + ` --stop-min ${$('dwellInput').value} --datetime ${dt} --style ${style} --weather ${weather} --condition ${cond} --load-factor ${load} --seed ${seed}`;
   }
-  return `drivecycle-gen trip --region ${region} --from ${orig} --to ${dest} --datetime ${dt} --style ${style}${vehFlags} --weather ${weather} --condition ${cond} --load-factor ${load}`
+  return `drivecycle-gen trip --region ${region} --from ${orig} --to ${dest}${stopSpec} --datetime ${dt} --style ${style}${vehFlags} --weather ${weather} --condition ${cond} --load-factor ${load}`
     + (traffic !== 'auto' ? ` --traffic ${traffic}` : '') + ` --seed ${seed}`;
 }
 
@@ -826,6 +892,7 @@ async function runSimulation() {
         region: $('regionSel').value,
         origin: $('originSel').value,
         destination: $('destSel').value,
+        stops: customStops,
         datetime: $('dtInput').value,
         style: $('styleSel').value,
         traffic: $('trafficSel').value,
@@ -844,6 +911,7 @@ async function runSimulation() {
         region: $('regionSel').value,
         origin: $('originSel').value,
         destination: $('destSel').value,
+        stops: customStops,
         datetime: $('dtInput').value,
         style: $('styleSel').value,
         weather: $('weatherSel').value,
@@ -855,9 +923,10 @@ async function runSimulation() {
         plug_in_cadence: $('cadenceSel').value,
         stop_mode: $('stopModeSel').value,
         auto_stops_km: parseFloat($('autoKmInput').value || '0'),
+        max_drive_hours: $('maxDriveHrsInput').value.trim() ? parseFloat($('maxDriveHrsInput').value) : null,
         stop_min: parseFloat($('dwellInput').value || '20'),
         snap_stops: $('snapCheck').checked,
-        use_overpass: true,
+        use_overpass: $('regionSel').value !== 'us_cross_country',
         seed: parseInt($('seedInput').value || '42', 10),
       };
     } else {
@@ -940,7 +1009,7 @@ function renderRoutePayload(payload) {
     for (const st of payload.stops) {
       const card = document.createElement('div');
       card.className = 'station-card';
-      const icon = st.plugged_in && st.refueled ? '⚡⛽' : (st.plugged_in ? '⚡' : (st.refueled ? '⛽' : '🅿️'));
+      const icon = st.stop_type === 'hotel' ? '🏨' : (st.plugged_in && st.refueled ? '⚡⛽' : (st.plugged_in ? '⚡' : (st.refueled ? '⛽' : '🅿️')));
       const kw = st.plugged_in && st.charger_kw > 0 ? ` · ${Math.round(st.charger_kw)} kW` : '';
       const plugs = st.plugs && st.plugs.length ? ` · ${st.plugs.join(', ')}` : '';
       card.innerHTML = `
@@ -1205,7 +1274,15 @@ document.querySelectorAll('.tab').forEach(btn => btn.addEventListener('click', (
 }));
 $('regionSel').addEventListener('change', () => { populateAnchors(); $('cliCode').textContent = buildCliCommand(); });
 $('loadRange').addEventListener('input', () => { updateLoadLabel(); $('cliCode').textContent = buildCliCommand(); });
-['originSel', 'destSel', 'dtInput', 'styleSel', 'trafficSel', 'condSel', 'weatherSel', 'stopModeSel', 'autoKmInput', 'dwellInput', 'fleetDrivers', 'fleetDays', 'fleetStartDate']
+$('addStopBtn').addEventListener('click', () => {
+  const reg = appConfig && appConfig.regions[$('regionSel').value];
+  const anchors = reg ? reg.anchors : [];
+  const nextLoc = anchors.length > 2 ? anchors[Math.min(customStops.length + 1, anchors.length - 1)].id : (anchors[0] ? anchors[0].id : '');
+  customStops.push({ location: nextLoc, dwell_min: activeMode === 'trip' ? 5 : 20, mode: activeMode === 'trip' ? 'park' : 'auto' });
+  renderStopRows();
+  $('cliCode').textContent = buildCliCommand();
+});
+['originSel', 'destSel', 'dtInput', 'styleSel', 'trafficSel', 'condSel', 'weatherSel', 'stopModeSel', 'autoKmInput', 'dwellInput', 'maxDriveHrsInput', 'vehSegSel', 'vehTypeSel', 'evRangeInput', 'cadenceSel', 'fleetDrivers', 'fleetDays', 'fleetStartDate']
   .forEach(id => $(id).addEventListener('change', () => { $('cliCode').textContent = buildCliCommand(); }));
 $('runBtn').addEventListener('click', runSimulation);
 $('playBtn').addEventListener('click', () => {

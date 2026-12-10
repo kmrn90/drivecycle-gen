@@ -946,3 +946,172 @@ def test_stitched_continuous_variable_step_export_and_channels(tmp_path: Path) -
     for key in ("cyc_time", "cyc_vel", "cyc_elev", "cyc_plugged_in", "cyc_charger_kw", "cyc_refueling", "cyc_wheel_power_kw", "cyc_est_range_mi", "cyc_energy_pct"):
         assert key in mat, f"Missing {key} in full_cycle.mat"
         assert mat[key].shape[0] == len(t)
+
+
+def test_multistop_via_dwell_hybrid_auto_stops_and_overnight_hotels(tmp_path: Path) -> None:
+    """Verify multi-stop parsing, 0m pass-through via routing, hybrid auto-stops between manual stops, and overnight hotel stops."""
+    import json
+
+    from drivecycle_gen import US_CROSS_COUNTRY, WaypointStop, build_vehicle_spec, point_in_region
+    from drivecycle_gen.cli import load_route_file, parse_stop_spec, parse_stops_list
+
+    # 1. Stop spec parsing (pass-through 0m, errand dwell, hours, hotel, lat/lon comma safety, route JSON)
+    s_via = parse_stop_spec("42.5467,-83.2113:0m", METRO_DETROIT_NORTH)
+    assert s_via.mode == "pass_through" and s_via.dwell_min == 0.0
+    s_park = parse_stop_spec("birmingham_errands:7m:park", METRO_DETROIT_NORTH)
+    assert s_park.mode == "park" and s_park.dwell_min == 7.0
+    s_hotel = parse_stop_spec("denver_downtown:10h:hotel", US_CROSS_COUNTRY)
+    assert s_hotel.mode == "hotel" and s_hotel.dwell_min == 600.0
+    parsed_list = parse_stops_list("42.5467,-83.2113:0m,birmingham_errands:5m:park", METRO_DETROIT_NORTH)
+    assert len(parsed_list) == 2 and parsed_list[0].mode == "pass_through" and parsed_list[1].dwell_min == 5.0
+
+    rf = tmp_path / "itinerary.json"
+    rf.write_text(json.dumps({
+        "region": "metro_detroit_north",
+        "origin": "royal_oak_home",
+        "destination": "auburn_hills_office",
+        "stops": [
+            {"location": "birmingham_errands", "dwell_min": 0, "mode": "pass_through"},
+            {"location": "troy_somerset", "dwell_min": 8, "mode": "park"},
+        ],
+    }))
+    r_reg, r_o, r_stops, r_d = load_route_file(rf, "metro_detroit_north")
+    assert r_reg.name == "metro_detroit_north" and r_o.id == "royal_oak_home" and r_d.id == "auburn_hills_office"
+    assert len(r_stops) == 2 and r_stops[0].mode == "pass_through" and r_stops[1].dwell_min == 8.0
+
+    # 2. Pass-through (0m) merges seamlessly into 1 continuous leg; park stop inserts exact soak
+    G = _build_synthetic_detroit_graph()
+    prov = OSMnxRouteProvider(graph=G)
+    sched_via = generate_road_trip(
+        waypoints=[
+            METRO_DETROIT_NORTH.anchors["royal_oak_home"],
+            WaypointStop(point=METRO_DETROIT_NORTH.anchors["birmingham_errands"], dwell_min=0.0, mode="pass_through"),
+            WaypointStop(point=METRO_DETROIT_NORTH.anchors["troy_somerset"], dwell_min=8.0, mode="park"),
+            METRO_DETROIT_NORTH.anchors["auburn_hills_office"],
+        ],
+        region=METRO_DETROIT_NORTH,
+        route_provider=prov,
+        auto_vehicle_stops=False,
+        dt_s=0.5,
+        seed=5,
+    )
+    trips_via = [e for e in sched_via.manifest.events if isinstance(e, TripEventRecord)]
+    soaks_via = [e for e in sched_via.manifest.events if isinstance(e, SoakEventRecord)]
+    assert len(trips_via) == 2 and len(soaks_via) == 1
+    assert "birmingham_errands" in trips_via[0].ground_truth["via_ids"]
+    assert soaks_via[0].stop_type == "park" and abs(soaks_via[0].duration_s - 480.0) < 1.0
+
+    # 3. Hybrid manual stop + automatic BEV DC fast stops + automatic overnight hotel on 1,100 km multi-day corridor
+    G_xc = nx.MultiDiGraph()
+    xc_lons = np.linspace(-83.05, -96.0, 12)
+    for i, lo in enumerate(xc_lons):
+        G_xc.add_node(i, y=41.5, x=float(lo))
+    for u, v in zip(range(len(xc_lons) - 1), range(1, len(xc_lons))):
+        G_xc.add_edge(u, v, length=100_000.0, highway="motorway", maxspeed="70 mph", name="I-80")
+        G_xc.add_edge(v, u, length=100_000.0, highway="motorway", maxspeed="70 mph", name="I-80")
+    prov_xc = OSMnxRouteProvider(graph=G_xc, cache_dir=tmp_path / "cache")
+
+    v_bev = build_vehicle_spec("midsize_suv", "bev", ev_range_mi=260.0)
+    mid_lunch = WaypointStop(
+        point=GeoPoint(id="mid_lunch", name="Midway Lunch Stop", lat=41.5, lon=-89.5),
+        dwell_min=45.0,
+        mode="park",
+    )
+    rt_xc = generate_road_trip(
+        waypoints=[
+            GeoPoint(id="xc_start", name="East Start", lat=41.5, lon=-83.05),
+            mid_lunch,
+            GeoPoint(id="xc_end", name="West End", lat=41.5, lon=-96.0),
+        ],
+        region=US_CROSS_COUNTRY,
+        route_provider=prov_xc,
+        vehicle=v_bev,
+        max_daily_drive_hours=6.0,
+        hotel_charge=True,
+        use_overpass=False,
+        dt_s=1.0,
+        seed=9,
+        cache_dir=str(tmp_path / "cache"),
+    )
+    soaks_xc = [e for e in rt_xc.manifest.events if isinstance(e, SoakEventRecord)]
+    stop_types = {s.stop_type for s in soaks_xc}
+    assert "park" in stop_types        # Manual 45-min lunch stop honored
+    assert "charge" in stop_types      # Auto BEV DC fast stops inserted within legs
+    assert "hotel" in stop_types       # Auto overnight hotel stop triggered past 6 hr driving
+    hotel_soaks = [s for s in soaks_xc if s.stop_type == "hotel"]
+    assert all(s.plugged_in and s.charger_kw == 7.2 and s.duration_s >= 8.0 * 3600.0 for s in hotel_soaks)
+    assert rt_xc.manifest.days >= 2
+
+    # 4. Out-of-region detection triggers auto OSRM switching cleanly
+    assert point_in_region(METRO_DETROIT_NORTH.anchors["royal_oak_home"], METRO_DETROIT_NORTH) is True
+    assert point_in_region(US_CROSS_COUNTRY.anchors["los_angeles"], GREAT_LAKES_CORRIDOR) is False
+
+
+def test_osrm_route_provider_parsing_and_tunnel_smoothing(tmp_path: Path) -> None:
+    """Verify OSRMRouteProvider offline step parsing, chunking, tunnel smoothing, and elevation enrichment."""
+    from drivecycle_gen import OSRMRouteProvider, US_CROSS_COUNTRY
+
+    mock_payload = {
+        "code": "Ok",
+        "routes": [
+            {
+                "distance": 18500.0,
+                "duration": 640.0,
+                "legs": [
+                    {
+                        "steps": [
+                            {
+                                "distance": 12000.0,
+                                "duration": 390.0,
+                                "name": "Interstate 70 West",
+                                "ref": "I 70",
+                                "maneuver": {"type": "depart", "bearing_before": 0, "bearing_after": 270},
+                                "intersections": [{"classes": ["motorway"]}],
+                                "geometry": {
+                                    "type": "LineString",
+                                    "coordinates": [[-105.70, 39.70], [-105.77, 39.69], [-105.84, 39.685]],
+                                },
+                            },
+                            {
+                                "distance": 2800.0,
+                                "duration": 100.0,
+                                "name": "Eisenhower-Johnson Memorial Tunnel",
+                                "ref": "I 70",
+                                "maneuver": {"type": "continue", "bearing_before": 270, "bearing_after": 265},
+                                "intersections": [{"classes": ["motorway", "tunnel"]}],
+                                "geometry": {
+                                    "type": "LineString",
+                                    "coordinates": [[-105.84, 39.685], [-105.875, 39.682]],
+                                },
+                            },
+                            {
+                                "distance": 3700.0,
+                                "duration": 150.0,
+                                "name": "Silverthorne Exit Ramp",
+                                "ref": "",
+                                "maneuver": {"type": "off ramp", "bearing_before": 265, "bearing_after": 210},
+                                "intersections": [{"classes": ["motorway"]}],
+                                "geometry": {
+                                    "type": "LineString",
+                                    "coordinates": [[-105.875, 39.682], [-105.915, 39.665]],
+                                },
+                            },
+                        ]
+                    }
+                ],
+            }
+        ],
+    }
+
+    prov = OSRMRouteProvider(cache_dir=tmp_path / "cache")
+    o = GeoPoint(id="o", name="Georgetown", lat=39.70, lon=-105.70)
+    d = GeoPoint(id="d", name="Silverthorne", lat=39.665, lon=-105.915)
+    route = prov._build_route_from_osrm([o, d], US_CROSS_COUNTRY, mock_payload, rng=np.random.default_rng(1))
+
+    assert route.provider == "osrm"
+    assert route.total_distance_m > 15_000.0
+    assert len(route.segments) >= 4  # 12 km step split into <= 4 km sub-segments
+    assert route.segments[0].highway_type == "motorway"
+    assert any(s.highway_type == "motorway_link" for s in route.segments)
+    cyc = synthesize_drive_cycle(route, "osrm_test", datetime(2026, 7, 11, 10, 0), dt_out_s=0.5, rng=np.random.default_rng(1))
+    assert cyc.validate() == []

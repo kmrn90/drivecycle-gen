@@ -10,9 +10,9 @@ import numpy as np
 
 from drivecycle_gen.elevation import MetroDetroitTerrainProvider, OpenTopoDataProvider
 from drivecycle_gen.kinematics import synthesize_drive_cycle
-from drivecycle_gen.models import ScheduleManifest, TripEventRecord
+from drivecycle_gen.models import ScheduleManifest, TripEventRecord, WaypointStop
 from drivecycle_gen.regions import get_region
-from drivecycle_gen.routing import OSMnxRouteProvider
+from drivecycle_gen.routing import OSMnxRouteProvider, OSRMRouteProvider
 from drivecycle_gen.scheduler import GeneratedSchedule, generate_fleet, generate_road_trip
 from drivecycle_gen.vehicle import build_vehicle_spec
 from drivecycle_gen.weather import get_temperature_model
@@ -143,17 +143,35 @@ def _run_roadtrip_demo(
     vehicle_segment: str = "midsize_suv",
     vehicle_type: str = "bev",
     ev_range_mi: float | None = None,
+    use_osrm: bool = False,
+    dt_s: float = 0.2,
     cache_dir: str,
 ) -> dict:
     region = get_region(region_name)
-    waypoints = [region.anchors[origin_id], *(region.anchors[s] for s in stop_ids), region.anchors[dest_id]]
+    waypoints: list = [region.anchors[origin_id]]
+    for s in stop_ids:
+        if isinstance(s, dict):
+            waypoints.append(
+                WaypointStop(
+                    point=region.anchors[s["location"]],
+                    dwell_min=s.get("dwell_min"),
+                    mode=s.get("mode", "auto"),
+                )
+            )
+        else:
+            waypoints.append(region.anchors[s])
+    waypoints.append(region.anchors[dest_id])
     vspec = build_vehicle_spec(
         segment=vehicle_segment,  # type: ignore[arg-type]
         vehicle_type=vehicle_type,  # type: ignore[arg-type]
         ev_range_mi=ev_range_mi,
     )
-    elev = OpenTopoDataProvider(cache_dir=cache_dir) if region_name != "metro_detroit_north" else MetroDetroitTerrainProvider()
-    prov = OSMnxRouteProvider(cache_dir=cache_dir, elevation_provider=elev)
+    elev = OpenTopoDataProvider(cache_dir=cache_dir) if (region_name != "metro_detroit_north" or use_osrm) else MetroDetroitTerrainProvider()
+    prov = (
+        OSRMRouteProvider(cache_dir=cache_dir, elevation_provider=elev)
+        if (use_osrm or region_name == "us_cross_country")
+        else OSMnxRouteProvider(cache_dir=cache_dir, elevation_provider=elev)
+    )
     sched = generate_road_trip(
         waypoints=waypoints,
         region=region,
@@ -170,13 +188,17 @@ def _run_roadtrip_demo(
         auto_stop_interval_km=auto_stops_km,
         snap_stops=snap_stops,
         use_overpass=False,
-        dt_s=0.2,
+        dt_s=dt_s,
         seed=42,
         cache_dir=cache_dir,
     )
+    stop_tokens = [
+        (f"{s['location']}:{int(s['dwell_min'])}m:{s.get('mode', 'auto')}" if isinstance(s, dict) else s)
+        for s in stop_ids
+    ]
     cmd = (
         f"drivecycle-gen road-trip --region {region_name} --from {origin_id} --to {dest_id} "
-        + (f"--stops {','.join(stop_ids)} " if stop_ids else "")
+        + (f"--stops \"{';'.join(stop_tokens)}\" " if stop_tokens else "")
         + (f"--auto-stops-km {auto_stops_km:.0f} " if auto_stops_km else "")
         + ("--snap-stops " if snap_stops and stop_ids else "")
         + f"--segment {vehicle_segment} --vehicle-type {vehicle_type} "
@@ -320,6 +342,30 @@ def main() -> None:
             vehicle_segment="midsize_suv",
             vehicle_type="bev",
             ev_range_mi=250.0,
+            cache_dir=cache_dir,
+        ),
+        _run_roadtrip_demo(
+            preset_id="detroit_la_cross_country",
+            title="Detroit → Denver → LA · Cross-Country Multi-Day BEV (OSRM)",
+            region_name="us_cross_country",
+            origin_id="downtown_detroit",
+            dest_id="los_angeles",
+            stop_ids=[{"location": "denver_downtown", "dwell_min": 600, "mode": "hotel"}],
+            dt_str="2026-07-11T08:00",
+            style="moderate",
+            condition="dry",
+            weather="climatology",
+            load_factor=1.0,
+            plug=True,
+            refuel=False,
+            stop_min=22.0,
+            auto_stops_km=None,
+            snap_stops=True,
+            vehicle_segment="midsize_suv",
+            vehicle_type="bev",
+            ev_range_mi=290.0,
+            use_osrm=True,
+            dt_s=0.5,
             cache_dir=cache_dir,
         ),
         _run_trip_demo(

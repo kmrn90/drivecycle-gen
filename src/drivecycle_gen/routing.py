@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import heapq
+import json
 import math
 import re
 from abc import ABC, abstractmethod
@@ -12,6 +13,7 @@ from typing import Any
 
 import networkx as nx
 import numpy as np
+import requests
 
 from drivecycle_gen.elevation import (
     ElevationProvider,
@@ -212,6 +214,36 @@ class RouteProvider(ABC):
         rng: np.random.Generator | None = None,
     ) -> Route:
         """Compute a routed path between two geographic anchor points."""
+
+    def route_through(
+        self,
+        waypoints: list[GeoPoint],
+        region: RegionSpec,
+        weight: str = "travel_time",
+        rng: np.random.Generator | None = None,
+    ) -> Route:
+        """Compute a single continuous Route passing through an ordered sequence of waypoints."""
+        if len(waypoints) < 2:
+            raise ValueError("route_through requires at least 2 waypoints")
+        if len(waypoints) == 2:
+            return self.route(waypoints[0], waypoints[1], region, weight=weight, rng=rng)
+        all_segs: list[RouteSegment] = []
+        total_dist = 0.0
+        est_dur = 0.0
+        for a, b in zip(waypoints[:-1], waypoints[1:]):
+            sub = self.route(a, b, region, weight=weight, rng=rng)
+            all_segs.extend(sub.segments)
+            total_dist += sub.total_distance_m
+            est_dur += sub.estimated_duration_s
+        return Route(
+            origin_id=waypoints[0].id,
+            destination_id=waypoints[-1].id,
+            region=region.name,
+            provider=self.provider_name,
+            total_distance_m=round(total_dist, 2),
+            estimated_duration_s=round(est_dur, 2),
+            segments=all_segs,
+        )
 
 
 class OSMnxRouteProvider(RouteProvider):
@@ -623,6 +655,300 @@ class OSMnxRouteProvider(RouteProvider):
             estimated_duration_s=round(est_time, 2),
             segments=segments,
         )
+        if cache_key is not None:
+            self._route_cache[cache_key] = route
+        return route
+
+
+def _infer_osrm_highway_type(classes: set[str], ref: str, maneuver_type: str, avg_speed_mps: float) -> str:
+    """Infer OSM-equivalent road class from OSRM step classes, route ref, and free-flow speed."""
+    ref_u = (ref or "").upper()
+    is_ramp = maneuver_type in ("on ramp", "off ramp", "fork", "merge")
+    if "motorway" in classes or re.search(r"\bI[-\s]?\d+", ref_u):
+        return "motorway_link" if is_ramp else "motorway"
+    if re.search(r"\bUS[-\s]?\d+", ref_u) or avg_speed_mps >= 23.5:
+        return "trunk_link" if is_ramp else "trunk"
+    if avg_speed_mps >= 16.5:
+        return "primary"
+    if avg_speed_mps >= 12.0:
+        return "secondary"
+    if avg_speed_mps >= 9.0:
+        return "tertiary"
+    return "residential"
+
+
+def _infer_osrm_speed_limit_mps(hw: str, avg_speed_mps: float) -> float:
+    """Map OSRM observed free-flow step speed into a realistic posted speed limit (m/s)."""
+    bounds: dict[str, tuple[float, float]] = {
+        "motorway": (29.058, 35.763),       # 65 - 80 mph (OSRM durations run ~5-10% below posted limits)
+        "motorway_link": (17.882, 24.587),  # 40 - 55 mph
+        "trunk": (22.352, 29.058),          # 50 - 65 mph
+        "trunk_link": (15.646, 22.352),     # 35 - 50 mph
+        "primary": (15.646, 24.587),        # 35 - 55 mph
+        "secondary": (13.411, 20.117),      # 30 - 45 mph
+        "tertiary": (11.176, 17.882),       # 25 - 40 mph
+        "residential": (11.176, 15.646),    # 25 - 35 mph
+    }
+    lo, hi = bounds.get(hw, (11.176, 24.587))
+    if avg_speed_mps <= 1.0:
+        return DEFAULT_SPEED_MPH.get(hw, 35.0) * MPH_TO_MPS
+    # Account for OSRM's slightly conservative link speeds on interstates and round to nearest 5 mph
+    adj_mps = avg_speed_mps * (1.12 if hw == "motorway" else 1.05)
+    mph = float(np.clip(adj_mps, lo, hi)) / MPH_TO_MPS
+    rounded_mph = max(15.0, round(mph / 5.0) * 5.0)
+    return rounded_mph * MPH_TO_MPS
+
+
+def _split_polyline_chunks(
+    latlon: list[tuple[float, float]],
+    max_chunk_m: float = 4000.0,
+) -> list[tuple[list[tuple[float, float]], float]]:
+    """Split a long road polyline into ~max_chunk_m sub-polylines for crisp elevation/traffic granularity."""
+    if len(latlon) < 2:
+        return []
+    chunks: list[tuple[list[tuple[float, float]], float]] = []
+    cur_pts: list[tuple[float, float]] = [latlon[0]]
+    cur_len = 0.0
+    for pt in latlon[1:]:
+        d = _haversine_m(cur_pts[-1][0], cur_pts[-1][1], pt[0], pt[1])
+        cur_pts.append(pt)
+        cur_len += d
+        if cur_len >= max_chunk_m:
+            chunks.append((cur_pts, max(cur_len, 1.0)))
+            cur_pts = [pt]
+            cur_len = 0.0
+    if len(cur_pts) >= 2 and cur_len >= 1.0:
+        chunks.append((cur_pts, cur_len))
+    elif not chunks and len(latlon) >= 2:
+        d = max(1.0, _haversine_m(latlon[0][0], latlon[0][1], latlon[-1][0], latlon[-1][1]))
+        chunks.append((latlon, d))
+    return chunks
+
+
+class OSRMRouteProvider(RouteProvider):
+    """Lightweight cached OSRM routing engine for arbitrary cross-country & global routes.
+
+    Fetches real turn-by-turn OpenStreetMap road geometry, road classes, and speeds via
+    OSRM's HTTP API (defaulting to the open-source `router.project-osrm.org` service) with
+    persistent local JSON caching under `<cache_dir>/osrm/`, then enriches elevation/grade
+    with `OpenTopoDataProvider` (USGS 3DEP / SRTM) and stochastic signal/turn penalties.
+    """
+
+    provider_name: str = "osrm"
+
+    def __init__(
+        self,
+        cache_dir: Path | str = "cache",
+        elevation_provider: ElevationProvider | None = None,
+        base_url: str = "https://router.project-osrm.org",
+        timeout_s: float = 25.0,
+        cost_config: RoutingCostConfig | None = None,
+    ) -> None:
+        self.cache_dir = Path(cache_dir) / "osrm"
+        self.cache_dir.mkdir(parents=True, exist_ok=True)
+        self.elevation_provider = elevation_provider or MetroDetroitTerrainProvider()
+        self.base_url = base_url.rstrip("/")
+        self.timeout_s = timeout_s
+        self.cost_config = cost_config or RoutingCostConfig()
+        self._route_cache: dict[tuple[str, ...], Route] = {}
+
+    def _fetch_osrm_json(self, waypoints: list[GeoPoint]) -> dict[str, Any]:
+        coord_str = ";".join(f"{p.lon:.5f},{p.lat:.5f}" for p in waypoints)
+        key = hashlib.sha256(f"{self.base_url}|{coord_str}".encode()).hexdigest()[:20]
+        cache_file = self.cache_dir / f"osrm_{key}.json"
+        if cache_file.exists():
+            return json.loads(cache_file.read_text())
+
+        url = f"{self.base_url}/route/v1/driving/{coord_str}"
+        params = {
+            "overview": "full",
+            "geometries": "geojson",
+            "steps": "true",
+            "annotations": "false",
+        }
+        resp = requests.get(url, params=params, timeout=self.timeout_s)
+        resp.raise_for_status()
+        payload = resp.json()
+        if payload.get("code") != "Ok" or not payload.get("routes"):
+            raise RuntimeError(f"OSRM routing failed ({payload.get('code')}): {payload.get('message', 'no route')}")
+        cache_file.write_text(json.dumps(payload))
+        return payload
+
+    def _build_route_from_osrm(
+        self,
+        waypoints: list[GeoPoint],
+        region: RegionSpec,
+        payload: dict[str, Any],
+        rng: np.random.Generator | None = None,
+    ) -> Route:
+        osrm_route = payload["routes"][0]
+        raw_steps: list[dict[str, Any]] = []
+        for leg in osrm_route.get("legs", []):
+            raw_steps.extend(leg.get("steps", []))
+
+        # Flatten OSRM steps into ~4 km max sub-segments with exact geometry, road class, and maneuvers
+        sub_records: list[dict[str, Any]] = []
+        for s_idx, step in enumerate(raw_steps):
+            geom_coords = (step.get("geometry") or {}).get("coordinates") or []
+            if len(geom_coords) < 2:
+                continue
+            latlon = [(round(float(c[1]), 6), round(float(c[0]), 6)) for c in geom_coords]
+            step_dist = float(step.get("distance", 0.0))
+            step_dur = float(step.get("duration", 0.0))
+            if step_dist < 1.0:
+                continue
+
+            maneuver = step.get("maneuver") or {}
+            man_type = str(maneuver.get("type", ""))
+            classes: set[str] = set()
+            for inter in step.get("intersections") or []:
+                for cls in inter.get("classes") or []:
+                    classes.add(str(cls))
+            ref = str(step.get("ref") or "")
+            name = str(step.get("name") or ref or "")
+            avg_spd = step_dist / max(step_dur, 1.0)
+            hw = _infer_osrm_highway_type(classes, ref, man_type, avg_spd)
+            spd_limit = _infer_osrm_speed_limit_mps(hw, avg_spd)
+            is_struct = (
+                "tunnel" in classes
+                or "bridge" in classes
+                or "tunnel" in name.lower()
+                or "bridge" in name.lower()
+            )
+
+            next_step = raw_steps[s_idx + 1] if (s_idx + 1) < len(raw_steps) else None
+            next_man = (next_step.get("maneuver") or {}) if next_step else {}
+            b_before = float(next_man.get("bearing_before", 0.0))
+            b_after = float(next_man.get("bearing_after", b_before))
+            end_signed_turn = _signed_turn_deg(b_before, b_after) if next_step else 0.0
+            end_has_signal = (
+                next_step is not None
+                and hw not in ("motorway", "motorway_link")
+                and (
+                    str(next_man.get("type", "")) in ("turn", "end of road", "continue", "roundabout")
+                    or abs(end_signed_turn) >= 35.0
+                )
+            )
+            end_has_stop = (
+                next_step is not None
+                and hw in ("residential", "tertiary")
+                and abs(end_signed_turn) >= 45.0
+                and not end_has_signal
+            )
+
+            chunks = _split_polyline_chunks(latlon, max_chunk_m=4000.0)
+            for c_i, (c_pts, c_len) in enumerate(chunks):
+                is_last_chunk = c_i == len(chunks) - 1
+                sub_records.append(
+                    {
+                        "pts": c_pts,
+                        "length_m": c_len,
+                        "hw": hw,
+                        "spd": spd_limit,
+                        "name": name,
+                        "is_struct": is_struct,
+                        "has_signal": end_has_signal if is_last_chunk else False,
+                        "has_stop": end_has_stop if is_last_chunk else False,
+                        "signed_turn": end_signed_turn if is_last_chunk else 0.0,
+                    }
+                )
+
+        if not sub_records:
+            raise RuntimeError(f"OSRM returned zero traversable segments between {waypoints[0].id} and {waypoints[-1].id}")
+
+        node_coords: list[tuple[float, float]] = [sub_records[0]["pts"][0]]
+        for rec in sub_records:
+            node_coords.append(rec["pts"][-1])
+        seg_lengths = np.asarray([rec["length_m"] for rec in sub_records], dtype=float)
+        struct_flags = [bool(rec["is_struct"]) for rec in sub_records]
+        hw_types = [str(rec["hw"]) for rec in sub_records]
+
+        raw_elevs = self.elevation_provider.get_elevations(node_coords)
+        smooth_elevs, grades_pct = compute_smoothed_grades(
+            seg_lengths,
+            raw_elevs,
+            structure_flags=struct_flags,
+            highway_types=hw_types,
+        )
+
+        segments: list[RouteSegment] = []
+        total_dist = 0.0
+        est_time = 0.0
+        for i, rec in enumerate(sub_records):
+            pts = rec["pts"]
+            length_m = float(rec["length_m"])
+            spd = float(rec["spd"])
+            hw = str(rec["hw"])
+            signed_turn = float(rec["signed_turn"])
+            next_hw = str(sub_records[i + 1]["hw"]) if (i + 1) < len(sub_records) else hw
+            sig_pen_s, turn_pen_s = _turn_and_signal_penalty_components(
+                signed_turn,
+                bool(rec["has_signal"]),
+                bool(rec["has_stop"]),
+                hw,
+                next_hw,
+                self.cost_config,
+                rng=rng,
+            )
+            total_dist += length_m
+            est_time += (length_m / spd) + sig_pen_s + turn_pen_s
+            segments.append(
+                RouteSegment(
+                    length_m=round(length_m, 2),
+                    speed_limit_mps=spd,
+                    highway_type=hw,
+                    grade_pct=float(grades_pct[i]),
+                    start_elevation_m=float(smooth_elevs[i]),
+                    end_elevation_m=float(smooth_elevs[i + 1]),
+                    has_signal=bool(rec["has_signal"]),
+                    has_stop_sign=bool(rec["has_stop"]),
+                    turn_angle_deg=round(abs(signed_turn), 2),
+                    signed_turn_deg=round(signed_turn, 2),
+                    routing_signal_penalty_s=round(sig_pen_s, 2),
+                    routing_turn_penalty_s=round(turn_pen_s, 2),
+                    road_name=str(rec["name"]),
+                    start_lat=pts[0][0],
+                    start_lon=pts[0][1],
+                    end_lat=pts[-1][0],
+                    end_lon=pts[-1][1],
+                    geometry=pts,
+                )
+            )
+
+        return Route(
+            origin_id=waypoints[0].id,
+            destination_id=waypoints[-1].id,
+            region=region.name,
+            provider=self.provider_name,
+            total_distance_m=round(total_dist, 2),
+            estimated_duration_s=round(est_time, 2),
+            segments=segments,
+        )
+
+    def route(
+        self,
+        origin: GeoPoint,
+        destination: GeoPoint,
+        region: RegionSpec,
+        weight: str = "travel_time",
+        rng: np.random.Generator | None = None,
+    ) -> Route:
+        return self.route_through([origin, destination], region, weight=weight, rng=rng)
+
+    def route_through(
+        self,
+        waypoints: list[GeoPoint],
+        region: RegionSpec,
+        weight: str = "travel_time",
+        rng: np.random.Generator | None = None,
+    ) -> Route:
+        if len(waypoints) < 2:
+            raise ValueError("OSRMRouteProvider.route_through requires at least 2 waypoints")
+        cache_key = (region.name, *(f"{p.lat:.5f},{p.lon:.5f}" for p in waypoints)) if rng is None else None
+        if cache_key is not None and cache_key in self._route_cache:
+            return self._route_cache[cache_key]
+        payload = self._fetch_osrm_json(waypoints)
+        route = self._build_route_from_osrm(waypoints, region, payload, rng=rng)
         if cache_key is not None:
             self._route_cache[cache_key] = route
         return route

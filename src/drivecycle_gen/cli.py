@@ -23,12 +23,14 @@ from drivecycle_gen.models import (
     RegionSpec,
     ScheduleManifest,
     SoakEventRecord,
+    StopMode,
     TripEventRecord,
     VehicleSpec,
+    WaypointStop,
 )
 from drivecycle_gen.personas import PERSONAS
-from drivecycle_gen.regions import REGIONS, get_region
-from drivecycle_gen.routing import OSMnxRouteProvider, RouteProvider
+from drivecycle_gen.regions import REGIONS, get_region, point_in_region
+from drivecycle_gen.routing import OSMnxRouteProvider, OSRMRouteProvider, RouteProvider
 from drivecycle_gen.scheduler import GeneratedFleet, GeneratedSchedule, generate_fleet, generate_road_trip, generate_schedule
 from drivecycle_gen.vehicle import EPA_VEHICLE_SEGMENTS, build_vehicle_spec
 from drivecycle_gen.weather import SEASON_PRESETS, get_temperature_model
@@ -73,10 +75,135 @@ def _build_route_provider(
     cache_dir: str,
     elevation: str,
     region_name: str = "metro_detroit_north",
+    router: str = "auto",
+    waypoints: list[GeoPoint] | None = None,
 ) -> RouteProvider:
-    use_dem = elevation == "opentopodata" or (elevation == "auto" and region_name != "metro_detroit_north")
+    region = get_region(region_name)
+    outside_region = bool(waypoints and any(not point_in_region(pt, region) for pt in waypoints))
+    use_osrm = router == "osrm" or (router == "auto" and (region_name == "us_cross_country" or outside_region))
+    use_dem = elevation == "opentopodata" or (elevation == "auto" and (region_name != "metro_detroit_north" or use_osrm))
     elev = OpenTopoDataProvider(cache_dir=cache_dir) if use_dem else MetroDetroitTerrainProvider()
+    if use_osrm:
+        return OSRMRouteProvider(cache_dir=cache_dir, elevation_provider=elev)
     return OSMnxRouteProvider(cache_dir=cache_dir, elevation_provider=elev)
+
+
+def _parse_dwell_minutes(raw: str) -> float:
+    s = raw.strip().lower()
+    if s.endswith("h") or s.endswith("hr") or s.endswith("hrs"):
+        num = s.rstrip("hrs").strip()
+        return float(num) * 60.0
+    if s.endswith("m") or s.endswith("min"):
+        num = s.rstrip("min").strip()
+        return float(num)
+    return float(s)
+
+
+_STOP_MODE_ALIASES: dict[str, StopMode] = {
+    "auto": "auto",
+    "via": "pass_through",
+    "pass": "pass_through",
+    "pass_through": "pass_through",
+    "passthrough": "pass_through",
+    "park": "park",
+    "errand": "park",
+    "charge": "charge",
+    "ev": "charge",
+    "refuel": "refuel",
+    "fuel": "refuel",
+    "gas": "refuel",
+    "both": "charge_and_refuel",
+    "charge_and_refuel": "charge_and_refuel",
+    "hotel": "hotel",
+    "overnight": "hotel",
+}
+
+
+def parse_stop_spec(spec: str, region: RegionSpec, role: str = "stop") -> WaypointStop:
+    """Parse 'location[:dwell[:mode]]' into a WaypointStop.
+
+    Examples:
+    - 'birmingham_errands' -> auto mode, default dwell
+    - 'birmingham_errands:5m' -> 5 min dwell, auto/park mode
+    - '42.54,-83.21:0m' -> seamless pass-through (via) waypoint
+    - 'denver_downtown:600m:hotel' or 'omaha:9h:hotel' -> overnight hotel stop
+    - 'frisco_charge:25m:charge' -> 25 min charging stop
+    """
+    parts = [p.strip() for p in spec.split(":")]
+    pt = parse_location(parts[0], region, role)
+    dwell_min: float | None = None
+    mode: StopMode = "auto"
+
+    if len(parts) >= 2 and parts[1]:
+        # Allow either ':5m' or ':hotel' when dwell is omitted
+        if parts[1].lower() in _STOP_MODE_ALIASES:
+            mode = _STOP_MODE_ALIASES[parts[1].lower()]
+        else:
+            dwell_min = _parse_dwell_minutes(parts[1])
+    if len(parts) >= 3 and parts[2]:
+        m_key = parts[2].lower()
+        if m_key not in _STOP_MODE_ALIASES:
+            raise ValueError(f"Unknown stop mode {parts[2]!r} in {spec!r}. Valid: {sorted(set(_STOP_MODE_ALIASES.values()))}")
+        mode = _STOP_MODE_ALIASES[m_key]
+
+    if dwell_min is not None and dwell_min <= 0.0:
+        mode = "pass_through"
+        dwell_min = 0.0
+    elif mode == "pass_through":
+        dwell_min = 0.0
+
+    return WaypointStop(point=pt, dwell_min=dwell_min, mode=mode)
+
+
+def parse_stops_list(raw_stops: str, region: RegionSpec) -> list[WaypointStop]:
+    """Parse a ';', '|', or ','-delimited string of stop specs (preserving 'lat,lon' pairs)."""
+    raw = raw_stops.strip()
+    if not raw:
+        return []
+    if ";" in raw:
+        tokens = [t.strip() for t in raw.split(";") if t.strip()]
+    elif "|" in raw:
+        tokens = [t.strip() for t in raw.split("|") if t.strip()]
+    else:
+        # Comma-split while re-joining numeric 'lat,lon' pairs
+        pieces = [t.strip() for t in raw.split(",") if t.strip()]
+        tokens = []
+        i = 0
+        while i < len(pieces):
+            tok = pieces[i]
+            try:
+                float(tok)
+                if i + 1 < len(pieces):
+                    tokens.append(f"{tok},{pieces[i + 1]}")
+                    i += 2
+                    continue
+            except ValueError:
+                pass
+            tokens.append(tok)
+            i += 1
+    return [parse_stop_spec(tok, region, role=f"stop{idx + 1}") for idx, tok in enumerate(tokens)]
+
+
+def load_route_file(path: str | Path, default_region: str) -> tuple[RegionSpec, GeoPoint, list[WaypointStop], GeoPoint]:
+    """Load a multi-stop itinerary JSON file."""
+    data = json.loads(Path(path).read_text())
+    region = get_region(str(data.get("region", default_region)))
+    orig = parse_location(str(data["origin"]), region, "from")
+    dest = parse_location(str(data["destination"]), region, "to")
+    stops: list[WaypointStop] = []
+    for idx, item in enumerate(data.get("stops") or []):
+        if isinstance(item, str):
+            stops.append(parse_stop_spec(item, region, role=f"stop{idx + 1}"))
+        elif isinstance(item, dict):
+            pt = parse_location(str(item["location"]), region, f"stop{idx + 1}")
+            mode_raw = str(item.get("mode", "auto")).lower()
+            mode: StopMode = _STOP_MODE_ALIASES.get(mode_raw, "auto")
+            dwell = float(item["dwell_min"]) if item.get("dwell_min") is not None else None
+            if mode == "pass_through" or (dwell is not None and dwell <= 0.0):
+                mode, dwell = "pass_through", 0.0
+            chg = float(item["charger_kw"]) if item.get("charger_kw") is not None else None
+            stops.append(WaypointStop(point=pt, dwell_min=dwell, mode=mode, charger_kw=chg))
+    return region, orig, stops, dest
 
 
 def parse_location(spec: str, region: RegionSpec, role: str) -> GeoPoint:
@@ -117,9 +244,12 @@ def _build_parser() -> argparse.ArgumentParser:
     fm.add_argument("--cache-dir", default="cache", help="Local cache directory.")
     fm.add_argument("--force", action="store_true", help="Re-download even if cached.")
 
-    tr = sub.add_parser("trip", help="Generate a single point-to-point drive cycle for a specific date and time.")
-    tr.add_argument("--from", dest="origin", required=True, help="Start anchor ID or 'lat,lon'.")
-    tr.add_argument("--to", dest="destination", required=True, help="End anchor ID or 'lat,lon'.")
+    tr = sub.add_parser("trip", help="Generate a point-to-point or multi-stop drive cycle for a specific date and time.")
+    tr.add_argument("--from", dest="origin", default=None, help="Start anchor ID or 'lat,lon' (required unless --route-file is set).")
+    tr.add_argument("--to", dest="destination", default=None, help="End anchor ID or 'lat,lon' (required unless --route-file is set).")
+    tr.add_argument("--stops", default="", help="Optional intermediate stops 'loc[:dwell[:mode]]' (e.g. 'birmingham_errands:5m,42.56,-83.18:0m'). Use 0m for pass-through via-points.")
+    tr.add_argument("--route-file", default=None, help="Optional JSON itinerary file specifying region, origin, stops, and destination.")
+    tr.add_argument("--router", default="auto", choices=["auto", "osmnx", "osrm"], help="Routing engine ('auto' switches to cached OSRM for cross-country or out-of-region coords).")
     tr.add_argument("--datetime", dest="start_dt", default="2026-04-06T07:45", help="Departure ISO datetime (YYYY-MM-DDTHH:MM).")
     tr.add_argument("--region", default="metro_detroit_north", help="Region name.")
     tr.add_argument("--style", default="moderate", choices=STYLE_CHOICES, help="Driver style or 'sample' (25/55/20% mix).")
@@ -137,13 +267,18 @@ def _build_parser() -> argparse.ArgumentParser:
     tr.add_argument("--map", dest="make_map", action="store_true", help="Also generate offline map_view.html.")
     _add_vehicle_args(tr, default_vtype="bev")
 
-    rt = sub.add_parser("road-trip", help="Generate a multi-leg interstate road trip with real-world station stops.")
-    rt.add_argument("--from", dest="origin", required=True, help="Start anchor ID or 'lat,lon'.")
-    rt.add_argument("--to", dest="destination", required=True, help="End anchor ID or 'lat,lon'.")
-    rt.add_argument("--stops", default="", help="Optional comma-separated intermediate waypoint anchor IDs or 'lat,lon'.")
-    rt.add_argument("--stop-min", type=float, default=25.0, help="Mean dwell duration at each intermediate stop (minutes).")
+    rt = sub.add_parser("road-trip", help="Generate a multi-stop interstate or cross-country road trip with real-world station & overnight hotel stops.")
+    rt.add_argument("--from", dest="origin", default=None, help="Start anchor ID or 'lat,lon' (required unless --route-file is set).")
+    rt.add_argument("--to", dest="destination", default=None, help="End anchor ID or 'lat,lon' (required unless --route-file is set).")
+    rt.add_argument("--stops", default="", help="Optional intermediate stops 'loc[:dwell[:mode]]' (e.g. 'chicago_loop:45m:park;denver_downtown:600m:hotel;39.63,-106.07:0m').")
+    rt.add_argument("--route-file", default=None, help="Optional JSON itinerary file specifying region, origin, stops, and destination.")
+    rt.add_argument("--router", default="auto", choices=["auto", "osmnx", "osrm"], help="Routing engine ('auto' switches to cached OSRM for us_cross_country or out-of-region coords).")
+    rt.add_argument("--stop-min", type=float, default=25.0, help="Default mean dwell duration at intermediate stops without explicit dwell (minutes).")
     rt.add_argument("--no-plug", action="store_true", help="Do not plug in at intermediate stops.")
     rt.add_argument("--refuel-stops", action="store_true", help="Mark intermediate stops as refueling stops.")
+    rt.add_argument("--no-auto-stops", action="store_true", help="Disable automatic range-based charging/refueling stop insertion between manual stops.")
+    rt.add_argument("--max-drive-hours", type=float, default=None, help="Max daily driving hours before automatic overnight hotel stop (default: 9.5 on us_cross_country; 0 disables).")
+    rt.add_argument("--no-hotel-charge", action="store_true", help="Disable overnight Level 2 hotel charging for BEV/PHEV.")
     rt.add_argument("--auto-stops-km", type=float, default=None, help="Automatically discover real-world charging/refueling stations every N km along the corridor.")
     rt.add_argument("--snap-stops", action="store_true", help="Snap intermediate waypoints to nearest real-world charging/refueling station.")
     rt.add_argument("--no-overpass", action="store_true", help="Use offline curated station catalog instead of querying OSM Overpass.")
@@ -254,11 +389,85 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     if args.cmd == "trip":
-        region = get_region(args.region)
-        orig_pt = parse_location(args.origin, region, "from")
-        dest_pt = parse_location(args.destination, region, "to")
+        if args.route_file:
+            region, orig_pt, parsed_stops, dest_pt = load_route_file(args.route_file, args.region)
+        else:
+            if not args.origin or not args.destination:
+                raise SystemExit("trip requires --from and --to (or --route-file)")
+            region = get_region(args.region)
+            orig_pt = parse_location(args.origin, region, "from")
+            dest_pt = parse_location(args.destination, region, "to")
+            parsed_stops = parse_stops_list(args.stops, region)
+
+        all_geo_pts = [orig_pt, *(s.point for s in parsed_stops), dest_pt]
         depart_dt = datetime.fromisoformat(args.start_dt)
         rng = np.random.default_rng(args.seed)
+        vspec = _vehicle_from_args(args, always_build=True)
+        provider = _build_route_provider(
+            cache_dir=args.cache_dir,
+            elevation=args.elevation,
+            region_name=region.name,
+            router=args.router,
+            waypoints=all_geo_pts,
+        )
+
+        # If any intermediate stop has dwell > 0 (or non-pass_through mode), run multi-stop trip scheduler
+        has_dwell_stops = any(
+            s.mode != "pass_through" and (s.dwell_min is None or s.dwell_min > 0.0)
+            for s in parsed_stops
+        )
+        if has_dwell_stops:
+            # Default unspecified stop modes on single errands trips to 'park' (5 min if dwell omitted)
+            trip_stops = [
+                s.model_copy(
+                    update={
+                        "mode": ("park" if s.mode == "auto" else s.mode),
+                        "dwell_min": (5.0 if (s.dwell_min is None and s.mode in ("auto", "park")) else s.dwell_min),
+                    }
+                )
+                for s in parsed_stops
+            ]
+            generated = generate_road_trip(
+                waypoints=[orig_pt, *trip_stops, dest_pt],
+                region=region,
+                route_provider=provider,
+                start_time=depart_dt,
+                style=args.style,
+                weather=args.weather,
+                weather_condition=args.condition,
+                stop_dwell_min=5.0,
+                plug_at_stops=False,
+                refuel_at_stops=False,
+                grade_load_factor=args.load_factor,
+                vehicle=vspec,
+                auto_vehicle_stops=False,
+                max_daily_drive_hours=0.0,
+                use_overpass=False,
+                dt_s=args.dt,
+                grade_unit=args.grade_unit,
+                seed=args.seed,
+                cache_dir=args.cache_dir,
+            )
+            formats = tuple(f.strip() for f in args.formats.split(",") if f.strip())
+            manifest_path = export_schedule(
+                generated,
+                args.out,
+                formats=formats,
+                export_stitched=not args.no_stitched,
+                soak_dt_s=args.soak_dt,
+            )
+            trips = [e for e in generated.manifest.events if isinstance(e, TripEventRecord)]
+            soaks = [e for e in generated.manifest.events if isinstance(e, SoakEventRecord)]
+            print(
+                f"Generated multi-stop trip ({' -> '.join(generated.manifest.ground_truth['waypoints'])}) via {provider.provider_name} | "
+                f"{len(trips)} legs ({sum(t.distance_km for t in trips):.1f} km) + {len(soaks)} stops"
+            )
+            print(f"Manifest written to {manifest_path}")
+            if args.make_map:
+                map_prov = provider if isinstance(provider, OSMnxRouteProvider) else None
+                map_path = write_map_viewer(args.out, Path(args.out) / "map_view.html", cache_dir=args.cache_dir, provider=map_prov)
+                print(f"Map viewer written to {map_path}")
+            return 0
 
         style_obj = sample_driver_style(rng) if args.style == "sample" else get_driving_style(args.style)
         temp_model = get_temperature_model(
@@ -269,13 +478,7 @@ def main(argv: list[str] | None = None) -> int:
             lon=0.5 * (orig_pt.lon + dest_pt.lon),
             cache_dir=args.cache_dir,
         )
-        provider = _build_route_provider(
-            cache_dir=args.cache_dir,
-            elevation=args.elevation,
-            region_name=region.name,
-        )
-        route = provider.route(orig_pt, dest_pt, region, rng=rng)
-        vspec = _vehicle_from_args(args, always_build=True)
+        route = provider.route_through(all_geo_pts, region, rng=rng)
         trip_id = f"trip_{depart_dt.strftime('%Y%m%d_%H%M')}"
         cycle = synthesize_drive_cycle(
             route=route,
@@ -418,20 +621,25 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     if args.cmd == "road-trip":
-        region = get_region(args.region)
-        waypoints = [parse_location(args.origin, region, "from")]
-        if args.stops.strip():
-            # Allow ';' or '|' when passing lat,lon stops, or ',' when passing anchor IDs
-            raw_stops = args.stops.strip()
-            sep = ";" if ";" in raw_stops else ("|" if "|" in raw_stops else ",")
-            for tok in [t.strip() for t in raw_stops.split(sep) if t.strip()]:
-                waypoints.append(parse_location(tok, region, "stop"))
-        waypoints.append(parse_location(args.destination, region, "to"))
+        if args.route_file:
+            region, orig_pt, parsed_stops, dest_pt = load_route_file(args.route_file, args.region)
+        else:
+            if not args.origin or not args.destination:
+                raise SystemExit("road-trip requires --from and --to (or --route-file)")
+            region = get_region(args.region)
+            orig_pt = parse_location(args.origin, region, "from")
+            dest_pt = parse_location(args.destination, region, "to")
+            parsed_stops = parse_stops_list(args.stops, region)
+
+        waypoints: list[GeoPoint | WaypointStop] = [orig_pt, *parsed_stops, dest_pt]
+        geo_pts = [orig_pt, *(s.point for s in parsed_stops), dest_pt]
 
         provider = _build_route_provider(
             cache_dir=args.cache_dir,
             elevation=args.elevation,
             region_name=region.name,
+            router=args.router,
+            waypoints=geo_pts,
         )
         depart_dt = datetime.fromisoformat(args.start_dt)
         vspec = _vehicle_from_args(args, always_build=False)
@@ -448,7 +656,10 @@ def main(argv: list[str] | None = None) -> int:
             refuel_at_stops=args.refuel_stops,
             grade_load_factor=args.load_factor,
             vehicle=vspec,
+            auto_vehicle_stops=(False if args.no_auto_stops else None),
             auto_stop_interval_km=args.auto_stops_km,
+            max_daily_drive_hours=args.max_drive_hours,
+            hotel_charge=not args.no_hotel_charge,
             snap_stops=args.snap_stops,
             use_overpass=not args.no_overpass,
             dt_s=args.dt,

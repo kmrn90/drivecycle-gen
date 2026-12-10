@@ -28,16 +28,26 @@ from drivecycle_gen.models import (
     ScheduleManifest,
     SoakEventRecord,
     StationRecord,
+    StopMode,
     TrafficProfile,
     TripEventRecord,
     VehicleSegment,
     VehicleSpec,
     VehicleType,
+    WaypointStop,
     WeatherCondition,
 )
 from drivecycle_gen.personas import PERSONAS, PersonaSpec, get_persona
-from drivecycle_gen.regions import COLORADO_I70_CORRIDOR, GREAT_LAKES_CORRIDOR, METRO_DETROIT_NORTH, REGIONS, get_region
-from drivecycle_gen.routing import OSMnxRouteProvider, RouteProvider
+from drivecycle_gen.regions import (
+    COLORADO_I70_CORRIDOR,
+    GREAT_LAKES_CORRIDOR,
+    METRO_DETROIT_NORTH,
+    REGIONS,
+    US_CROSS_COUNTRY,
+    get_region,
+    point_in_region,
+)
+from drivecycle_gen.routing import OSMnxRouteProvider, OSRMRouteProvider, RouteProvider
 from drivecycle_gen.scheduler import GeneratedFleet, GeneratedSchedule, generate_fleet, generate_road_trip, generate_schedule
 from drivecycle_gen.stations import CURATED_STATIONS, StationFinder
 from drivecycle_gen.traffic import (
@@ -83,6 +93,7 @@ __all__ = [
     "REGIONS",
     "SEASON_PRESETS",
     "TRAFFIC_PROFILES",
+    "US_CROSS_COUNTRY",
     "WEATHER_CONDITIONS",
     "BottleneckZone",
     "ClimatologyTemperatureModel",
@@ -93,6 +104,7 @@ __all__ = [
     "GeneratedSchedule",
     "GeoPoint",
     "OSMnxRouteProvider",
+    "OSRMRouteProvider",
     "OpenMeteoTemperatureProvider",
     "PersonaSpec",
     "PlugInCadence",
@@ -105,12 +117,14 @@ __all__ = [
     "SoakEventRecord",
     "StationFinder",
     "StationRecord",
+    "StopMode",
     "TrafficProfile",
     "TripEventRecord",
     "VehicleSegment",
     "VehicleSpec",
     "VehicleType",
     "VirtualLeadVehicle",
+    "WaypointStop",
     "WeatherCondition",
     "apply_vehicle_energy_to_cycle",
     "build_map_viewer_html",
@@ -132,6 +146,7 @@ __all__ = [
     "get_temperature_model",
     "hvac_aux_power_kw",
     "idm_follow_accel",
+    "point_in_region",
     "propulsion_efficiency_vs_speed",
     "resolve_weather_condition",
     "sample_driver_style",

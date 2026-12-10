@@ -21,6 +21,23 @@ class GeoPoint(BaseModel):
     charger_kw: float = 0.0
 
 
+StopMode = Literal["auto", "pass_through", "park", "charge", "refuel", "charge_and_refuel", "hotel"]
+
+
+class WaypointStop(BaseModel):
+    """An intermediate route waypoint with optional per-stop dwell duration and stop mode.
+
+    - `dwell_min == 0.0` (or `mode == "pass_through"`): acts as a seamless via-point merged
+      into a single continuous drive leg with zero parked gap.
+    - `dwell_min > 0.0`: inserts a parked/charging/refueling/hotel soak event between legs.
+    """
+
+    point: GeoPoint
+    dwell_min: float | None = Field(default=None, ge=0.0)
+    mode: StopMode = "auto"
+    charger_kw: float | None = Field(default=None, ge=0.0)
+
+
 class BottleneckZone(BaseModel):
     """A real-world traffic pinch point (interchange, merge, or dense corridor)."""
 
@@ -431,7 +448,7 @@ class SoakEventRecord(BaseModel):
     start_time: datetime
     end_time: datetime
     duration_s: float
-    stop_type: Literal["park", "charge", "refuel", "charge_and_refuel"] = "park"
+    stop_type: Literal["park", "charge", "refuel", "charge_and_refuel", "hotel"] = "park"
     plugged_in: bool
     charger_kw: float
     refueled: bool = False

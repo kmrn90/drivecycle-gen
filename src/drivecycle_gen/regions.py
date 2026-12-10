@@ -533,11 +533,60 @@ COLORADO_I70_CORRIDOR = RegionSpec(
 )
 
 
+US_CROSS_COUNTRY = RegionSpec(
+    name="us_cross_country",
+    display_name="United States Cross-Country Interstates (OSRM + USGS 3DEP/SRTM)",
+    north=49.5,
+    south=24.5,
+    east=-66.5,
+    west=-125.0,
+    default_season="detroit_spring",
+    reference_elevation_m=320.0,
+    bottlenecks=[
+        *GREAT_LAKES_CORRIDOR.bottlenecks,
+        *COLORADO_I70_CORRIDOR.bottlenecks,
+    ],
+    anchors={
+        **GREAT_LAKES_CORRIDOR.anchors,
+        **COLORADO_I70_CORRIDOR.anchors,
+        "new_york": GeoPoint(id="new_york", name="New York City (Manhattan)", lat=40.7580, lon=-73.9855, location_type="highway_dest", charger_kw=250.0),
+        "boston": GeoPoint(id="boston", name="Boston, MA", lat=42.3601, lon=-71.0589, location_type="highway_dest", charger_kw=250.0),
+        "washington_dc": GeoPoint(id="washington_dc", name="Washington, DC", lat=38.9072, lon=-77.0369, location_type="highway_dest", charger_kw=250.0),
+        "atlanta": GeoPoint(id="atlanta", name="Atlanta, GA", lat=33.7490, lon=-84.3880, location_type="highway_dest", charger_kw=250.0),
+        "miami": GeoPoint(id="miami", name="Miami, FL", lat=25.7617, lon=-80.1918, location_type="highway_dest", charger_kw=250.0),
+        "cleveland": GeoPoint(id="cleveland", name="Cleveland, OH (I-90)", lat=41.4993, lon=-81.6944, location_type="highway_dest", charger_kw=250.0),
+        "indianapolis": GeoPoint(id="indianapolis", name="Indianapolis, IN (I-70)", lat=39.7684, lon=-86.1581, location_type="highway_dest", charger_kw=250.0),
+        "st_louis": GeoPoint(id="st_louis", name="St. Louis, MO (I-70)", lat=38.6270, lon=-90.1994, location_type="highway_dest", charger_kw=250.0),
+        "kansas_city": GeoPoint(id="kansas_city", name="Kansas City, MO (I-70)", lat=39.0997, lon=-94.5786, location_type="highway_dest", charger_kw=250.0),
+        "des_moines": GeoPoint(id="des_moines", name="Des Moines, IA (I-80)", lat=41.5868, lon=-93.6250, location_type="highway_dest", charger_kw=250.0),
+        "omaha": GeoPoint(id="omaha", name="Omaha, NE (I-80)", lat=41.2565, lon=-95.9345, location_type="highway_dest", charger_kw=250.0),
+        "minneapolis": GeoPoint(id="minneapolis", name="Minneapolis, MN (I-94)", lat=44.9778, lon=-93.2650, location_type="highway_dest", charger_kw=250.0),
+        "dallas": GeoPoint(id="dallas", name="Dallas, TX", lat=32.7767, lon=-96.7970, location_type="highway_dest", charger_kw=250.0),
+        "houston": GeoPoint(id="houston", name="Houston, TX", lat=29.7604, lon=-95.3698, location_type="highway_dest", charger_kw=250.0),
+        "salt_lake_city": GeoPoint(id="salt_lake_city", name="Salt Lake City, UT (I-80 / I-15)", lat=40.7608, lon=-111.8910, location_type="highway_dest", charger_kw=250.0),
+        "las_vegas": GeoPoint(id="las_vegas", name="Las Vegas, NV (I-15)", lat=36.1699, lon=-115.1398, location_type="highway_dest", charger_kw=250.0),
+        "phoenix": GeoPoint(id="phoenix", name="Phoenix, AZ (I-10)", lat=33.4484, lon=-112.0740, location_type="highway_dest", charger_kw=250.0),
+        "los_angeles": GeoPoint(id="los_angeles", name="Los Angeles, CA", lat=34.0522, lon=-118.2437, location_type="highway_dest", charger_kw=250.0),
+        "san_francisco": GeoPoint(id="san_francisco", name="San Francisco, CA", lat=37.7749, lon=-122.4194, location_type="highway_dest", charger_kw=250.0),
+        "seattle": GeoPoint(id="seattle", name="Seattle, WA", lat=47.6062, lon=-122.3321, location_type="highway_dest", charger_kw=250.0),
+    },
+)
+
+
 REGIONS: dict[str, RegionSpec] = {
     METRO_DETROIT_NORTH.name: METRO_DETROIT_NORTH,
     GREAT_LAKES_CORRIDOR.name: GREAT_LAKES_CORRIDOR,
     COLORADO_I70_CORRIDOR.name: COLORADO_I70_CORRIDOR,
+    US_CROSS_COUNTRY.name: US_CROSS_COUNTRY,
 }
+
+
+def point_in_region(pt: GeoPoint, region: RegionSpec, margin_deg: float = 0.05) -> bool:
+    """Return True if `pt` lies inside `region`'s bounding box (with optional margin)."""
+    return (
+        (region.south - margin_deg) <= pt.lat <= (region.north + margin_deg)
+        and (region.west - margin_deg) <= pt.lon <= (region.east + margin_deg)
+    )
 
 
 def get_region(name: str) -> RegionSpec:
