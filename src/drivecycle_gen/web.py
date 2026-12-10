@@ -32,7 +32,7 @@ from drivecycle_gen.stations import CURATED_STATIONS, StationFinder
 from drivecycle_gen.vehicle import EPA_VEHICLE_SEGMENTS, build_vehicle_spec
 from drivecycle_gen.weather import SEASON_PRESETS, WEATHER_CONDITIONS, get_temperature_model
 
-_MAX_PROFILE_POINTS = 220
+_MAX_PROFILE_POINTS = 480
 
 
 def _locate_docs_dir() -> Path:
@@ -80,6 +80,12 @@ def serialize_schedule_for_ui(
     sl_all: list[float] = []
     wp_all: list[float] = []
     rng_all: list[float] = []
+    ev_rng_all: list[float] = []
+    fl_rng_all: list[float] = []
+    en_pct_all: list[float] = []
+    plug_all: list[int] = []
+    chg_kw_all: list[float] = []
+    refuel_all: list[int] = []
     stops_out: list[dict[str, Any]] = []
 
     cum_dist_km = 0.0
@@ -127,6 +133,7 @@ def serialize_schedule_for_ui(
             elev_arr = (elev_rel - float(np.min(elev_rel)) + e_min_meta) if e_max_meta > e_min_meta + 1.0 else np.full_like(cyc.time_s, elev_start)
 
         idx_sample = np.linspace(0, len(cyc.time_s) - 1, min(pts_per_leg, len(cyc.time_s))).astype(int)
+        vtype_leg = str(cyc.metadata.get("vehicle_type", "bev"))
         for k in idx_sample:
             dist_all.append(round(cum_dist_km + float(s_m[k]) / 1000.0, 2))
             time_all.append(round(cum_time_s + float(cyc.time_s[k]), 1))
@@ -138,7 +145,20 @@ def serialize_schedule_for_ui(
             lon_all.append(round(float(cyc.lon[k]), 5) if cyc.lon is not None else 0.0)
             sl_all.append(round(float(cyc.speed_limit_mps[k] * 3.6), 1) if cyc.speed_limit_mps is not None else 90.0)
             wp_all.append(round(float(cyc.wheel_power_kw[k]), 1) if cyc.wheel_power_kw is not None else 0.0)
-            rng_all.append(round(float(cyc.est_range_mi[k]), 1) if cyc.est_range_mi is not None else 0.0)
+            tot_r = round(float(cyc.est_range_mi[k]), 1) if cyc.est_range_mi is not None else 0.0
+            rng_all.append(tot_r)
+            if cyc.ev_range_rem_mi is not None:
+                ev_rng_all.append(round(float(cyc.ev_range_rem_mi[k]), 1))
+            else:
+                ev_rng_all.append(tot_r if vtype_leg == "bev" else 0.0)
+            if cyc.fuel_range_rem_mi is not None:
+                fl_rng_all.append(round(float(cyc.fuel_range_rem_mi[k]), 1))
+            else:
+                fl_rng_all.append(0.0 if vtype_leg == "bev" else tot_r)
+            en_pct_all.append(round(float(cyc.energy_pct[k]), 1) if cyc.energy_pct is not None else 0.0)
+            plug_all.append(int(round(float(cyc.plugged_in[k]))) if cyc.plugged_in is not None else 0)
+            chg_kw_all.append(round(float(cyc.charger_kw[k]), 1) if cyc.charger_kw is not None else 0.0)
+            refuel_all.append(int(round(float(cyc.refueling[k]))) if cyc.refueling is not None else 0)
 
         leg_records.append(
             {
@@ -172,6 +192,8 @@ def serialize_schedule_for_ui(
                 stops_out.append(
                     {
                         "dist_km": round(cum_dist_km, 2),
+                        "start_time_s": round(cum_time_s, 1),
+                        "end_time_s": round(cum_time_s + sk.duration_s, 1),
                         "stop_type": sk.stop_type,
                         "duration_min": round(sk.duration_s / 60.0, 1),
                         "charger_kw": sk.charger_kw,
@@ -186,6 +208,37 @@ def serialize_schedule_for_ui(
                         "detour_km": float(sgt.get("station_detour_km") or 0.0),
                     }
                 )
+                # Emit soak start & end telemetry points so Time & Range plots display plug-in / refuel ramps cleanly
+                if sk.duration_s > 0.5 and dist_all:
+                    next_cyc = sched.cycles[trips[leg_idx + 1].trip_id]
+                    end_rng = round(float(next_cyc.est_range_mi[0]), 1) if next_cyc.est_range_mi is not None else rng_all[-1]
+                    end_ev_r = round(float(next_cyc.ev_range_rem_mi[0]), 1) if next_cyc.ev_range_rem_mi is not None else ev_rng_all[-1]
+                    end_fl_r = round(float(next_cyc.fuel_range_rem_mi[0]), 1) if next_cyc.fuel_range_rem_mi is not None else fl_rng_all[-1]
+                    end_en = round(float(next_cyc.energy_pct[0]), 1) if next_cyc.energy_pct is not None else en_pct_all[-1]
+                    is_plug = 1 if sk.plugged_in else 0
+                    c_kw = round(float(sk.charger_kw), 1) if sk.plugged_in else 0.0
+                    is_ref = 1 if sk.refueled else 0
+                    for t_pt, r_pt, ev_pt, fl_pt, en_pt in (
+                        (cum_time_s, rng_all[-1], ev_rng_all[-1], fl_rng_all[-1], en_pct_all[-1]),
+                        (cum_time_s + sk.duration_s, end_rng, end_ev_r, end_fl_r, end_en),
+                    ):
+                        dist_all.append(round(cum_dist_km, 2))
+                        time_all.append(round(t_pt, 1))
+                        spd_all.append(0.0)
+                        elev_all.append(elev_all[-1])
+                        grade_all.append(0.0)
+                        temp_all.append(temp_all[-1])
+                        lat_all.append(round(s_lat, 5))
+                        lon_all.append(round(s_lon, 5))
+                        sl_all.append(0.0)
+                        wp_all.append(0.0)
+                        rng_all.append(r_pt)
+                        ev_rng_all.append(ev_pt)
+                        fl_rng_all.append(fl_pt)
+                        en_pct_all.append(en_pt)
+                        plug_all.append(is_plug)
+                        chg_kw_all.append(c_kw)
+                        refuel_all.append(is_ref)
                 cum_time_s += sk.duration_s
 
     total_km = round(sum(t.distance_km for t in trips), 2)
@@ -224,7 +277,11 @@ def serialize_schedule_for_ui(
         "trip_regen_kwh": total_regen_kwh,
         "wh_per_mi": round((total_ev_kwh * 1000.0 / total_mi), 1) if (total_mi > 0.1 and total_ev_kwh > 0.0) else 0.0,
         "mpg": round((total_mi / total_fuel_gal), 1) if (total_fuel_gal > 0.01 and total_mi > 0.1) else 0.0,
+        "start_range_mi": float(rng_all[0]) if rng_all else 0.0,
         "end_range_mi": float(last_cyc.metadata.get("end_range_mi", 0.0)) if last_cyc else 0.0,
+        "end_ev_range_mi": float(ev_rng_all[-1]) if ev_rng_all else 0.0,
+        "end_fuel_range_mi": float(fl_rng_all[-1]) if fl_rng_all else 0.0,
+        "end_energy_pct": float(en_pct_all[-1]) if en_pct_all else 0.0,
     }
 
     anchors_in_region = []
@@ -254,6 +311,12 @@ def serialize_schedule_for_ui(
             "speed_limit_kph": sl_all,
             "wheel_power_kw": wp_all,
             "est_range_mi": rng_all,
+            "ev_range_mi": ev_rng_all,
+            "fuel_range_mi": fl_rng_all,
+            "energy_pct": en_pct_all,
+            "plugged_in": plug_all,
+            "charger_kw": chg_kw_all,
+            "refueling": refuel_all,
         },
     }
 
@@ -296,6 +359,7 @@ def _config_payload() -> dict[str, Any]:
                 "b_lbf_mph": v.b_lbf_per_mph_median,
                 "c_lbf_mph2": v.c_lbf_per_mph2_median,
                 "default_bev_range_mi": v.default_bev_range_mi,
+                "default_phev_ev_range_mi": v.default_phev_ev_range_mi,
                 "default_fuel_range_mi": v.default_fuel_range_mi,
             }
             for k, v in EPA_VEHICLE_SEGMENTS.items()

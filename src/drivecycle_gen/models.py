@@ -273,6 +273,8 @@ class DriveCycle:
     refueling: np.ndarray | None = None
     wheel_power_kw: np.ndarray | None = None
     est_range_mi: np.ndarray | None = None
+    ev_range_rem_mi: np.ndarray | None = None
+    fuel_range_rem_mi: np.ndarray | None = None
     energy_pct: np.ndarray | None = None
     route_segments_summary: list[dict[str, Any]] = field(default_factory=list)
 
@@ -306,6 +308,8 @@ class DriveCycle:
         ref_new = np.round(np.interp(t_new, self.time_s, self.refueling)) if self.refueling is not None else None
         wp_new = np.interp(t_new, self.time_s, self.wheel_power_kw) if self.wheel_power_kw is not None else None
         rng_new = np.interp(t_new, self.time_s, self.est_range_mi) if self.est_range_mi is not None else None
+        ev_rng_new = np.interp(t_new, self.time_s, self.ev_range_rem_mi) if self.ev_range_rem_mi is not None else None
+        fl_rng_new = np.interp(t_new, self.time_s, self.fuel_range_rem_mi) if self.fuel_range_rem_mi is not None else None
         en_new = np.interp(t_new, self.time_s, self.energy_pct) if self.energy_pct is not None else None
         meta = dict(self.metadata)
         meta["resampled_from_dt_s"] = self.dt_s
@@ -327,6 +331,8 @@ class DriveCycle:
             refueling=ref_new,
             wheel_power_kw=wp_new,
             est_range_mi=rng_new,
+            ev_range_rem_mi=ev_rng_new,
+            fuel_range_rem_mi=fl_rng_new,
             energy_pct=en_new,
             route_segments_summary=list(self.route_segments_summary),
         )

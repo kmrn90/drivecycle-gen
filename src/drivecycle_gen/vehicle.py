@@ -377,6 +377,8 @@ def estimate_cycle_energy(
 
     ev_frac_arr = np.zeros(n, dtype=float)
     fuel_frac_arr = np.zeros(n, dtype=float)
+    ev_range_arr = np.zeros(n, dtype=float)
+    fuel_range_arr = np.zeros(n, dtype=float)
     est_range_arr = np.zeros(n, dtype=float)
 
     # Rolling 60-second regen energy buffer for Hybrid top-of-charge protection
@@ -487,6 +489,8 @@ def estimate_cycle_energy(
         # Blended remaining range (miles)
         ev_mi_left = (ev_rem_kwh * 1000.0 / max(ema_ev_wh_mi, 100.0)) if ev_cap_kwh > 1e-6 else 0.0
         fl_mi_left = (fuel_rem_kwh * 1000.0 / max(ema_fl_wh_mi, 250.0)) if fuel_cap_kwh > 1e-6 else 0.0
+        ev_range_arr[i] = ev_mi_left
+        fuel_range_arr[i] = fl_mi_left
         est_range_arr[i] = ev_mi_left + fl_mi_left
 
     total_dist_mi = cycle.distance_m * M_TO_MI
@@ -502,6 +506,8 @@ def estimate_cycle_energy(
         "fuel_frac": fuel_frac_arr,
         "energy_pct": energy_pct,
         "est_range_mi": est_range_arr,
+        "ev_range_rem_mi": ev_range_arr,
+        "fuel_range_rem_mi": fuel_range_arr,
         "end_ev_frac": float(ev_frac_arr[-1]) if n else init_ev_frac,
         "end_fuel_frac": float(fuel_frac_arr[-1]) if n else init_fuel_frac,
         "end_range_mi": float(est_range_arr[-1]) if n else 0.0,
@@ -532,6 +538,8 @@ def apply_vehicle_energy_to_cycle(
     n = len(cycle.time_s)
     cycle.wheel_power_kw = res["wheel_power_kw"]
     cycle.est_range_mi = res["est_range_mi"]
+    cycle.ev_range_rem_mi = res["ev_range_rem_mi"]
+    cycle.fuel_range_rem_mi = res["fuel_range_rem_mi"]
     cycle.energy_pct = res["energy_pct"]
     cycle.plugged_in = np.zeros(n, dtype=float)
     cycle.charger_kw = np.zeros(n, dtype=float)

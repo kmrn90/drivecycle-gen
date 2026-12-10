@@ -4,6 +4,8 @@
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>DriveCycle Studio — Map-Based Synthetic Drive Cycle &amp; Fleet Simulator</title>
+  <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/maplibre-gl@4.7.1/dist/maplibre-gl.css" />
+  <script src="https://cdn.jsdelivr.net/npm/maplibre-gl@4.7.1/dist/maplibre-gl.js"></script>
   <style>
     :root {
       --bg: #0b1120;
@@ -19,7 +21,7 @@
       --slow: #f97316;
       --bad: #ef4444;
       --canvas-bg: #0f172a;
-      --grid: rgba(148,163,184,0.10);
+      --grid: rgba(148,163,184,0.12);
       --halo: rgba(15,23,42,0.88);
     }
     html.light {
@@ -63,6 +65,28 @@
     .brand h1 { margin: 0; font-size: 15px; font-weight: 700; letter-spacing: -0.01em; }
     .brand span { font-size: 12px; color: var(--muted); }
     .top-actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+    .unit-group {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      padding: 2px 6px;
+      border-radius: 7px;
+      border: 1px solid var(--border);
+      background: var(--card);
+      font-size: 11.5px;
+      color: var(--muted);
+    }
+    .unit-group select {
+      width: auto;
+      padding: 3px 6px;
+      font-size: 11.5px;
+      font-weight: 600;
+      border: none;
+      background: transparent;
+      color: var(--fg);
+      cursor: pointer;
+    }
+    .unit-sep { opacity: 0.35; }
     .badge {
       padding: 3px 9px;
       border-radius: 999px;
@@ -84,7 +108,7 @@
       padding: 6px 11px;
       cursor: pointer;
       font-weight: 600;
-      transition: opacity 0.12s, background 0.12s;
+      transition: opacity 0.12s, background 0.12s, border-color 0.12s;
     }
     button:hover { opacity: 0.88; }
     button.primary {
@@ -93,6 +117,16 @@
       color: #ffffff;
     }
     button.primary:disabled { opacity: 0.55; cursor: wait; }
+    button.mini {
+      padding: 3px 8px;
+      font-size: 11px;
+      line-height: 1.3;
+    }
+    button.mini.active {
+      background: var(--accent-strong);
+      border-color: var(--accent);
+      color: #ffffff;
+    }
     select, input[type="text"], input[type="number"], input[type="datetime-local"], input[type="date"] {
       width: 100%;
       padding: 6px 8px;
@@ -103,7 +137,7 @@
       grid-template-columns: 330px minmax(0, 1fr);
       gap: 14px;
       padding: 14px 18px;
-      max-width: 1600px;
+      max-width: 1640px;
       margin: 0 auto;
     }
     @media (max-width: 960px) {
@@ -179,7 +213,7 @@
     .check-row input { width: auto; }
     .kpi-grid {
       display: grid;
-      grid-template-columns: repeat(auto-fit, minmax(135px, 1fr));
+      grid-template-columns: repeat(auto-fit, minmax(145px, 1fr));
       gap: 8px;
     }
     .kpi {
@@ -199,29 +233,79 @@
       background: var(--canvas-bg);
     }
     canvas { display: block; width: 100%; }
+    #mapGl { width: 100%; height: 340px; }
+    .maplibregl-popup-content {
+      background: var(--panel) !important;
+      color: var(--fg) !important;
+      border: 1px solid var(--border) !important;
+      border-radius: 8px !important;
+      padding: 8px 10px !important;
+      font-size: 12px !important;
+      box-shadow: 0 6px 20px rgba(0,0,0,0.35) !important;
+    }
+    .maplibregl-popup-tip { border-top-color: var(--panel) !important; }
+    .maplibregl-ctrl-attrib {
+      font-size: 10px !important;
+      background: var(--halo) !important;
+      color: var(--muted) !important;
+    }
+    .maplibregl-ctrl-attrib a { color: var(--accent) !important; }
     .overlay-tl {
-      position: absolute; top: 8px; left: 10px;
+      position: absolute; top: 8px; left: 10px; z-index: 4;
       background: var(--halo); border: 1px solid var(--border);
       padding: 4px 9px; border-radius: 6px; font-size: 12px; font-weight: 600;
-      pointer-events: none;
+      pointer-events: none; max-width: calc(100% - 170px);
+      white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
     }
-    .overlay-br {
-      position: absolute; bottom: 8px; right: 10px;
-      display: flex; align-items: center; gap: 10px;
+    .overlay-tr {
+      position: absolute; top: 8px; right: 48px; z-index: 4;
+      display: flex; align-items: center; gap: 5px;
+    }
+    .overlay-bl {
+      position: absolute; bottom: 8px; left: 10px; z-index: 4;
+      display: flex; align-items: center; gap: 9px; flex-wrap: wrap;
       background: var(--halo); border: 1px solid var(--border);
       padding: 3px 9px; border-radius: 6px; font-size: 11px;
       pointer-events: none;
     }
     .dot { display: inline-block; width: 8px; height: 8px; border-radius: 999px; margin-right: 4px; }
+    .plot-toolbar {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      padding: 2px 0;
+    }
+    .plot-toolbar-group {
+      display: flex;
+      align-items: center;
+      gap: 5px;
+      flex-wrap: wrap;
+    }
+    .zoom-hint {
+      font-size: 11px;
+      color: var(--muted);
+      font-variant-numeric: tabular-nums;
+    }
     .playbar {
       display: flex; align-items: center; gap: 10px; flex-wrap: wrap;
-      padding-top: 4px;
+      padding-top: 2px;
     }
     .hud-mono {
       font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
-      font-size: 12px;
+      font-size: 11.5px;
       font-variant-numeric: tabular-nums;
-      display: flex; gap: 12px; flex-wrap: wrap;
+      display: flex; gap: 10px; flex-wrap: wrap;
+      align-items: center;
+    }
+    .hud-pill {
+      padding: 1px 6px;
+      border-radius: 999px;
+      font-size: 10.5px;
+      font-weight: 700;
+      border: 1px solid var(--border);
+      background: var(--card);
     }
     .cards-grid {
       display: grid;
@@ -233,7 +317,9 @@
       border: 1px solid var(--border);
       border-radius: 8px;
       padding: 9px 11px;
+      cursor: pointer;
     }
+    .station-card:hover { border-color: var(--accent); }
     .station-card .st-title { font-weight: 700; font-size: 12.5px; }
     .station-card .st-meta { font-size: 11.5px; color: var(--muted); margin-top: 3px; }
     .cli-bar {
@@ -266,6 +352,20 @@
       </div>
     </div>
     <div class="top-actions">
+      <div class="unit-group" title="Switch all units between Imperial and SI, or override speed units independently">
+        <span>Units</span>
+        <select id="unitSysSel" aria-label="Unit System">
+          <option value="imperial" selected>Imperial (mi · ft · °F)</option>
+          <option value="si">SI / Metric (km · m · °C)</option>
+        </select>
+        <span class="unit-sep">|</span>
+        <span>Speed</span>
+        <select id="speedUnitSel" aria-label="Speed Unit Override">
+          <option value="auto" selected>Auto</option>
+          <option value="mph">mph</option>
+          <option value="kph">kph</option>
+        </select>
+      </div>
       <span id="modeBadge" class="badge">Connecting…</span>
       <a href="https://github.com/kmrn90/drivecycle-gen" target="_blank" rel="noopener" style="color:var(--muted);text-decoration:none;font-weight:600;font-size:12px;">GitHub Repo ↗</a>
       <button id="themeBtn" type="button">Light Mode</button>
@@ -459,7 +559,7 @@
 
       <div class="box" style="font-size:12px;color:var(--muted);">
         <div style="font-weight:700;color:var(--fg);margin-bottom:4px;">Run Locally for Full OSMnx + USGS 3DEP + Overpass</div>
-        Run <code style="color:var(--accent)">drivecycle-gen ui</code> locally to unlock arbitrary origin/destination routing, live OSM Overpass station queries, and 20 Hz <code>.npz</code> / <code>.mat</code> exports. On GitHub Pages, tweaking Driver Style, Road Friction (Dry/Rain/Snow/Ice), Ambient Heat, Traffic, and Towing Load dynamically re-synthesizes physics live over real OSM road corridors.
+        Run <code style="color:var(--accent)">drivecycle-gen ui</code> locally to unlock live routing, OSM Overpass station queries, and 20 Hz <code>.npz</code> / <code>.mat</code> exports. Basemap tiles powered by OpenFreeMap (OSM data, ODbL) via MapLibre GL JS (BSD-3-Clause).
       </div>
     </aside>
 
@@ -469,39 +569,77 @@
       <div id="kpiGrid" class="kpi-grid"></div>
 
       <!-- Route + Telemetry Panel (Trip & Road-Trip modes) -->
-      <div id="routePanel" class="box" style="display:flex;flex-direction:column;gap:10px;">
-        <div class="canvas-wrap">
-          <canvas id="mapCanvas" style="height:290px;"></canvas>
+      <div id="routePanel" class="box" style="display:flex;flex-direction:column;gap:9px;">
+        <!-- Interactive MapLibre Map (+ offline canvas fallback) -->
+        <div class="canvas-wrap" style="height:340px;">
+          <div id="mapGl"></div>
+          <canvas id="mapCanvas" class="hidden" style="height:340px;"></canvas>
           <div id="mapBadge" class="overlay-tl">Loading…</div>
-          <div class="overlay-br">
+          <div class="overlay-tr">
+            <button id="fitMapBtn" type="button" class="mini" style="background:var(--halo);" title="Re-center and fit full route">Fit Route</button>
+          </div>
+          <div class="overlay-bl">
             <span><i class="dot" style="background:#22c55e"></i>Free</span>
             <span><i class="dot" style="background:#f59e0b"></i>Mod</span>
             <span><i class="dot" style="background:#f97316"></i>Slow</span>
             <span><i class="dot" style="background:#ef4444"></i>Stop</span>
-            <span><i class="dot" style="background:#38bdf8"></i>Station</span>
+            <span><i class="dot" style="background:#22d3ee"></i>Charge</span>
+            <span><i class="dot" style="background:#818cf8"></i>Hotel</span>
           </div>
         </div>
 
-        <div class="canvas-wrap">
-          <canvas id="profCanvas" style="height:175px;cursor:crosshair;"></canvas>
+        <!-- Synchronized Plot Zoom & Axis Controls -->
+        <div class="plot-toolbar">
+          <div class="plot-toolbar-group">
+            <span style="font-size:11px;font-weight:700;color:var(--muted);">X-AXIS</span>
+            <button id="xDistBtn" type="button" class="mini active">Distance</button>
+            <button id="xTimeBtn" type="button" class="mini">Time</button>
+            <span style="color:var(--border);margin:0 2px;">|</span>
+            <span style="font-size:11px;font-weight:700;color:var(--muted);">ZOOM</span>
+            <button id="zoomInBtn" type="button" class="mini" title="Zoom in 2x">+</button>
+            <button id="zoomOutBtn" type="button" class="mini" title="Zoom out 2x">−</button>
+            <button id="panLeftBtn" type="button" class="mini" title="Pan left">◀</button>
+            <button id="panRightBtn" type="button" class="mini" title="Pan right">▶</button>
+            <button id="zoomResetBtn" type="button" class="mini" title="Reset zoom (or double-click chart)">Reset</button>
+            <span id="zoomStatus" class="zoom-hint">Drag on chart or scroll wheel to zoom</span>
+          </div>
+          <div class="plot-toolbar-group">
+            <span style="font-size:11px;font-weight:700;color:var(--muted);">PANEL 2</span>
+            <button id="secRangeBtn" type="button" class="mini active">Range &amp; Energy</button>
+            <button id="secPowerBtn" type="button" class="mini">Wheel Power</button>
+          </div>
         </div>
 
+        <!-- Primary Plot: Velocity + Speed Limit + DEM Elevation -->
+        <div class="canvas-wrap">
+          <canvas id="profCanvas" style="height:185px;cursor:crosshair;"></canvas>
+        </div>
+
+        <!-- Secondary Plot: EV / Fuel Range Remaining, Energy/SOC %, Plug-In Status (or Wheel Power) -->
+        <div class="canvas-wrap">
+          <canvas id="energyCanvas" style="height:160px;cursor:crosshair;"></canvas>
+        </div>
+
+        <!-- Scrubber & Live Telemetry HUD -->
         <div class="playbar">
           <button id="playBtn" type="button" style="min-width:68px;">Play</button>
           <input id="scrub" type="range" min="0" max="100" value="0" style="flex:1;min-width:120px;" />
           <div class="hud-mono">
-            <span id="hudDist">0.0 km</span>
-            <span id="hudSpd" style="font-weight:700;">0.0 kph</span>
-            <span id="hudElev">0 m</span>
+            <span id="hudTime">0.0 min</span>
+            <span id="hudDist">0.0 mi</span>
+            <span id="hudSpd" style="font-weight:700;">0.0 mph</span>
+            <span id="hudElev">0 ft</span>
             <span id="hudGrade">+0.0%</span>
-            <span id="hudTemp">15.0°C</span>
+            <span id="hudTemp">59.0°F</span>
+            <span id="hudRange" style="color:#22d3ee;font-weight:700;">Range: —</span>
+            <span id="hudPlug" class="hud-pill hidden">⚡ PLUGGED IN</span>
           </div>
         </div>
       </div>
 
       <!-- Snapped Real-World Stations / Legs Drawer -->
       <div id="stopsBox" class="box hidden">
-        <div style="font-size:11px;font-weight:700;color:var(--muted);margin-bottom:8px;text-transform:uppercase;">Snapped Real-World Charging &amp; Refueling Stops</div>
+        <div style="font-size:11px;font-weight:700;color:var(--muted);margin-bottom:8px;text-transform:uppercase;">Snapped Real-World Charging, Hotel &amp; Refueling Stops (Click to Zoom Map)</div>
         <div id="stopsGrid" class="cards-grid"></div>
       </div>
 
@@ -532,6 +670,13 @@ const COND_PARAMS = {
 };
 const STYLE_MULT = { calm: 0.93, moderate: 1.00, aggressive: 1.08, sample: 1.00 };
 const TRAFFIC_MULT = { auto: 1.00, free_flow: 1.05, moderate: 0.96, rush_hour: 0.82 };
+const KM_TO_MI = 0.621371;
+const MI_TO_KM = 1.609344;
+const M_TO_FT = 3.28084;
+const GAL_TO_L = 3.78541;
+
+const STYLE_DARK = 'https://tiles.openfreemap.org/styles/dark';
+const STYLE_LIGHT = 'https://tiles.openfreemap.org/styles/liberty';
 
 let isLive = false;
 let appConfig = null;
@@ -540,12 +685,62 @@ let activeMode = 'trip';
 let activePresetId = null;
 let basePayload = null;
 let currentPayload = null;
+let currentFleet = null;
 let ptIdx = 0;
 let playing = false;
 let rafId = null;
 let lastTs = 0;
 
+// Units state
+let unitSystem = 'imperial'; // 'imperial' | 'si'
+let speedUnitOverride = 'auto'; // 'auto' | 'mph' | 'kph'
+
+// Synchronized plot state
+let xAxisMode = 'dist'; // 'dist' | 'time'
+let secPlotMode = 'range'; // 'range' | 'power'
+let zoomMinF = 0.0; // normalized [0..1] window on active X-axis
+let zoomMaxF = 1.0;
+
+// Drag-to-zoom state
+let dragCanvas = null;
+let dragStartX = 0;
+let dragCurX = 0;
+let dragMoved = false;
+
+// MapLibre state
+let mapGl = null;
+let mapGlReady = false;
+let mapUseFallback = false;
+let mapPopup = null;
+
 const $ = (id) => document.getElementById(id);
+
+// ---------- Unit Conversion Helpers ----------
+function isImp() { return unitSystem === 'imperial'; }
+function speedUnit() {
+  if (speedUnitOverride === 'mph') return 'mph';
+  if (speedUnitOverride === 'kph') return 'kph';
+  return isImp() ? 'mph' : 'kph';
+}
+function distUnit() { return isImp() ? 'mi' : 'km'; }
+function elevUnit() { return isImp() ? 'ft' : 'm'; }
+function tempUnit() { return isImp() ? '°F' : '°C'; }
+
+function convDistKm(km) { return isImp() ? km * KM_TO_MI : km; }
+function convRangeMi(mi) { return isImp() ? mi : mi * MI_TO_KM; }
+function convSpdKph(kph) { return speedUnit() === 'mph' ? kph * KM_TO_MI : kph; }
+function convElevM(m) { return isImp() ? m * M_TO_FT : m; }
+function convTempC(c) { return isImp() ? (c * 9 / 5 + 32) : c; }
+
+function fmtDist(km, dec = 1) { return `${convDistKm(km).toFixed(dec)} ${distUnit()}`; }
+function fmtRange(mi, dec = 0) { return `${convRangeMi(mi).toFixed(dec)} ${distUnit()}`; }
+function fmtSpd(kph, dec = 1) { return `${convSpdKph(kph).toFixed(dec)} ${speedUnit()}`; }
+function fmtElev(m) { return `${Math.round(convElevM(m))} ${elevUnit()}`; }
+function fmtTemp(c) { return `${convTempC(c).toFixed(1)}${tempUnit()}`; }
+function fmtTimeVal(sec, totalSec) {
+  if (totalSec >= 7200) return `${(sec / 3600).toFixed(1)} hr`;
+  return `${(sec / 60).toFixed(1)} min`;
+}
 
 function setStatus(msg) { $('statusMsg').textContent = msg; }
 
@@ -557,8 +752,237 @@ function syncModeUI() {
   $('routePanel').classList.toggle('hidden', activeMode === 'fleet');
   $('fleetPanel').classList.toggle('hidden', activeMode !== 'fleet');
   if (activeMode === 'fleet') $('stopsBox').classList.add('hidden');
+  else if (mapGl) setTimeout(() => mapGl.resize(), 40);
 }
 
+// ---------- MapLibre GL JS + OpenFreeMap Engine ----------
+function activateCanvasFallback() {
+  mapUseFallback = true;
+  $('mapGl').classList.add('hidden');
+  $('mapCanvas').classList.remove('hidden');
+  drawMapFallback();
+}
+
+function initMapGl() {
+  if (typeof window.maplibregl === 'undefined') {
+    activateCanvasFallback();
+    return;
+  }
+  const styleUrl = document.documentElement.classList.contains('light') ? STYLE_LIGHT : STYLE_DARK;
+  try {
+    mapGl = new maplibregl.Map({
+      container: 'mapGl',
+      style: styleUrl,
+      center: [-105.5, 39.7],
+      zoom: 8,
+      attributionControl: true,
+    });
+    mapGl.addControl(new maplibregl.NavigationControl({ showCompass: false }), 'top-right');
+    mapPopup = new maplibregl.Popup({ closeButton: false, closeOnClick: false, offset: 12 });
+
+    mapGl.on('error', (e) => {
+      // Only fall back to canvas if initial style fails completely (e.g., offline)
+      if (!mapGlReady && e && e.error && !mapUseFallback) {
+        activateCanvasFallback();
+      }
+    });
+    mapGl.on('style.load', () => {
+      mapGlReady = true;
+      ensureMapLayers();
+      if (currentPayload) updateMapGlData(currentPayload, true);
+    });
+  } catch (_) {
+    activateCanvasFallback();
+  }
+}
+
+function ensureMapLayers() {
+  if (!mapGl || !mapGlReady) return;
+  const emptyFC = { type: 'FeatureCollection', features: [] };
+
+  if (!mapGl.getSource('route-src')) {
+    mapGl.addSource('route-src', { type: 'geojson', data: emptyFC });
+    mapGl.addLayer({
+      id: 'route-casing',
+      type: 'line',
+      source: 'route-src',
+      layout: { 'line-cap': 'round', 'line-join': 'round' },
+      paint: {
+        'line-color': document.documentElement.classList.contains('light') ? '#ffffff' : '#0b1120',
+        'line-width': 7.5,
+        'line-opacity': 0.85,
+      },
+    });
+    mapGl.addLayer({
+      id: 'route-traffic',
+      type: 'line',
+      source: 'route-src',
+      layout: { 'line-cap': 'round', 'line-join': 'round' },
+      paint: {
+        'line-color': ['get', 'color'],
+        'line-width': 4.4,
+        'line-opacity': 0.96,
+      },
+    });
+  }
+
+  if (!mapGl.getSource('stops-src')) {
+    mapGl.addSource('stops-src', { type: 'geojson', data: emptyFC });
+    mapGl.addLayer({
+      id: 'stops-halo',
+      type: 'circle',
+      source: 'stops-src',
+      paint: {
+        'circle-radius': ['case', ['==', ['get', 'kind'], 'endpoint'], 9.5, 8.5],
+        'circle-color': ['get', 'color'],
+        'circle-opacity': 0.28,
+      },
+    });
+    mapGl.addLayer({
+      id: 'stops-circle',
+      type: 'circle',
+      source: 'stops-src',
+      paint: {
+        'circle-radius': ['case', ['==', ['get', 'kind'], 'endpoint'], 6.2, 5.4],
+        'circle-color': ['get', 'color'],
+        'circle-stroke-width': 2,
+        'circle-stroke-color': '#ffffff',
+      },
+    });
+    mapGl.on('mouseenter', 'stops-circle', (e) => {
+      mapGl.getCanvas().style.cursor = 'pointer';
+      if (!e.features || !e.features.length) return;
+      const f = e.features[0];
+      const coords = f.geometry.coordinates.slice();
+      mapPopup.setLngLat(coords).setHTML(f.properties.html).addTo(mapGl);
+    });
+    mapGl.on('mouseleave', 'stops-circle', () => {
+      mapGl.getCanvas().style.cursor = '';
+      mapPopup.remove();
+    });
+  }
+
+  if (!mapGl.getSource('vehicle-src')) {
+    mapGl.addSource('vehicle-src', { type: 'geojson', data: emptyFC });
+    mapGl.addLayer({
+      id: 'vehicle-glow',
+      type: 'circle',
+      source: 'vehicle-src',
+      paint: {
+        'circle-radius': 13,
+        'circle-color': '#38bdf8',
+        'circle-opacity': 0.30,
+      },
+    });
+    mapGl.addLayer({
+      id: 'vehicle-dot',
+      type: 'circle',
+      source: 'vehicle-src',
+      paint: {
+        'circle-radius': 6,
+        'circle-color': '#0284c7',
+        'circle-stroke-width': 2.5,
+        'circle-stroke-color': '#ffffff',
+      },
+    });
+  }
+}
+
+function buildMapGeoJSON(payload) {
+  const routeFeatures = [];
+  let minLat = 90, maxLat = -90, minLon = 180, maxLon = -180;
+  for (const [coords, cIdx] of (payload.segs || [])) {
+    if (coords.length < 4) continue;
+    const line = [];
+    for (let i = 0; i < coords.length; i += 2) {
+      const lat = coords[i], lon = coords[i + 1];
+      if (lat < minLat) minLat = lat;
+      if (lat > maxLat) maxLat = lat;
+      if (lon < minLon) minLon = lon;
+      if (lon > maxLon) maxLon = lon;
+      line.push([lon, lat]);
+    }
+    routeFeatures.push({
+      type: 'Feature',
+      properties: { color: TRAFFIC_COLORS[cIdx] || TRAFFIC_COLORS[0] },
+      geometry: { type: 'LineString', coordinates: line },
+    });
+  }
+
+  const stopFeatures = [];
+  const p = payload.prof;
+  if (p && p.lat && p.lat.length >= 2) {
+    stopFeatures.push({
+      type: 'Feature',
+      properties: {
+        kind: 'endpoint',
+        color: '#22c55e',
+        html: `<strong>Start</strong><br/>${payload.title.split('→')[0].trim()}`,
+      },
+      geometry: { type: 'Point', coordinates: [p.lon[0], p.lat[0]] },
+    });
+    const last = p.lat.length - 1;
+    stopFeatures.push({
+      type: 'Feature',
+      properties: {
+        kind: 'endpoint',
+        color: '#ef4444',
+        html: `<strong>Destination</strong><br/>${(payload.title.split('→')[1] || payload.title).trim()}<br/>Total: ${fmtDist(payload.summary.distance_km)}`,
+      },
+      geometry: { type: 'Point', coordinates: [p.lon[last], p.lat[last]] },
+    });
+  }
+
+  for (const st of (payload.stops || [])) {
+    const col = st.stop_type === 'hotel' ? '#818cf8' : (st.plugged_in ? '#22d3ee' : (st.refueled ? '#f59e0b' : '#c084fc'));
+    const kwStr = st.plugged_in && st.charger_kw > 0 ? ` · ${Math.round(st.charger_kw)} kW` : '';
+    const html = `<strong>${st.name}</strong><br/>${st.stop_type.replace(/_/g, ' ')}${kwStr}<br/>@ ${fmtDist(st.dist_km)} · Dwell ${st.duration_min.toFixed(0)} min`;
+    stopFeatures.push({
+      type: 'Feature',
+      properties: { kind: 'stop', color: col, html },
+      geometry: { type: 'Point', coordinates: [st.lon, st.lat] },
+    });
+  }
+
+  return {
+    routeFC: { type: 'FeatureCollection', features: routeFeatures },
+    stopsFC: { type: 'FeatureCollection', features: stopFeatures },
+    bounds: minLat < maxLat ? [[minLon, minLat], [maxLon, maxLat]] : null,
+  };
+}
+
+function updateMapGlData(payload, fitBounds = false) {
+  if (!mapGl || !mapGlReady || mapUseFallback) return;
+  ensureMapLayers();
+  const { routeFC, stopsFC, bounds } = buildMapGeoJSON(payload);
+  mapGl.getSource('route-src').setData(routeFC);
+  mapGl.getSource('stops-src').setData(stopsFC);
+  updateMapVehicleMarker();
+  if (fitBounds && bounds) {
+    mapGl.fitBounds(bounds, { padding: 48, maxZoom: 13.5, duration: 450 });
+  }
+}
+
+function updateMapVehicleMarker() {
+  if (!currentPayload) return;
+  if (mapUseFallback) { drawMapFallback(); return; }
+  if (!mapGl || !mapGlReady) return;
+  const src = mapGl.getSource('vehicle-src');
+  if (!src) return;
+  const p = currentPayload.prof;
+  if (!p || !p.lat || !p.lat.length) return;
+  const idx = Math.min(ptIdx, p.lat.length - 1);
+  src.setData({
+    type: 'FeatureCollection',
+    features: [{
+      type: 'Feature',
+      properties: {},
+      geometry: { type: 'Point', coordinates: [p.lon[idx], p.lat[idx]] },
+    }],
+  });
+}
+
+// ---------- Regions / Anchors / Stops / Presets ----------
 function populateRegions() {
   const regSel = $('regionSel');
   regSel.innerHTML = '';
@@ -641,7 +1065,10 @@ function buildPresetPills() {
     btn.type = 'button';
     btn.className = 'pill';
     btn.dataset.pid = pr.preset_id;
-    btn.textContent = pr.title.split('·')[0].trim() + (pr.preset_id === 'ike_snow' ? ' (Snow)' : '');
+    let lbl = pr.title.split('·')[0].trim();
+    if (pr.preset_id === 'ike_summer') lbl = 'Ike Gauntlet (Summer)';
+    else if (pr.preset_id === 'ike_snow') lbl = 'Ike Gauntlet (Snow)';
+    btn.textContent = lbl;
     btn.addEventListener('click', () => loadPreset(pr.preset_id));
     strip.appendChild(btn);
   }
@@ -662,6 +1089,31 @@ function buildPresetPills() {
 
 function highlightPills() {
   document.querySelectorAll('.pill').forEach(p => p.classList.toggle('active', p.dataset.pid === activePresetId));
+}
+
+function ensureProfileRangeFields(payload) {
+  // Backfill ev_range_mi / fuel_range_mi / energy_pct / plugged_in if older preset JSON lacks them
+  const p = payload.prof;
+  const s = payload.summary || {};
+  const n = p.dist_km.length;
+  const vtype = s.vehicle_type || 'bev';
+  if (!p.est_range_mi || p.est_range_mi.length !== n) {
+    const baseR = vtype === 'bev' ? 280 : 410;
+    p.est_range_mi = p.dist_km.map(d => Math.max(0, Math.round((baseR - d * KM_TO_MI) * 10) / 10));
+  }
+  if (!p.ev_range_mi || p.ev_range_mi.length !== n) {
+    p.ev_range_mi = vtype === 'bev' ? p.est_range_mi.slice() : new Array(n).fill(0);
+  }
+  if (!p.fuel_range_mi || p.fuel_range_mi.length !== n) {
+    p.fuel_range_mi = vtype === 'bev' ? new Array(n).fill(0) : p.est_range_mi.slice();
+  }
+  if (!p.energy_pct || p.energy_pct.length !== n) {
+    const r0 = Math.max(1, p.est_range_mi[0] || 280);
+    p.energy_pct = p.est_range_mi.map(r => Math.min(100, Math.max(0, Math.round((r / r0) * 1000) / 10)));
+  }
+  if (!p.plugged_in || p.plugged_in.length !== n) p.plugged_in = new Array(n).fill(0);
+  if (!p.charger_kw || p.charger_kw.length !== n) p.charger_kw = new Array(n).fill(0);
+  if (!p.refueling || p.refueling.length !== n) p.refueling = new Array(n).fill(0);
 }
 
 function loadPreset(pid) {
@@ -694,9 +1146,11 @@ function loadPreset(pid) {
 
   basePayload = structuredClone(pr);
   currentPayload = structuredClone(pr);
+  ensureProfileRangeFields(currentPayload);
   ptIdx = 0;
-  renderRoutePayload(currentPayload);
-  setStatus(isLive ? 'Loaded preset. Adjust any settings and click Run Simulation for live Python routing.' : 'Loaded real OSM/DEM preset. Tweak style, weather friction, ambient heat, traffic, or towing load and click Run Simulation.');
+  resetZoom(false);
+  renderRoutePayload(currentPayload, true);
+  setStatus(isLive ? 'Loaded preset. Adjust any settings and click Run Simulation for live Python routing.' : 'Loaded real OSM/DEM preset. Tweak style, friction, heat, traffic, vehicle, or towing load and click Run Simulation.');
 }
 
 function updateLoadLabel() {
@@ -759,10 +1213,11 @@ function _towGradeTrimKph(gPct, elevM, ambC, loadFactor) {
   return (mech + therm) * 3.6;
 }
 
-// Client-side physics re-synthesis for static GitHub Pages mode (preserves real OSM geometry & DEM elevation)
+// Client-side physics re-synthesis for static GitHub Pages mode
 function resynthesizeClientDemo() {
   if (!basePayload) return;
   const out = structuredClone(basePayload);
+  ensureProfileRangeFields(out);
   const baseCond = (basePayload.summary && basePayload.summary.weather_condition) || 'dry';
   const baseLoad = (basePayload.summary && basePayload.summary.grade_load_factor) || 1.0;
   const baseStyle = (basePayload.params && basePayload.params.style) || 'moderate';
@@ -789,7 +1244,6 @@ function resynthesizeClientDemo() {
   const newTemps = baseTemps.map(t => Math.round((t + tempShift) * 10) / 10);
   out.prof.temp_c = newTemps;
 
-  // Seeded per-run stochastic towing variability (matches Python lognormal fleet spread)
   const seed = parseInt($('seedInput').value || '42', 10);
   const sRand = ((Math.sin(seed * 9301 + 49297) % 1) + 1) % 1;
   const towVar = tgtLoad > 1.02 ? (0.82 + 0.36 * sRand) : 1.0;
@@ -813,7 +1267,6 @@ function resynthesizeClientDemo() {
   }
   out.prof.speed_kph = newSpds;
 
-  // Recolor traffic segments smoothly using new speed ratio
   const segFactor = styleRatio * weatherRatio * trafficRatio;
   out.segs = out.segs.map(([coords, cIdx]) => {
     let nc = cIdx;
@@ -835,20 +1288,54 @@ function resynthesizeClientDemo() {
   out.summary.grade_load_factor = tgtLoad;
   out.summary.a_rms_mps2 = Math.round(out.summary.a_rms_mps2 * (tc.acc / bc.acc) * styleRatio * 1000) / 1000;
 
-  // Quick EPA road-load energy re-estimation for static Pages interactivity
   const vSeg = $('vehSegSel').value;
   const vType = $('vehTypeSel').value;
-  const segCfg = (appConfig && appConfig.vehicle_segments && appConfig.vehicle_segments[vSeg]) || { etw_lbs: 4750, a_lbf: 37.2, b_lbf_mph: 0.21, c_lbf_mph2: 0.0242 };
+  const segCfg = (appConfig && appConfig.vehicle_segments && appConfig.vehicle_segments[vSeg]) || { etw_lbs: 4750, a_lbf: 37.2, b_lbf_mph: 0.21, c_lbf_mph2: 0.0242, default_bev_range_mi: 290, default_phev_ev_range_mi: 40, default_fuel_range_mi: 430 };
   const towEx = Math.max(0, tgtLoad - 1.0);
-  const vMphAvg = meanSpd * 0.621371;
+  const vMphAvg = meanSpd * KM_TO_MI;
   const fLbf = segCfg.a_lbf * (1 + 0.7 * towEx) + segCfg.b_lbf_mph * (1 + 0.4 * towEx) * vMphAvg + segCfg.c_lbf_mph2 * (1 + 0.85 * towEx) * vMphAvg * vMphAvg;
   const wheelWhMi = (fLbf * 4.44822 * 1609.344 / 3600.0) * 1.12;
-  const distMi = out.summary.distance_km * 0.621371;
+  const distMi = out.summary.distance_km * KM_TO_MI;
   const avgT = out.summary.amb_temp_mean_c;
   const hvacKw = 0.35 + Math.max(0, (avgT - 23) / 17) * 2.1 + (vType === 'bev' ? Math.max(0, (12 - avgT) / 24) * 3.5 : 0.15);
   const hvacWhMi = (hvacKw * 1000) / Math.max(15, vMphAvg);
   out.summary.vehicle_segment = vSeg;
   out.summary.vehicle_type = vType;
+
+  const customEv = $('evRangeInput').value.trim() ? parseFloat($('evRangeInput').value) : null;
+  const initEvR = vType === 'bev' ? (customEv || segCfg.default_bev_range_mi || 290) : (vType === 'phev' ? (customEv || segCfg.default_phev_ev_range_mi || 40) : 0);
+  const initFlR = vType === 'bev' ? 0 : (segCfg.default_fuel_range_mi || 430);
+  const burnMult = 1.0 + 0.35 * towEx + (avgT < 5 ? 0.18 : 0);
+
+  const evArr = [], flArr = [], totArr = [], pctArr = [];
+  for (let i = 0; i < out.prof.dist_km.length; i++) {
+    const dMi = out.prof.dist_km[i] * KM_TO_MI * burnMult;
+    let evL = 0, flL = 0;
+    if (vType === 'bev') {
+      evL = Math.max(0, initEvR - dMi);
+    } else if (vType === 'phev') {
+      evL = Math.max(0, initEvR - dMi);
+      const excess = Math.max(0, dMi - initEvR);
+      flL = Math.max(0, initFlR - excess);
+    } else {
+      flL = Math.max(0, initFlR - dMi);
+    }
+    evArr.push(Math.round(evL * 10) / 10);
+    flArr.push(Math.round(flL * 10) / 10);
+    totArr.push(Math.round((evL + flL) * 10) / 10);
+    const pct = vType === 'bev' ? (evL / Math.max(1, initEvR)) * 100
+      : (vType === 'phev' ? 50 * (evL / Math.max(1, initEvR) + flL / Math.max(1, initFlR)) : (flL / Math.max(1, initFlR)) * 100);
+    pctArr.push(Math.round(pct * 10) / 10);
+  }
+  out.prof.ev_range_mi = evArr;
+  out.prof.fuel_range_mi = flArr;
+  out.prof.est_range_mi = totArr;
+  out.prof.energy_pct = pctArr;
+  out.summary.end_range_mi = totArr[totArr.length - 1] || 0;
+  out.summary.end_ev_range_mi = evArr[evArr.length - 1] || 0;
+  out.summary.end_fuel_range_mi = flArr[flArr.length - 1] || 0;
+  out.summary.end_energy_pct = pctArr[pctArr.length - 1] || 0;
+
   if (vType === 'bev') {
     const whMi = Math.round((wheelWhMi / 0.84) + hvacWhMi);
     out.summary.wh_per_mi = whMi;
@@ -860,14 +1347,14 @@ function resynthesizeClientDemo() {
     const fuelWhMi = (wheelWhMi / eff) + (hvacWhMi / eff);
     out.summary.mpg = Math.round((33700 / Math.max(400, fuelWhMi)) * 10) / 10;
     out.summary.trip_fuel_gal = Math.round((distMi / Math.max(5, out.summary.mpg)) * 100) / 100;
-    out.summary.wh_per_mi = 0;
-    out.summary.trip_ev_kwh = 0;
+    out.summary.wh_per_mi = vType === 'phev' ? Math.round((wheelWhMi / 0.84) + hvacWhMi) : 0;
+    out.summary.trip_ev_kwh = vType === 'phev' ? Math.round((Math.min(distMi, initEvR) * out.summary.wh_per_mi / 1000) * 10) / 10 : 0;
   }
   out.cli_command = buildCliCommand();
 
   currentPayload = out;
-  renderRoutePayload(currentPayload);
-  setStatus(`Re-synthesized live: ${vSeg.replace(/_/g, ' ')} (${vType.toUpperCase()}) · ${tgtStyle} · ${tgtCond} (μ=${tc.mu.toFixed(2)}) · ${out.summary.amb_temp_mean_c.toFixed(1)}°C · ${tgtLoad.toFixed(1)}x load.`);
+  renderRoutePayload(currentPayload, false);
+  setStatus(`Re-synthesized live: ${vSeg.replace(/_/g, ' ')} (${vType.toUpperCase()}) · ${tgtStyle} · ${tgtCond} (μ=${tc.mu.toFixed(2)}) · ${fmtTemp(out.summary.amb_temp_mean_c)} · ${tgtLoad.toFixed(1)}x load.`);
 }
 
 async function runSimulation() {
@@ -883,7 +1370,7 @@ async function runSimulation() {
   }
 
   btn.disabled = true;
-  setStatus('Running Python simulation (routing + elevation + weather friction + IDM traffic)…');
+  setStatus('Running Python simulation (routing + elevation + weather friction + EPA vehicle energy)…');
   try {
     let url = '/api/run/trip';
     let body = {};
@@ -957,10 +1444,12 @@ async function runSimulation() {
     if (activeMode === 'fleet') {
       renderFleet(data);
     } else {
+      ensureProfileRangeFields(data);
       basePayload = structuredClone(data);
       currentPayload = data;
       ptIdx = 0;
-      renderRoutePayload(currentPayload);
+      resetZoom(false);
+      renderRoutePayload(currentPayload, true);
     }
     setStatus('Live Python simulation complete.');
   } catch (err) {
@@ -970,6 +1459,7 @@ async function runSimulation() {
   }
 }
 
+// ---------- KPI & Cards Rendering ----------
 function renderKPIs(items) {
   const grid = $('kpiGrid');
   grid.innerHTML = '';
@@ -981,27 +1471,44 @@ function renderKPIs(items) {
   }
 }
 
-function renderRoutePayload(payload) {
+function formatEnergyKpi(s) {
+  const vtype = (s.vehicle_type || 'bev').toLowerCase();
+  if (vtype === 'bev' && s.wh_per_mi > 0) {
+    const effStr = isImp()
+      ? `${Math.round(s.wh_per_mi)} Wh/mi`
+      : `${Math.round(s.wh_per_mi / MI_TO_KM)} Wh/km`;
+    const endR = s.end_range_mi !== undefined ? ` · ${fmtRange(s.end_range_mi)} left` : '';
+    return ['Est. Energy (BEV)', effStr, `${(s.trip_ev_kwh || 0).toFixed(1)} kWh · Regen ${(s.trip_regen_kwh || 0).toFixed(1)} kWh${endR}`];
+  }
+  if (s.mpg && s.mpg > 0) {
+    const l100 = 235.214583 / s.mpg;
+    const econStr = isImp() ? `${s.mpg.toFixed(1)} MPG` : `${l100.toFixed(1)} L/100km`;
+    const volStr = isImp() ? `${(s.trip_fuel_gal || 0).toFixed(2)} gal` : `${((s.trip_fuel_gal || 0) * GAL_TO_L).toFixed(1)} L`;
+    const endR = s.end_range_mi !== undefined ? ` · ${fmtRange(s.end_range_mi)} left` : '';
+    return [`Est. Economy (${vtype.toUpperCase()})`, econStr, `${volStr}${endR}`];
+  }
+  return ['Vehicle Model', `${(s.vehicle_segment || 'midsize_suv').replace(/_/g, ' ')}`, `${vtype.toUpperCase()}`];
+}
+
+function renderRoutePayload(payload, fitMap = false) {
   const s = payload.summary;
-  const energyKpi = (s.wh_per_mi && s.wh_per_mi > 0)
-    ? ['Est. Energy (EPA)', `${Math.round(s.wh_per_mi)} Wh/mi`, `${(s.trip_ev_kwh || 0).toFixed(1)} kWh · Regen ${(s.trip_regen_kwh || 0).toFixed(1)} kWh`]
-    : (s.mpg && s.mpg > 0
-      ? ['Est. Economy (EPA)', `${s.mpg.toFixed(1)} MPG`, `${(s.trip_fuel_gal || 0).toFixed(2)} gal · ${(s.vehicle_type || 'ice').toUpperCase()}`]
-      : ['Vehicle Model', `${(s.vehicle_segment || 'midsize_suv').replace(/_/g, ' ')}`, `${(s.vehicle_type || 'bev').toUpperCase()}`]);
+  const driveHrs = s.drive_min >= 120 ? `${(s.drive_min / 60).toFixed(1)} hr` : `${s.drive_min.toFixed(1)} min`;
+  const stopStr = s.stop_min > 0
+    ? (s.stop_min >= 120 ? `+ ${(s.stop_min / 60).toFixed(1)} hr stop` : `+ ${s.stop_min.toFixed(1)} min stop`)
+    : 'Non-stop';
 
   renderKPIs([
-    ['Distance', `${s.distance_km.toFixed(1)} km`, `${payload.legs.length} leg(s)`],
-    ['Drive / Stop Time', `${s.drive_min.toFixed(1)} min`, s.stop_min > 0 ? `+ ${s.stop_min.toFixed(1)} min stop` : 'Non-stop'],
-    ['Avg / Max Speed', `${s.mean_speed_kph.toFixed(1)} kph`, `Peak ${s.max_speed_kph.toFixed(1)} kph`],
-    ['Elevation & Grade', `+${Math.round(s.elevation_gain_m)} m`, `[${s.grade_min_pct.toFixed(1)}%, +${s.grade_max_pct.toFixed(1)}%]`],
-    ['Surface & Temp', `${s.weather_condition} (μ=${Number(s.road_friction_mu).toFixed(2)})`, `${s.amb_temp_mean_c.toFixed(1)}°C${s.cold_soak_active ? ' · Cold Soak' : ''}`],
-    energyKpi,
+    ['Distance', fmtDist(s.distance_km), `${payload.legs.length} leg(s)`],
+    ['Drive / Stop Time', driveHrs, stopStr],
+    ['Avg / Max Speed', fmtSpd(s.mean_speed_kph), `Peak ${fmtSpd(s.max_speed_kph)}`],
+    ['Elevation & Grade', `+${fmtElev(s.elevation_gain_m)}`, `[${s.grade_min_pct.toFixed(1)}%, +${s.grade_max_pct.toFixed(1)}%]`],
+    ['Surface & Temp', `${s.weather_condition} (μ=${Number(s.road_friction_mu).toFixed(2)})`, `${fmtTemp(s.amb_temp_mean_c)}${s.cold_soak_active ? ' · Cold Soak' : ''}`],
+    formatEnergyKpi(s),
   ]);
 
   $('cliCode').textContent = payload.cli_command || buildCliCommand();
   $('mapBadge').textContent = `${payload.title} · ${s.driving_style} · ${s.weather_condition} (μ=${Number(s.road_friction_mu).toFixed(2)})`;
 
-  // Render real-world snapped station cards if stops exist
   if (payload.stops && payload.stops.length > 0) {
     $('stopsBox').classList.remove('hidden');
     const sg = $('stopsGrid');
@@ -1015,39 +1522,47 @@ function renderRoutePayload(payload) {
       card.innerHTML = `
         <div class="st-title">${icon} ${st.name}</div>
         <div class="st-meta">${st.stop_type.replace(/_/g, ' ')}${kw}${plugs}</div>
-        <div class="st-meta">@ ${st.dist_km.toFixed(1)} km · Dwell ${st.duration_min.toFixed(1)} min · Source: ${st.source}${st.detour_km ? ` (${st.detour_km} km off-corridor)` : ''}</div>
+        <div class="st-meta">@ ${fmtDist(st.dist_km)} · Dwell ${st.duration_min.toFixed(0)} min · Source: ${st.source}${st.detour_km ? ` (${fmtDist(st.detour_km)} off-corridor)` : ''}</div>
       `;
+      card.addEventListener('click', () => {
+        if (mapGl && mapGlReady && !mapUseFallback) {
+          mapGl.flyTo({ center: [st.lon, st.lat], zoom: 12.5, duration: 550 });
+        }
+      });
       sg.appendChild(card);
     }
   } else {
     $('stopsBox').classList.add('hidden');
   }
 
+  updateMapGlData(payload, fitMap);
   drawAll();
 }
 
 function renderFleet(data) {
+  currentFleet = data;
   const fl = data.fleet;
   const sm = fl.summary;
   const tc = fl.tier_counts;
   renderKPIs([
     ['Fleet Size', `${fl.n_drivers} drivers`, `${fl.days} days · ${fl.region}`],
-    ['Total Trips', `${sm.total_trips}`, `${sm.total_distance_km.toFixed(1)} km total`],
+    ['Total Trips', `${sm.total_trips}`, `${fmtDist(sm.total_distance_km)} total`],
     ['Cohort Mix', `${tc.calm}C / ${tc.moderate}M / ${tc.aggressive}A`, '25% / 55% / 20% target'],
     ['Charge Stops', `${sm.total_charge_stops}`, `Refuel stops: ${sm.total_refuel_stops}`],
     ['Weather Mode', `${fl.weather}`, `Condition: ${fl.weather_condition || 'auto'}`],
   ]);
   $('cliCode').textContent = data.cli_command || buildCliCommand();
 
-  let html = `<table><thead><tr><th>Driver</th><th>Persona</th><th>Tier / z</th><th>Trips</th><th>Distance</th><th>Mean / Max kph</th><th>RMS Accel</th><th>Charge / Refuel</th></tr></thead><tbody>`;
+  const su = speedUnit();
+  let html = `<table><thead><tr><th>Driver</th><th>Persona</th><th>Tier / z</th><th>Trips</th><th>Distance</th><th>Mean / Max ${su}</th><th>RMS Accel</th><th>Charge / Refuel</th></tr></thead><tbody>`;
   for (const d of fl.drivers) {
     html += `<tr>
       <td><strong>${d.driver_id}</strong></td>
       <td>${d.persona}</td>
       <td>${d.driving_tier} (${d.aggressiveness_z >= 0 ? '+' : ''}${d.aggressiveness_z.toFixed(2)})</td>
       <td>${d.trips}</td>
-      <td>${d.distance_km.toFixed(1)} km</td>
-      <td>${d.mean_speed_kph.toFixed(1)} / ${d.max_speed_kph.toFixed(1)}</td>
+      <td>${fmtDist(d.distance_km)}</td>
+      <td>${convSpdKph(d.mean_speed_kph).toFixed(1)} / ${convSpdKph(d.max_speed_kph).toFixed(1)}</td>
       <td>${d.mean_a_rms_mps2.toFixed(3)} m/s²</td>
       <td>⚡ ${d.charge_stops} / ⛽ ${d.refuel_stops}</td>
     </tr>`;
@@ -1056,6 +1571,7 @@ function renderFleet(data) {
   $('fleetTableWrap').innerHTML = html;
 }
 
+// ---------- Canvas Helpers & Offline Map Fallback ----------
 function setupCanvas(canvas, cssH) {
   const dpr = Math.min(window.devicePixelRatio || 1, 2);
   const w = Math.max(280, canvas.clientWidth || 720);
@@ -1068,9 +1584,9 @@ function setupCanvas(canvas, cssH) {
 
 function cssVar(name) { return getComputedStyle(document.documentElement).getPropertyValue(name).trim(); }
 
-function drawMap() {
-  if (!currentPayload) return;
-  const { ctx, w, h } = setupCanvas($('mapCanvas'), 290);
+function drawMapFallback() {
+  if (!currentPayload || !mapUseFallback) return;
+  const { ctx, w, h } = setupCanvas($('mapCanvas'), 340);
   const fg = cssVar('--fg'), muted = cssVar('--muted'), grid = cssVar('--grid'), halo = cssVar('--halo');
   ctx.clearRect(0, 0, w, h);
 
@@ -1097,12 +1613,10 @@ function drawMap() {
   const oy = padY + ((h - padY * 2) - spanY * scale) * 0.5;
   const proj = (lat, lon) => [ox + (lon - minLon) * cosLat * scale, oy + (maxLat - lat) * scale];
 
-  // Grid
   ctx.strokeStyle = grid; ctx.lineWidth = 1;
   for (let i = 1; i < 8; i++) { const gx = (w * i) / 8; ctx.beginPath(); ctx.moveTo(gx, 0); ctx.lineTo(gx, h); ctx.stroke(); }
   for (let i = 1; i < 5; i++) { const gy = (h * i) / 5; ctx.beginPath(); ctx.moveTo(0, gy); ctx.lineTo(w, gy); ctx.stroke(); }
 
-  // Route casing + traffic segments
   ctx.lineCap = 'round'; ctx.lineJoin = 'round';
   for (const [coords] of currentPayload.segs) {
     if (coords.length < 4) continue;
@@ -1119,34 +1633,12 @@ function drawMap() {
     ctx.strokeStyle = TRAFFIC_COLORS[cIdx] || TRAFFIC_COLORS[0]; ctx.lineWidth = 3.6; ctx.stroke();
   }
 
-  // Anchor labels inside viewport
-  ctx.font = '600 11.5px system-ui, sans-serif';
-  const drawn = [];
-  for (const a of (currentPayload.anchors || [])) {
-    const [ax, ay] = proj(a.lat, a.lon);
-    if (ax < 14 || ax > w - 14 || ay < 22 || ay > h - 18) continue;
-    if (drawn.some(([dx, dy]) => Math.hypot(dx - ax, dy - ay) < 58)) continue;
-    drawn.push([ax, ay]);
-    ctx.beginPath(); ctx.arc(ax, ay, 3, 0, Math.PI * 2); ctx.fillStyle = fg; ctx.fill();
-    ctx.textAlign = ax > w * 0.72 ? 'right' : (ax < w * 0.25 ? 'left' : 'center');
-    const tx = ax > w * 0.72 ? ax - 6 : (ax < w * 0.25 ? ax + 6 : ax);
-    ctx.lineWidth = 3; ctx.strokeStyle = halo; ctx.strokeText(a.name.split(',')[0], tx, ay + 15);
-    ctx.fillStyle = muted; ctx.fillText(a.name.split(',')[0], tx, ay + 15);
-  }
-
-  // Real-world station pins
   for (const st of (currentPayload.stops || [])) {
     const [sx, sy] = proj(st.lat, st.lon);
-    ctx.beginPath(); ctx.arc(sx, sy, 8, 0, Math.PI * 2); ctx.fillStyle = 'rgba(56,189,248,0.28)'; ctx.fill();
     ctx.beginPath(); ctx.arc(sx, sy, 5, 0, Math.PI * 2); ctx.fillStyle = '#38bdf8'; ctx.fill();
     ctx.lineWidth = 2; ctx.strokeStyle = '#ffffff'; ctx.stroke();
-    ctx.font = '700 11.5px system-ui, sans-serif';
-    ctx.textAlign = 'center';
-    ctx.lineWidth = 3; ctx.strokeStyle = halo; ctx.strokeText(st.name.slice(0, 28), sx, sy - 11);
-    ctx.fillStyle = '#38bdf8'; ctx.fillText(st.name.slice(0, 28), sx, sy - 11);
   }
 
-  // Live vehicle marker
   const p = currentPayload.prof;
   if (p && p.lat && p.lat.length) {
     const [vx, vy] = proj(p.lat[ptIdx], p.lon[ptIdx]);
@@ -1156,101 +1648,469 @@ function drawMap() {
   }
 }
 
+// ---------- Synchronized Zoom & X-Axis Helpers ----------
+function getXArray(p) {
+  return xAxisMode === 'time' ? p.time_s : p.dist_km;
+}
+function getXBounds(p) {
+  const arr = getXArray(p);
+  const fullMin = arr[0] || 0;
+  const fullMax = Math.max(fullMin + 1e-4, arr[arr.length - 1] || 1);
+  const x0 = fullMin + zoomMinF * (fullMax - fullMin);
+  const x1 = fullMin + zoomMaxF * (fullMax - fullMin);
+  return { arr, fullMin, fullMax, x0, x1 };
+}
+function fmtXLabel(val, fullMax) {
+  if (xAxisMode === 'time') return fmtTimeVal(val, fullMax);
+  return fmtDist(val);
+}
+
+function updateZoomStatus() {
+  const span = zoomMaxF - zoomMinF;
+  if (!currentPayload || span >= 0.999) {
+    $('zoomStatus').textContent = 'Drag on chart or scroll wheel to zoom';
+    return;
+  }
+  const { fullMax, x0, x1 } = getXBounds(currentPayload.prof);
+  const pct = Math.max(1, Math.round(span * 100));
+  $('zoomStatus').textContent = `Window: ${pct}% (${fmtXLabel(x0, fullMax)} – ${fmtXLabel(x1, fullMax)})`;
+}
+
+function setZoomWindow(minF, maxF, redraw = true) {
+  const minSpan = 0.015;
+  let a = Math.max(0, Math.min(1, minF));
+  let b = Math.max(0, Math.min(1, maxF));
+  if (b - a < minSpan) {
+    const mid = 0.5 * (a + b);
+    a = Math.max(0, mid - minSpan * 0.5);
+    b = Math.min(1, a + minSpan);
+    a = Math.max(0, b - minSpan);
+  }
+  zoomMinF = a;
+  zoomMaxF = b;
+  updateZoomStatus();
+  if (redraw) { drawProfile(); drawEnergyProfile(); }
+}
+
+function zoomByFactor(factor, centerFrac = null) {
+  if (!currentPayload) return;
+  const curSpan = zoomMaxF - zoomMinF;
+  const c = centerFrac !== null
+    ? zoomMinF + centerFrac * curSpan
+    : 0.5 * (zoomMinF + zoomMaxF);
+  const newSpan = Math.min(1.0, Math.max(0.015, curSpan * factor));
+  let a = c - newSpan * (centerFrac !== null ? centerFrac : 0.5);
+  let b = a + newSpan;
+  if (a < 0) { b -= a; a = 0; }
+  if (b > 1) { a -= (b - 1); b = 1; }
+  setZoomWindow(Math.max(0, a), Math.min(1, b), true);
+}
+
+function panZoom(dir) {
+  const span = zoomMaxF - zoomMinF;
+  if (span >= 0.999) return;
+  const shift = span * 0.30 * dir;
+  let a = zoomMinF + shift, b = zoomMaxF + shift;
+  if (a < 0) { b -= a; a = 0; }
+  if (b > 1) { a -= (b - 1); b = 1; }
+  setZoomWindow(a, b, true);
+}
+
+function resetZoom(redraw = true) {
+  zoomMinF = 0.0;
+  zoomMaxF = 1.0;
+  updateZoomStatus();
+  if (redraw) { drawProfile(); drawEnergyProfile(); }
+}
+
+function drawDragSelection(ctx, canvas, padL, plotW, padT, plotH) {
+  if (!dragMoved || !dragCanvas) return;
+  const rect = canvas.getBoundingClientRect();
+  const xA = Math.min(Math.max(dragStartX - rect.left, padL), padL + plotW);
+  const xB = Math.min(Math.max(dragCurX - rect.left, padL), padL + plotW);
+  const left = Math.min(xA, xB), width = Math.abs(xB - xA);
+  if (width < 4) return;
+  ctx.fillStyle = 'rgba(56,189,248,0.22)';
+  ctx.fillRect(left, padT, width, plotH);
+  ctx.strokeStyle = '#38bdf8';
+  ctx.lineWidth = 1.2;
+  ctx.strokeRect(left, padT, width, plotH);
+}
+
+// ---------- Primary Plot: Velocity + Speed Limit + DEM Elevation ----------
 function drawProfile() {
   if (!currentPayload) return;
   const p = currentPayload.prof;
-  const dists = p.dist_km, spds = p.speed_kph, elevs = p.elev_m;
-  const n = dists.length;
-  const { ctx, w, h } = setupCanvas($('profCanvas'), 175);
+  const { arr: xs, fullMax, x0, x1 } = getXBounds(p);
+  const spds = p.speed_kph, sls = p.speed_limit_kph || [], elevs = p.elev_m;
+  const n = xs.length;
+  const canvas = $('profCanvas');
+  const { ctx, w, h } = setupCanvas(canvas, 185);
   const fg = cssVar('--fg'), muted = cssVar('--muted'), grid = cssVar('--grid');
   ctx.clearRect(0, 0, w, h);
 
-  const padL = 48, padR = 42, padT = 22, padB = 24;
+  const padL = 56, padR = 48, padT = 24, padB = 24;
   const plotW = w - padL - padR, plotH = h - padT - padB;
-  const maxD = dists[n - 1] || 1;
-  const minE = Math.floor((Math.min(...elevs) - 40) / 50) * 50;
-  const maxE = Math.max(minE + 100, Math.ceil((Math.max(...elevs) + 60) / 50) * 50);
-  const maxV = 150;
+  const xSpan = Math.max(1e-4, x1 - x0);
+  const xOf = x => padL + ((x - x0) / xSpan) * plotW;
 
-  const xOf = d => padL + (d / maxD) * plotW;
-  const yElev = e => padT + plotH - ((e - minE) / (maxE - minE)) * plotH;
-  const ySpd = v => padT + plotH - (Math.min(v, maxV) / maxV) * plotH;
+  // Compute elevation bounds over visible window
+  let vMinE = Infinity, vMaxE = -Infinity, vMaxSpd = 10;
+  for (let i = 0; i < n; i++) {
+    if (xs[i] < x0 - xSpan * 0.05 || xs[i] > x1 + xSpan * 0.05) continue;
+    const eDisp = convElevM(elevs[i]);
+    if (eDisp < vMinE) vMinE = eDisp;
+    if (eDisp > vMaxE) vMaxE = eDisp;
+    const vDisp = convSpdKph(spds[i]);
+    if (vDisp > vMaxSpd) vMaxSpd = vDisp;
+    if (sls[i] !== undefined) {
+      const slDisp = convSpdKph(sls[i]);
+      if (slDisp > vMaxSpd) vMaxSpd = slDisp;
+    }
+  }
+  if (!isFinite(vMinE)) { vMinE = 0; vMaxE = 100; }
+  const eStep = isImp() ? 100 : 50;
+  const minE = Math.floor((vMinE - eStep * 0.6) / eStep) * eStep;
+  const maxE = Math.max(minE + eStep * 2, Math.ceil((vMaxE + eStep * 0.8) / eStep) * eStep);
+  const maxV = speedUnit() === 'mph' ? Math.max(85, Math.ceil((vMaxSpd + 10) / 10) * 10) : Math.max(140, Math.ceil((vMaxSpd + 15) / 10) * 10);
 
-  ctx.strokeStyle = grid; ctx.lineWidth = 1; ctx.font = '11.5px system-ui, sans-serif';
+  const yElev = eDisp => padT + plotH - ((eDisp - minE) / (maxE - minE)) * plotH;
+  const ySpd = vDisp => padT + plotH - (Math.min(vDisp, maxV) / maxV) * plotH;
+
+  // Grid & axes
+  ctx.strokeStyle = grid; ctx.lineWidth = 1; ctx.font = '11px system-ui, sans-serif';
   for (let i = 0; i <= 3; i++) {
     const f = i / 3, y = padT + plotH * (1 - f);
     ctx.beginPath(); ctx.moveTo(padL, y); ctx.lineTo(w - padR, y); ctx.stroke();
     ctx.fillStyle = muted;
-    ctx.textAlign = 'right'; ctx.fillText(Math.round(minE + (maxE - minE) * f) + 'm', padL - 6, y + 4);
+    ctx.textAlign = 'right'; ctx.fillText(Math.round(minE + (maxE - minE) * f) + elevUnit(), padL - 6, y + 4);
     ctx.textAlign = 'left'; ctx.fillText(Math.round(maxV * f), w - padR + 6, y + 4);
   }
 
-  // Elevation mountain fill
-  ctx.beginPath(); ctx.moveTo(xOf(dists[0]), padT + plotH);
-  for (let i = 0; i < n; i++) ctx.lineTo(xOf(dists[i]), yElev(elevs[i]));
-  ctx.lineTo(xOf(dists[n - 1]), padT + plotH); ctx.closePath();
+  // Clipped data region
+  ctx.save();
+  ctx.beginPath(); ctx.rect(padL, padT, plotW, plotH); ctx.clip();
+
+  // Elevation fill & stroke
+  ctx.beginPath(); ctx.moveTo(xOf(xs[0]), padT + plotH);
+  for (let i = 0; i < n; i++) ctx.lineTo(xOf(xs[i]), yElev(convElevM(elevs[i])));
+  ctx.lineTo(xOf(xs[n - 1]), padT + plotH); ctx.closePath();
   const g = ctx.createLinearGradient(0, padT, 0, padT + plotH);
-  g.addColorStop(0, 'rgba(56,189,248,0.34)'); g.addColorStop(1, 'rgba(56,189,248,0.03)');
+  g.addColorStop(0, 'rgba(56,189,248,0.32)'); g.addColorStop(1, 'rgba(56,189,248,0.03)');
   ctx.fillStyle = g; ctx.fill();
 
   ctx.beginPath();
-  for (let i = 0; i < n; i++) { const x = xOf(dists[i]), y = yElev(elevs[i]); if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y); }
-  ctx.strokeStyle = '#38bdf8'; ctx.lineWidth = 2; ctx.stroke();
+  for (let i = 0; i < n; i++) { const x = xOf(xs[i]), y = yElev(convElevM(elevs[i])); if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y); }
+  ctx.strokeStyle = '#38bdf8'; ctx.lineWidth = 1.8; ctx.stroke();
+
+  // Posted speed limit (subtle dashed)
+  if (sls.length === n) {
+    ctx.save(); ctx.setLineDash([4, 4]); ctx.strokeStyle = 'rgba(148,163,184,0.45)'; ctx.lineWidth = 1.2;
+    ctx.beginPath();
+    let started = false;
+    for (let i = 0; i < n; i++) {
+      if (sls[i] <= 1) { started = false; continue; }
+      const x = xOf(xs[i]), y = ySpd(convSpdKph(sls[i]));
+      if (!started) { ctx.moveTo(x, y); started = true; } else ctx.lineTo(x, y);
+    }
+    ctx.stroke(); ctx.restore();
+  }
 
   // Speed curve
   ctx.beginPath();
-  for (let i = 0; i < n; i++) { const x = xOf(dists[i]), y = ySpd(spds[i]); if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y); }
-  ctx.strokeStyle = '#f59e0b'; ctx.lineWidth = 1.9; ctx.stroke();
+  for (let i = 0; i < n; i++) { const x = xOf(xs[i]), y = ySpd(convSpdKph(spds[i])); if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y); }
+  ctx.strokeStyle = '#f59e0b'; ctx.lineWidth = 2.0; ctx.stroke();
 
-  // Station stop vertical lines
+  // Stop vertical markers
   for (const st of (currentPayload.stops || [])) {
-    const sx = xOf(st.dist_km);
-    ctx.save(); ctx.setLineDash([4, 4]); ctx.strokeStyle = 'rgba(56,189,248,0.65)';
+    const sxVal = xAxisMode === 'time' ? (st.start_time_s ?? 0) : st.dist_km;
+    const sx = xOf(sxVal);
+    if (sx < padL || sx > padL + plotW) continue;
+    ctx.save(); ctx.setLineDash([4, 4]); ctx.strokeStyle = 'rgba(34,211,238,0.65)';
     ctx.beginPath(); ctx.moveTo(sx, padT); ctx.lineTo(sx, padT + plotH); ctx.stroke();
-    ctx.fillStyle = '#38bdf8'; ctx.textAlign = 'center';
-    ctx.fillText(st.stop_type.replace(/_/g, '+'), Math.min(Math.max(sx, padL + 40), w - padR - 40), padT + plotH + 17);
     ctx.restore();
   }
 
   // Cursor
-  const cx = xOf(dists[ptIdx]);
-  ctx.strokeStyle = fg; ctx.lineWidth = 1.2;
-  ctx.beginPath(); ctx.moveTo(cx, padT); ctx.lineTo(cx, padT + plotH); ctx.stroke();
-  ctx.beginPath(); ctx.arc(cx, yElev(elevs[ptIdx]), 4, 0, Math.PI * 2); ctx.fillStyle = '#38bdf8'; ctx.fill();
-  ctx.beginPath(); ctx.arc(cx, ySpd(spds[ptIdx]), 4, 0, Math.PI * 2); ctx.fillStyle = '#f59e0b'; ctx.fill();
+  const cx = xOf(xs[ptIdx]);
+  if (cx >= padL && cx <= padL + plotW) {
+    ctx.strokeStyle = fg; ctx.lineWidth = 1.2;
+    ctx.beginPath(); ctx.moveTo(cx, padT); ctx.lineTo(cx, padT + plotH); ctx.stroke();
+    ctx.beginPath(); ctx.arc(cx, yElev(convElevM(elevs[ptIdx])), 4, 0, Math.PI * 2); ctx.fillStyle = '#38bdf8'; ctx.fill();
+    ctx.beginPath(); ctx.arc(cx, ySpd(convSpdKph(spds[ptIdx])), 4, 0, Math.PI * 2); ctx.fillStyle = '#f59e0b'; ctx.fill();
+  }
 
-  ctx.font = '600 12px system-ui, sans-serif';
-  ctx.textAlign = 'left'; ctx.fillStyle = '#38bdf8'; ctx.fillText('DEM Elevation (m)', padL + 4, 15);
-  ctx.textAlign = 'right'; ctx.fillStyle = '#f59e0b'; ctx.fillText('Speed (kph)', w - padR - 4, 15);
-  ctx.font = '11.5px system-ui, sans-serif'; ctx.fillStyle = muted;
-  ctx.textAlign = 'left'; ctx.fillText('0 km', padL, padT + plotH + 17);
-  ctx.textAlign = 'right'; ctx.fillText(maxD.toFixed(1) + ' km', w - padR, padT + plotH + 17);
+  drawDragSelection(ctx, canvas, padL, plotW, padT, plotH);
+  ctx.restore();
 
-  $('profCanvas')._plot = { padL, plotW, maxD };
+  // Header legend & X ticks
+  ctx.font = '600 11.5px system-ui, sans-serif';
+  ctx.textAlign = 'left'; ctx.fillStyle = '#38bdf8'; ctx.fillText(`DEM Elevation (${elevUnit()})`, padL + 4, 15);
+  ctx.textAlign = 'right'; ctx.fillStyle = '#f59e0b'; ctx.fillText(`Speed (${speedUnit()})  ·  - - Limit`, w - padR - 4, 15);
+
+  ctx.font = '11px system-ui, sans-serif'; ctx.fillStyle = muted;
+  for (let i = 0; i <= 4; i++) {
+    const f = i / 4;
+    const xVal = x0 + f * xSpan;
+    const px = padL + f * plotW;
+    ctx.textAlign = i === 0 ? 'left' : (i === 4 ? 'right' : 'center');
+    ctx.fillText(fmtXLabel(xVal, fullMax), px, padT + plotH + 17);
+  }
+
+  canvas._plot = { padL, plotW, x0, x1 };
+}
+
+// ---------- Secondary Plot: EV / Fuel Range Remaining, Energy %, Plug-In Status (or Wheel Power) ----------
+function drawEnergyProfile() {
+  if (!currentPayload) return;
+  const p = currentPayload.prof;
+  const s = currentPayload.summary || {};
+  const vtype = (s.vehicle_type || 'bev').toLowerCase();
+  const { arr: xs, fullMax, x0, x1 } = getXBounds(p);
+  const n = xs.length;
+  const canvas = $('energyCanvas');
+  const { ctx, w, h } = setupCanvas(canvas, 160);
+  const fg = cssVar('--fg'), muted = cssVar('--muted'), grid = cssVar('--grid');
+  ctx.clearRect(0, 0, w, h);
+
+  const padL = 56, padR = 48, padT = 24, padB = 24;
+  const plotW = w - padL - padR, plotH = h - padT - padB;
+  const xSpan = Math.max(1e-4, x1 - x0);
+  const xOf = x => padL + ((x - x0) / xSpan) * plotW;
+
+  if (secPlotMode === 'power') {
+    const wp = p.wheel_power_kw || new Array(n).fill(0);
+    let minP = -30, maxP = 60;
+    for (let i = 0; i < n; i++) {
+      if (xs[i] < x0 - xSpan * 0.05 || xs[i] > x1 + xSpan * 0.05) continue;
+      if (wp[i] < minP) minP = wp[i];
+      if (wp[i] > maxP) maxP = wp[i];
+    }
+    minP = Math.floor(minP / 20) * 20;
+    maxP = Math.max(40, Math.ceil(maxP / 20) * 20);
+    const yP = v => padT + plotH - ((v - minP) / Math.max(1, maxP - minP)) * plotH;
+    const yZero = yP(0);
+
+    ctx.strokeStyle = grid; ctx.lineWidth = 1; ctx.font = '11px system-ui, sans-serif';
+    for (let i = 0; i <= 3; i++) {
+      const f = i / 3, y = padT + plotH * (1 - f);
+      ctx.beginPath(); ctx.moveTo(padL, y); ctx.lineTo(w - padR, y); ctx.stroke();
+      ctx.fillStyle = muted;
+      ctx.textAlign = 'right'; ctx.fillText(Math.round(minP + (maxP - minP) * f) + ' kW', padL - 6, y + 4);
+    }
+
+    ctx.save(); ctx.beginPath(); ctx.rect(padL, padT, plotW, plotH); ctx.clip();
+    ctx.strokeStyle = 'rgba(148,163,184,0.45)'; ctx.lineWidth = 1;
+    ctx.beginPath(); ctx.moveTo(padL, yZero); ctx.lineTo(padL + plotW, yZero); ctx.stroke();
+
+    // Positive traction fill + negative regen fill
+    for (let i = 1; i < n; i++) {
+      const xa = xOf(xs[i - 1]), xb = xOf(xs[i]);
+      if (xb < padL || xa > padL + plotW) continue;
+      const ya = yP(wp[i - 1]), yb = yP(wp[i]);
+      ctx.beginPath(); ctx.moveTo(xa, yZero); ctx.lineTo(xa, ya); ctx.lineTo(xb, yb); ctx.lineTo(xb, yZero); ctx.closePath();
+      ctx.fillStyle = (wp[i] + wp[i - 1]) >= 0 ? 'rgba(249,115,22,0.22)' : 'rgba(34,197,94,0.28)';
+      ctx.fill();
+    }
+    ctx.beginPath();
+    for (let i = 0; i < n; i++) { const x = xOf(xs[i]), y = yP(wp[i]); if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y); }
+    ctx.strokeStyle = '#fb923c'; ctx.lineWidth = 1.8; ctx.stroke();
+
+    const cx = xOf(xs[ptIdx]);
+    if (cx >= padL && cx <= padL + plotW) {
+      ctx.strokeStyle = fg; ctx.lineWidth = 1.2;
+      ctx.beginPath(); ctx.moveTo(cx, padT); ctx.lineTo(cx, padT + plotH); ctx.stroke();
+      ctx.beginPath(); ctx.arc(cx, yP(wp[ptIdx]), 4, 0, Math.PI * 2); ctx.fillStyle = wp[ptIdx] >= 0 ? '#fb923c' : '#22c55e'; ctx.fill();
+    }
+    drawDragSelection(ctx, canvas, padL, plotW, padT, plotH);
+    ctx.restore();
+
+    ctx.font = '600 11.5px system-ui, sans-serif';
+    ctx.textAlign = 'left'; ctx.fillStyle = '#fb923c'; ctx.fillText('Wheel Power: Traction (+kW)', padL + 4, 15);
+    ctx.textAlign = 'right'; ctx.fillStyle = '#22c55e'; ctx.fillText('Braking / Regen (−kW)', w - padR - 4, 15);
+  } else {
+    // Range & Energy % + Plug-In status
+    const evR = p.ev_range_mi || [];
+    const flR = p.fuel_range_mi || [];
+    const totR = p.est_range_mi || [];
+    const enPct = p.energy_pct || [];
+    const plug = p.plugged_in || [];
+    const chgKw = p.charger_kw || [];
+    const showEv = (vtype === 'bev' || vtype === 'phev');
+    const showFuel = (vtype === 'phev' || vtype === 'hybrid' || vtype === 'ice');
+
+    let maxR = 40;
+    for (let i = 0; i < n; i++) {
+      if (showEv) maxR = Math.max(maxR, convRangeMi(evR[i] || 0));
+      if (showFuel) maxR = Math.max(maxR, convRangeMi(flR[i] || 0));
+      maxR = Math.max(maxR, convRangeMi(totR[i] || 0));
+    }
+    const rStep = 50;
+    maxR = Math.ceil((maxR + 15) / rStep) * rStep;
+
+    const yRng = rDisp => padT + plotH - (Math.max(0, rDisp) / maxR) * plotH;
+    const yPct = pct => padT + plotH - (Math.min(100, Math.max(0, pct)) / 100) * plotH;
+
+    ctx.strokeStyle = grid; ctx.lineWidth = 1; ctx.font = '11px system-ui, sans-serif';
+    for (let i = 0; i <= 3; i++) {
+      const f = i / 3, y = padT + plotH * (1 - f);
+      ctx.beginPath(); ctx.moveTo(padL, y); ctx.lineTo(w - padR, y); ctx.stroke();
+      ctx.fillStyle = muted;
+      ctx.textAlign = 'right'; ctx.fillText(Math.round(maxR * f) + ' ' + distUnit(), padL - 6, y + 4);
+      ctx.textAlign = 'left'; ctx.fillText(Math.round(100 * f) + '%', w - padR + 6, y + 4);
+    }
+
+    ctx.save(); ctx.beginPath(); ctx.rect(padL, padT, plotW, plotH); ctx.clip();
+
+    // Plug-in shaded windows (especially clear on Time axis)
+    for (let i = 0; i < n; i++) {
+      if (plug[i] === 1) {
+        let j = i;
+        while (j + 1 < n && plug[j + 1] === 1) j++;
+        const xa = xOf(xs[i]), xb = Math.max(xa + 5, xOf(xs[j]));
+        const isL2 = (chgKw[i] || 0) <= 20;
+        ctx.fillStyle = isL2 ? 'rgba(129,140,248,0.22)' : 'rgba(34,211,238,0.22)';
+        ctx.fillRect(xa, padT, xb - xa, plotH);
+        ctx.fillStyle = isL2 ? '#818cf8' : '#22d3ee';
+        ctx.font = '700 10px system-ui, sans-serif';
+        ctx.textAlign = 'center';
+        if (xb - xa >= 28) ctx.fillText(`⚡${Math.round(chgKw[i] || 0)}kW`, 0.5 * (xa + xb), padT + 13);
+        i = j;
+      }
+    }
+
+    // Energy / SOC % dashed reference curve (right Y axis)
+    ctx.save(); ctx.setLineDash([4, 3]); ctx.strokeStyle = 'rgba(34,197,94,0.85)'; ctx.lineWidth = 1.6;
+    ctx.beginPath();
+    for (let i = 0; i < n; i++) { const x = xOf(xs[i]), y = yPct(enPct[i] || 0); if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y); }
+    ctx.stroke(); ctx.restore();
+
+    // Fuel range curve (Hybrid / ICE / PHEV)
+    if (showFuel) {
+      ctx.beginPath();
+      for (let i = 0; i < n; i++) { const x = xOf(xs[i]), y = yRng(convRangeMi(flR[i] || 0)); if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y); }
+      ctx.strokeStyle = '#f59e0b'; ctx.lineWidth = 2.1; ctx.stroke();
+    }
+
+    // EV range curve (BEV / PHEV)
+    if (showEv) {
+      ctx.beginPath(); ctx.moveTo(xOf(xs[0]), padT + plotH);
+      for (let i = 0; i < n; i++) ctx.lineTo(xOf(xs[i]), yRng(convRangeMi(evR[i] || 0)));
+      ctx.lineTo(xOf(xs[n - 1]), padT + plotH); ctx.closePath();
+      const ge = ctx.createLinearGradient(0, padT, 0, padT + plotH);
+      ge.addColorStop(0, 'rgba(34,211,238,0.26)'); ge.addColorStop(1, 'rgba(34,211,238,0.02)');
+      ctx.fillStyle = ge; ctx.fill();
+
+      ctx.beginPath();
+      for (let i = 0; i < n; i++) { const x = xOf(xs[i]), y = yRng(convRangeMi(evR[i] || 0)); if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y); }
+      ctx.strokeStyle = '#22d3ee'; ctx.lineWidth = 2.2; ctx.stroke();
+    }
+
+    // Cursor
+    const cx = xOf(xs[ptIdx]);
+    if (cx >= padL && cx <= padL + plotW) {
+      ctx.strokeStyle = fg; ctx.lineWidth = 1.2;
+      ctx.beginPath(); ctx.moveTo(cx, padT); ctx.lineTo(cx, padT + plotH); ctx.stroke();
+      if (showEv) { ctx.beginPath(); ctx.arc(cx, yRng(convRangeMi(evR[ptIdx] || 0)), 4, 0, Math.PI * 2); ctx.fillStyle = '#22d3ee'; ctx.fill(); }
+      if (showFuel) { ctx.beginPath(); ctx.arc(cx, yRng(convRangeMi(flR[ptIdx] || 0)), 4, 0, Math.PI * 2); ctx.fillStyle = '#f59e0b'; ctx.fill(); }
+      ctx.beginPath(); ctx.arc(cx, yPct(enPct[ptIdx] || 0), 3.5, 0, Math.PI * 2); ctx.fillStyle = '#22c55e'; ctx.fill();
+    }
+
+    drawDragSelection(ctx, canvas, padL, plotW, padT, plotH);
+    ctx.restore();
+
+    // Header legends
+    ctx.font = '600 11.5px system-ui, sans-serif';
+    ctx.textAlign = 'left';
+    if (vtype === 'phev') {
+      ctx.fillStyle = '#22d3ee'; ctx.fillText(`EV Range (${distUnit()})`, padL + 4, 15);
+      ctx.fillStyle = '#f59e0b'; ctx.fillText(`· Fuel Range (${distUnit()})`, padL + 102, 15);
+    } else if (vtype === 'bev') {
+      ctx.fillStyle = '#22d3ee'; ctx.fillText(`EV Range Remaining (${distUnit()})`, padL + 4, 15);
+    } else {
+      ctx.fillStyle = '#f59e0b'; ctx.fillText(`Fuel Range Remaining (${distUnit()})`, padL + 4, 15);
+    }
+    ctx.textAlign = 'right'; ctx.fillStyle = '#22c55e';
+    const pctLabel = vtype === 'bev' ? '- - Battery SOC (%)' : (vtype === 'phev' ? '- - Combined Energy (%)' : '- - Fuel Tank (%)');
+    ctx.fillText(pctLabel + (p.plugged_in && p.plugged_in.some(v => v === 1) ? '  ·  ■ Plugged In' : ''), w - padR - 4, 15);
+  }
+
+  // Bottom X ticks
+  ctx.font = '11px system-ui, sans-serif'; ctx.fillStyle = muted;
+  for (let i = 0; i <= 4; i++) {
+    const f = i / 4;
+    const xVal = x0 + f * xSpan;
+    const px = padL + f * plotW;
+    ctx.textAlign = i === 0 ? 'left' : (i === 4 ? 'right' : 'center');
+    ctx.fillText(fmtXLabel(xVal, fullMax), px, padT + plotH + 17);
+  }
+
+  canvas._plot = { padL, plotW, x0, x1 };
 }
 
 function updateHUD() {
   if (!currentPayload) return;
   const p = currentPayload.prof;
+  const s = currentPayload.summary || {};
+  const vtype = (s.vehicle_type || 'bev').toLowerCase();
   const n = p.dist_km.length;
   ptIdx = Math.min(ptIdx, n - 1);
   $('scrub').max = String(n - 1);
   $('scrub').value = String(ptIdx);
-  $('hudDist').textContent = `${p.dist_km[ptIdx].toFixed(1)} / ${currentPayload.summary.distance_km.toFixed(1)} km`;
-  $('hudSpd').textContent = `${p.speed_kph[ptIdx].toFixed(1)} kph`;
-  $('hudElev').textContent = `${Math.round(p.elev_m[ptIdx])} m`;
+
+  const totalT = p.time_s[n - 1] || 1;
+  $('hudTime').textContent = fmtTimeVal(p.time_s[ptIdx] || 0, totalT);
+  $('hudDist').textContent = `${convDistKm(p.dist_km[ptIdx]).toFixed(1)} / ${fmtDist(s.distance_km)}`;
+  $('hudSpd').textContent = fmtSpd(p.speed_kph[ptIdx]);
+  $('hudElev').textContent = fmtElev(p.elev_m[ptIdx]);
   const g = p.grade_pct[ptIdx];
   $('hudGrade').textContent = `${g >= 0 ? '+' : ''}${g.toFixed(1)}%`;
   $('hudGrade').style.color = Math.abs(g) >= 5 ? (g > 0 ? '#ef4444' : '#38bdf8') : '';
-  $('hudTemp').textContent = `${p.temp_c[ptIdx].toFixed(1)}°C`;
+  $('hudTemp').textContent = fmtTemp(p.temp_c[ptIdx]);
+
+  const evR = p.ev_range_mi ? p.ev_range_mi[ptIdx] : 0;
+  const flR = p.fuel_range_mi ? p.fuel_range_mi[ptIdx] : 0;
+  const pct = p.energy_pct ? p.energy_pct[ptIdx] : 0;
+  if (vtype === 'phev') {
+    $('hudRange').textContent = `EV ${fmtRange(evR)} · Fuel ${fmtRange(flR)}`;
+    $('hudRange').style.color = '#22d3ee';
+  } else if (vtype === 'bev') {
+    $('hudRange').textContent = `EV ${fmtRange(evR)} (${Math.round(pct)}%)`;
+    $('hudRange').style.color = '#22d3ee';
+  } else {
+    $('hudRange').textContent = `Fuel ${fmtRange(flR)} (${Math.round(pct)}%)`;
+    $('hudRange').style.color = '#f59e0b';
+  }
+
+  const isPlugged = p.plugged_in && p.plugged_in[ptIdx] === 1;
+  const isRefuel = p.refueling && p.refueling[ptIdx] === 1;
+  const badge = $('hudPlug');
+  if (isPlugged) {
+    badge.classList.remove('hidden');
+    badge.textContent = `⚡ PLUGGED IN (${Math.round((p.charger_kw && p.charger_kw[ptIdx]) || 0)} kW)`;
+    badge.style.color = '#22d3ee';
+    badge.style.borderColor = 'rgba(34,211,238,0.5)';
+  } else if (isRefuel) {
+    badge.classList.remove('hidden');
+    badge.textContent = '⛽ REFUELING';
+    badge.style.color = '#f59e0b';
+    badge.style.borderColor = 'rgba(245,158,11,0.5)';
+  } else {
+    badge.classList.add('hidden');
+  }
 }
 
-function drawAll() { updateHUD(); drawMap(); drawProfile(); }
+function drawAll() {
+  updateHUD();
+  updateMapVehicleMarker();
+  drawProfile();
+  drawEnergyProfile();
+}
 
 function tick(ts) {
   if (!playing || !currentPayload) return;
   if (!lastTs) lastTs = ts;
-  if (ts - lastTs >= 60) {
+  if (ts - lastTs >= 45) {
     lastTs = ts;
     ptIdx = (ptIdx + 1) % currentPayload.prof.dist_km.length;
     drawAll();
@@ -1265,7 +2125,92 @@ function downloadBlob(content, filename, mime) {
   a.click();
 }
 
-// Event bindings
+function rerenderActiveForUnits() {
+  if (activeMode === 'fleet' && currentFleet) {
+    renderFleet(currentFleet);
+  } else if (currentPayload) {
+    updateZoomStatus();
+    renderRoutePayload(currentPayload, false);
+  }
+}
+
+// ---------- Interactive Plot Scrub, Drag-to-Zoom, Wheel-Zoom & Double-Click Reset ----------
+function scrubPlotAtClientX(canvas, clientX) {
+  const info = canvas._plot;
+  if (!info || !currentPayload) return;
+  const rect = canvas.getBoundingClientRect();
+  const frac = Math.min(1, Math.max(0, (clientX - rect.left - info.padL) / info.plotW));
+  const targetX = info.x0 + frac * (info.x1 - info.x0);
+  const xs = getXArray(currentPayload.prof);
+  let best = 0, bestDiff = Infinity;
+  for (let i = 0; i < xs.length; i++) {
+    const df = Math.abs(xs[i] - targetX);
+    if (df < bestDiff) { bestDiff = df; best = i; }
+  }
+  ptIdx = best;
+  drawAll();
+}
+
+function bindPlotInteractions(canvas) {
+  canvas.addEventListener('pointerdown', (ev) => {
+    if (!currentPayload) return;
+    dragCanvas = canvas;
+    dragStartX = ev.clientX;
+    dragCurX = ev.clientX;
+    dragMoved = false;
+    canvas.setPointerCapture(ev.pointerId);
+  });
+
+  canvas.addEventListener('pointermove', (ev) => {
+    if (!currentPayload) return;
+    if (dragCanvas === canvas) {
+      dragCurX = ev.clientX;
+      if (Math.abs(dragCurX - dragStartX) > 6) {
+        dragMoved = true;
+        drawProfile();
+        drawEnergyProfile();
+      }
+    }
+  });
+
+  canvas.addEventListener('pointerup', (ev) => {
+    if (dragCanvas !== canvas) return;
+    const info = canvas._plot;
+    if (dragMoved && info && currentPayload) {
+      const rect = canvas.getBoundingClientRect();
+      const fA = Math.min(1, Math.max(0, (dragStartX - rect.left - info.padL) / info.plotW));
+      const fB = Math.min(1, Math.max(0, (dragCurX - rect.left - info.padL) / info.plotW));
+      const curSpan = zoomMaxF - zoomMinF;
+      const newMin = zoomMinF + Math.min(fA, fB) * curSpan;
+      const newMax = zoomMinF + Math.max(fA, fB) * curSpan;
+      dragCanvas = null; dragMoved = false;
+      setZoomWindow(newMin, newMax, true);
+    } else {
+      dragCanvas = null; dragMoved = false;
+      scrubPlotAtClientX(canvas, ev.clientX);
+    }
+  });
+
+  canvas.addEventListener('dblclick', () => resetZoom(true));
+
+  canvas.addEventListener('wheel', (ev) => {
+    if (!currentPayload || !canvas._plot) return;
+    ev.preventDefault();
+    if (ev.shiftKey) {
+      panZoom(ev.deltaY > 0 ? 1 : -1);
+      return;
+    }
+    const rect = canvas.getBoundingClientRect();
+    const info = canvas._plot;
+    const frac = Math.min(1, Math.max(0, (ev.clientX - rect.left - info.padL) / info.plotW));
+    zoomByFactor(ev.deltaY < 0 ? 0.65 : 1.5, frac);
+  }, { passive: false });
+}
+
+bindPlotInteractions($('profCanvas'));
+bindPlotInteractions($('energyCanvas'));
+
+// ---------- Event Bindings ----------
 document.querySelectorAll('.tab').forEach(btn => btn.addEventListener('click', () => {
   activeMode = btn.dataset.mode;
   syncModeUI();
@@ -1285,6 +2230,47 @@ $('addStopBtn').addEventListener('click', () => {
 ['originSel', 'destSel', 'dtInput', 'styleSel', 'trafficSel', 'condSel', 'weatherSel', 'stopModeSel', 'autoKmInput', 'dwellInput', 'maxDriveHrsInput', 'vehSegSel', 'vehTypeSel', 'evRangeInput', 'cadenceSel', 'fleetDrivers', 'fleetDays', 'fleetStartDate']
   .forEach(id => $(id).addEventListener('change', () => { $('cliCode').textContent = buildCliCommand(); }));
 $('runBtn').addEventListener('click', runSimulation);
+
+// Units toggles
+$('unitSysSel').addEventListener('change', () => {
+  unitSystem = $('unitSysSel').value;
+  rerenderActiveForUnits();
+});
+$('speedUnitSel').addEventListener('change', () => {
+  speedUnitOverride = $('speedUnitSel').value;
+  rerenderActiveForUnits();
+});
+
+// Plot toolbar toggles
+$('xDistBtn').addEventListener('click', () => {
+  xAxisMode = 'dist';
+  $('xDistBtn').classList.add('active'); $('xTimeBtn').classList.remove('active');
+  resetZoom(true);
+});
+$('xTimeBtn').addEventListener('click', () => {
+  xAxisMode = 'time';
+  $('xTimeBtn').classList.add('active'); $('xDistBtn').classList.remove('active');
+  resetZoom(true);
+});
+$('secRangeBtn').addEventListener('click', () => {
+  secPlotMode = 'range';
+  $('secRangeBtn').classList.add('active'); $('secPowerBtn').classList.remove('active');
+  drawEnergyProfile();
+});
+$('secPowerBtn').addEventListener('click', () => {
+  secPlotMode = 'power';
+  $('secPowerBtn').classList.add('active'); $('secRangeBtn').classList.remove('active');
+  drawEnergyProfile();
+});
+$('zoomInBtn').addEventListener('click', () => zoomByFactor(0.5));
+$('zoomOutBtn').addEventListener('click', () => zoomByFactor(2.0));
+$('panLeftBtn').addEventListener('click', () => panZoom(-1));
+$('panRightBtn').addEventListener('click', () => panZoom(1));
+$('zoomResetBtn').addEventListener('click', () => resetZoom(true));
+$('fitMapBtn').addEventListener('click', () => {
+  if (currentPayload && mapGl && mapGlReady && !mapUseFallback) updateMapGlData(currentPayload, true);
+});
+
 $('playBtn').addEventListener('click', () => {
   playing = !playing;
   $('playBtn').textContent = playing ? 'Pause' : 'Play';
@@ -1301,14 +2287,27 @@ $('copyCliBtn').addEventListener('click', () => {
 $('themeBtn').addEventListener('click', () => {
   const light = document.documentElement.classList.toggle('light');
   $('themeBtn').textContent = light ? 'Dark Mode' : 'Light Mode';
+  if (mapGl && !mapUseFallback) {
+    mapGlReady = false;
+    mapGl.setStyle(light ? STYLE_LIGHT : STYLE_DARK);
+  }
   drawAll();
 });
 $('csvBtn').addEventListener('click', () => {
   if (!currentPayload) return;
   const p = currentPayload.prof;
-  const rows = ['time_s,dist_km,speed_kph,elev_m,grade_pct,ambient_temp_c,lat,lon'];
+  const rows = ['time_s,dist_km,speed_kph,elev_m,grade_pct,ambient_temp_c,wheel_power_kw,ev_range_mi,fuel_range_mi,energy_pct,plugged_in,charger_kw,lat,lon'];
   for (let i = 0; i < p.dist_km.length; i++) {
-    rows.push([p.time_s[i], p.dist_km[i], p.speed_kph[i], p.elev_m[i], p.grade_pct[i], p.temp_c[i], p.lat[i], p.lon[i]].join(','));
+    rows.push([
+      p.time_s[i], p.dist_km[i], p.speed_kph[i], p.elev_m[i], p.grade_pct[i], p.temp_c[i],
+      (p.wheel_power_kw && p.wheel_power_kw[i]) ?? 0,
+      (p.ev_range_mi && p.ev_range_mi[i]) ?? 0,
+      (p.fuel_range_mi && p.fuel_range_mi[i]) ?? 0,
+      (p.energy_pct && p.energy_pct[i]) ?? 0,
+      (p.plugged_in && p.plugged_in[i]) ?? 0,
+      (p.charger_kw && p.charger_kw[i]) ?? 0,
+      p.lat[i], p.lon[i],
+    ].join(','));
   }
   downloadBlob(rows.join('\n'), `drivecycle_${currentPayload.region}.csv`, 'text/csv');
 });
@@ -1317,29 +2316,14 @@ $('jsonBtn').addEventListener('click', () => {
   downloadBlob(JSON.stringify(currentPayload, null, 2), `drivecycle_${currentPayload.region}.json`, 'application/json');
 });
 
-let dragging = false;
-function scrubChart(ev) {
-  const info = $('profCanvas')._plot;
-  if (!info || !currentPayload) return;
-  const rect = $('profCanvas').getBoundingClientRect();
-  const frac = Math.min(1, Math.max(0, (ev.clientX - rect.left - info.padL) / info.plotW));
-  const targetD = frac * info.maxD;
-  const dists = currentPayload.prof.dist_km;
-  let best = 0, bestDiff = Infinity;
-  for (let i = 0; i < dists.length; i++) {
-    const df = Math.abs(dists[i] - targetD);
-    if (df < bestDiff) { bestDiff = df; best = i; }
-  }
-  ptIdx = best;
+window.addEventListener('resize', () => {
+  if (mapGl && !mapUseFallback) mapGl.resize();
   drawAll();
-}
-$('profCanvas').addEventListener('pointerdown', ev => { dragging = true; scrubChart(ev); });
-window.addEventListener('pointermove', ev => { if (dragging) scrubChart(ev); });
-window.addEventListener('pointerup', () => { dragging = false; });
-window.addEventListener('resize', drawAll);
+});
 
 async function boot() {
-  // 1. Always load demo_data.json for instant presets & offline/GitHub Pages support
+  initMapGl();
+
   try {
     const r = await fetch('./demo_data.json');
     if (r.ok) {
@@ -1348,7 +2332,6 @@ async function boot() {
     }
   } catch (_) {}
 
-  // 2. Detect live local Python server (`drivecycle-gen ui`)
   try {
     const h = await fetch('/api/health', { cache: 'no-store' });
     if (h.ok) {
