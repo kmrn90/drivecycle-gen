@@ -981,15 +981,16 @@ def generate_road_trip(
         vspec = build_vehicle_spec(segment="midsize_suv", vehicle_type=inferred_type)
     else:
         vspec = vehicle
-        if vspec.vehicle_type == "bev":
-            plug_at_stops = True
-            refuel_at_stops = False
-        elif vspec.vehicle_type in ("ice", "hybrid"):
-            plug_at_stops = False
-            refuel_at_stops = True
-        elif vspec.vehicle_type == "phev" and not has_manual_stops and auto_stop_interval_km is None:
-            plug_at_stops = False
-            refuel_at_stops = True
+        if plug_at_stops or refuel_at_stops:
+            if vspec.vehicle_type == "bev":
+                plug_at_stops = True
+                refuel_at_stops = False
+            elif vspec.vehicle_type in ("ice", "hybrid"):
+                plug_at_stops = False
+                refuel_at_stops = True
+            elif vspec.vehicle_type == "phev" and not has_manual_stops and auto_stop_interval_km is None:
+                plug_at_stops = False
+                refuel_at_stops = True
 
     if auto_vehicle_stops is None:
         auto_vehicle_stops = explicit_vehicle and auto_stop_interval_km is None

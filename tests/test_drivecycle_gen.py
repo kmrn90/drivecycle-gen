@@ -506,7 +506,7 @@ def test_signal_delay_and_directional_turn_penalties() -> None:
     assert len(r_art1.segments) == 6
 
 
-def test_tunnel_dem_fix_ike_gauntlet_grade_and_fleet(tmp_path: Path) -> None:
+def test_tunnel_dem_fix_eisenhower_grade_and_fleet(tmp_path: Path) -> None:
     # 1. Verify tunnel DEM interpolation eliminates mountain-ridge spike over Eisenhower Tunnel
     lengths = np.array([1000.0, 1000.0, 1000.0, 2700.0, 1000.0], dtype=float)
     # Surface DEM spikes up to 3835 m ridge above the 2.7 km tunnel (segment index 3)
@@ -528,7 +528,7 @@ def test_tunnel_dem_fix_ike_gauntlet_grade_and_fleet(tmp_path: Path) -> None:
     t_ike = tm_den.temperature_at(datetime(2026, 7, 15, 14, 0), elevation_m=3401.0, lat=39.68)
     assert 10.5 <= (t_den - t_ike) <= 13.0
 
-    # 3. Verify sustained +7% Ike Gauntlet climb with grade_load_factor moderation (unladen vs towing)
+    # 3. Verify sustained +7% Eisenhower Grade climb with grade_load_factor moderation (unladen vs towing)
     ike_segs = [
         RouteSegment(
             length_m=1000.0,
@@ -780,7 +780,7 @@ def test_epa_road_load_segments_and_regen_top_of_charge_caps() -> None:
     assert v_hybrid.regen_rolling_60s_kwh_cap == 0.50 and v_hybrid.regen_power_cap_kw == 45.0
     assert v_ice.regen_efficiency == 0.0
 
-    # 2. Sustained 10 km -7.0% mountain descent (Ike Gauntlet grade) at 105 kph (29.2 m/s)
+    # 2. Sustained 10 km -7.0% mountain descent (Eisenhower Grade) at 105 kph (29.2 m/s)
     n_desc = 341
     t_desc = np.linspace(0.0, 340.0, n_desc)
     from drivecycle_gen.models import DriveCycle
@@ -1191,3 +1191,65 @@ def test_hybrid_option_b_routing_and_geocoding(tmp_path: Path) -> None:
     assert len(coord_hits) == 1
     assert abs(coord_hits[0]["lat"] - 30.2672) < 1e-4
     assert coord_hits[0]["source"] == "coords"
+
+
+def test_energy_equivalent_range_and_park_stop_carryover(tmp_path):
+    """Range remaining tracks true stored energy (no guess-o-meter swings) and park stops never refuel."""
+    import networkx as nx
+    from drivecycle_gen import COLORADO_I70_CORRIDOR, build_vehicle_spec
+    from drivecycle_gen.elevation import ElevationProvider
+    from drivecycle_gen.models import SoakEventRecord
+
+    # 8-mile +5.3% uphill out-and-back synthetic corridor
+    base = COLORADO_I70_CORRIDOR.anchors["silverthorne_base"]
+    top = COLORADO_I70_CORRIDOR.anchors["eisenhower_tunnel_east"]
+    G = nx.MultiDiGraph()
+    G.graph["crs"] = "epsg:4326"
+    G.add_node(0, y=base.lat, x=base.lon, highway="")
+    G.add_node(1, y=top.lat, x=top.lon, highway="")
+    G.add_edge(0, 1, length=12_800.0, highway="motorway", maxspeed="65 mph", name="I-70 E")
+    G.add_edge(1, 0, length=12_800.0, highway="motorway", maxspeed="65 mph", name="I-70 W")
+
+    class LinearGradeElevation(ElevationProvider):
+        def get_elevations(self, coords):
+            lons = np.array([c[1] for c in coords], dtype=float)
+            frac = np.clip((lons - base.lon) / max(top.lon - base.lon, 1e-6), 0.0, 1.0)
+            return 2675.0 + 683.0 * frac
+
+    prov = OSMnxRouteProvider(graph=G, elevation_provider=LinearGradeElevation(), cache_dir=tmp_path / "cache")
+    vspec = build_vehicle_spec("midsize_suv", "hybrid")
+
+    sched = generate_road_trip(
+        waypoints=[base, top, base],
+        region=COLORADO_I70_CORRIDOR,
+        route_provider=prov,
+        start_time=datetime(2026, 7, 11, 10, 0),
+        style="moderate",
+        stop_dwell_min=5.0,
+        plug_at_stops=False,
+        refuel_at_stops=False,
+        vehicle=vspec,
+        use_overpass=False,
+        dt_s=0.5,
+        seed=42,
+        cache_dir=str(tmp_path / "cache"),
+    )
+
+    soaks = [e for e in sched.manifest.events if isinstance(e, SoakEventRecord)]
+    assert len(soaks) == 1
+    assert soaks[0].stop_type == "park"
+    assert not soaks[0].refueled and not soaks[0].plugged_in
+
+    leg1 = sched.cycles["rt_leg01"]
+    leg2 = sched.cycles["rt_leg02"]
+    assert leg1.fuel_range_rem_mi is not None and leg2.fuel_range_rem_mi is not None
+
+    # Climbing 8 mi at ~5.3% grade should consume ~15-45 rated-equivalent mi (NOT a 200-mi guess-o-meter plunge)
+    drop_leg1 = float(leg1.fuel_range_rem_mi[0] - leg1.fuel_range_rem_mi[-1])
+    assert 10.0 < drop_leg1 < 55.0, f"Unexpected climb range drop: {drop_leg1:.1f} mi"
+
+    # Fuel range must be monotonically non-increasing across Leg 1, the unrefueled park stop, and Leg 2
+    assert float(np.max(np.diff(leg1.fuel_range_rem_mi))) <= 1e-6
+    assert float(leg2.fuel_range_rem_mi[0]) <= float(leg1.fuel_range_rem_mi[-1]) + 0.1
+    assert float(np.max(np.diff(leg2.fuel_range_rem_mi))) <= 1e-6
+    assert float(leg2.fuel_range_rem_mi[-1]) <= float(leg1.fuel_range_rem_mi[-1]) + 0.05

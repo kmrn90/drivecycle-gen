@@ -395,9 +395,6 @@ def estimate_cycle_energy(
 
     nom_ev_wh_mi = (ev_cap_kwh * 1000.0 / vehicle.ev_range_mi) if (ev_cap_kwh > 0.0 and vehicle.ev_range_mi > 0.0) else 320.0
     nom_fl_wh_mi = (fuel_cap_kwh * 1000.0 / vehicle.fuel_range_mi) if (fuel_cap_kwh > 0.0 and vehicle.fuel_range_mi > 0.0) else 1050.0
-    # Running smoothed consumption intensity (Wh/mi) for realistic real-time range-to-empty readout
-    ema_ev_wh_mi = nom_ev_wh_mi
-    ema_fl_wh_mi = nom_fl_wh_mi
 
     vtype = vehicle.vehicle_type
     reg_eff = vehicle.regen_efficiency
@@ -408,10 +405,8 @@ def estimate_cycle_energy(
     for i in range(n):
         dt_i = float(dt_arr[i])
         dt_h = dt_i / 3600.0
-        ema_alpha = min(0.02, dt_i / 600.0)  # dt-invariant ~10-min rolling window for realistic range readout
         vi = float(v[i])
         pw = float(p_wheel_kw[i])
-        d_mi = (vi * dt_i) * M_TO_MI
 
         ev_frac = (ev_rem_kwh / ev_cap_kwh) if ev_cap_kwh > 1e-6 else 0.0
         fl_frac = (fuel_rem_kwh / fuel_cap_kwh) if fuel_cap_kwh > 1e-6 else 0.0
@@ -454,9 +449,6 @@ def estimate_cycle_energy(
             step_kwh = prop_kw * dt_h
             ev_rem_kwh = max(0.0, ev_rem_kwh - step_kwh)
             total_ev_used_kwh += step_kwh
-            if d_mi > 1e-5:
-                inst_wh_mi = ((step_kwh - regen_kwh_step) * 1000.0) / d_mi
-                ema_ev_wh_mi = float(np.clip((1.0 - ema_alpha) * ema_ev_wh_mi + ema_alpha * float(np.clip(inst_wh_mi, 80.0, 1200.0)), 0.65 * nom_ev_wh_mi, 1.85 * nom_ev_wh_mi))
         elif vtype in ("hybrid", "phev"):
             # Hybrid propulsion draws from regen buffer first before burning fuel
             wheel_kwh = max(0.0, pw) * dt_h
@@ -467,9 +459,6 @@ def estimate_cycle_energy(
             fuel_kwh = (wheel_kwh / float(hyb_eff_arr[i])) + (float(aux_ice_kw[i]) / float(hyb_eff_arr[i])) * dt_h
             fuel_rem_kwh = max(0.0, fuel_rem_kwh - fuel_kwh)
             total_fuel_used_kwh += fuel_kwh
-            if d_mi > 1e-5:
-                inst_wh_mi = (fuel_kwh * 1000.0) / d_mi
-                ema_fl_wh_mi = float(np.clip((1.0 - ema_alpha) * ema_fl_wh_mi + ema_alpha * float(np.clip(inst_wh_mi, 300.0, 3500.0)), 0.65 * nom_fl_wh_mi, 1.85 * nom_fl_wh_mi))
         else:
             # Conventional ICE: speed-dependent efficiency + ~0.8 L/hr (~7.1 kW fuel) idle burn when stopped
             idle_kw = 7.1 if vi < 0.3 else 0.0
@@ -477,18 +466,15 @@ def estimate_cycle_energy(
             fuel_kwh = prop_kw * dt_h
             fuel_rem_kwh = max(0.0, fuel_rem_kwh - fuel_kwh)
             total_fuel_used_kwh += fuel_kwh
-            if d_mi > 1e-5:
-                inst_wh_mi = (fuel_kwh * 1000.0) / d_mi
-                ema_fl_wh_mi = float(np.clip((1.0 - ema_alpha) * ema_fl_wh_mi + ema_alpha * float(np.clip(inst_wh_mi, 400.0, 4500.0)), 0.65 * nom_fl_wh_mi, 1.85 * nom_fl_wh_mi))
 
         ev_frac_new = (ev_rem_kwh / ev_cap_kwh) if ev_cap_kwh > 1e-6 else 0.0
         fl_frac_new = (fuel_rem_kwh / fuel_cap_kwh) if fuel_cap_kwh > 1e-6 else 0.0
         ev_frac_arr[i] = ev_frac_new
         fuel_frac_arr[i] = fl_frac_new
 
-        # Blended remaining range (miles)
-        ev_mi_left = (ev_rem_kwh * 1000.0 / max(ema_ev_wh_mi, 100.0)) if ev_cap_kwh > 1e-6 else 0.0
-        fl_mi_left = (fuel_rem_kwh * 1000.0 / max(ema_fl_wh_mi, 250.0)) if fuel_cap_kwh > 1e-6 else 0.0
+        # True rated-equivalent range remaining (proportional directly to stored energy, no guess-o-meter swings)
+        ev_mi_left = (ev_rem_kwh * 1000.0 / max(nom_ev_wh_mi, 100.0)) if ev_cap_kwh > 1e-6 else 0.0
+        fl_mi_left = (fuel_rem_kwh * 1000.0 / max(nom_fl_wh_mi, 250.0)) if fuel_cap_kwh > 1e-6 else 0.0
         ev_range_arr[i] = ev_mi_left
         fuel_range_arr[i] = fl_mi_left
         est_range_arr[i] = ev_mi_left + fl_mi_left

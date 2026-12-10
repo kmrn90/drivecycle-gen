@@ -713,6 +713,7 @@
               <option value="both" selected>Charge + Refuel</option>
               <option value="charge">EV DC Fast Only</option>
               <option value="refuel">Refuel Only</option>
+              <option value="park">Park / Turnaround Only</option>
             </select>
           </div>
           <div class="field rt-only hidden">
@@ -1621,9 +1622,9 @@ function renderStopRows() {
 }
 
 const PRESET_SHORT_LABELS = {
-  ike_unladen: 'Ike Gauntlet (Unladen)',
-  ike_summer_tow: 'Ike Gauntlet (Heat Tow)',
-  ike_snow: 'Ike Gauntlet (Snow Tow)',
+  eisenhower_unladen: 'Eisenhower Climb (Unladen)',
+  eisenhower_summer_tow: 'Eisenhower Climb (Heat Tow)',
+  eisenhower_snow: 'Eisenhower Climb (Snow Tow)',
   denver_vail_stations: 'Denver → Vail',
   detroit_chicago_stations: 'Detroit → Chicago',
   detroit_la_cross_country: 'Detroit → Denver → LA',
@@ -1785,7 +1786,7 @@ function buildCliCommand() {
       + (akm > 0 ? ` --auto-stops-km ${akm}` : '')
       + maxHrs
       + vehFlags
-      + (sm === 'refuel' ? ' --no-plug --refuel-stops' : (sm === 'both' ? ' --refuel-stops' : ''))
+      + (sm === 'refuel' ? ' --no-plug --refuel-stops' : (sm === 'both' ? ' --refuel-stops' : (sm === 'park' ? ' --no-plug' : '')))
       + ` --stop-min ${$('dwellInput').value} --datetime ${dt} --style ${style} --weather ${weather} --condition ${cond} --load-factor ${load} --seed ${seed}`;
   }
   return `drivecycle-gen trip --region ${region} --from ${orig} --to ${dest}${stopSpec} --datetime ${dt} --style ${style}${vehFlags} --weather ${weather} --condition ${cond} --load-factor ${load}`

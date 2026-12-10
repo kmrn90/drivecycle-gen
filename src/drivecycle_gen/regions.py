@@ -351,7 +351,7 @@ GREAT_LAKES_CORRIDOR = RegionSpec(
 
 COLORADO_I70_CORRIDOR = RegionSpec(
     name="colorado_i70_corridor",
-    display_name="Denver Front Range & I-70 Rocky Mountain Corridor (Ike Gauntlet)",
+    display_name="Denver Front Range & I-70 Rocky Mountain Corridor (Eisenhower Grade)",
     north=40.15,
     south=39.45,
     east=-104.60,
@@ -507,7 +507,7 @@ COLORADO_I70_CORRIDOR = RegionSpec(
         ),
         "silverthorne_base": GeoPoint(
             id="silverthorne_base",
-            name="Silverthorne I-70 Exit 205 — Ike Gauntlet Base (2,670 m)",
+            name="Silverthorne I-70 Exit 205 — Eisenhower Grade Base (2,670 m)",
             lat=39.6295,
             lon=-106.0715,
             location_type="highway_dest",

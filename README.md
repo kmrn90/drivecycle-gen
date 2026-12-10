@@ -46,7 +46,7 @@ drivecycle-gen trip \
   --datetime 2026-01-15T07:45 --style aggressive --condition snow --map \
   --out outputs/jan_snow_commute
 
-# 5. Generate an Ike Gauntlet or Denver -> Vail road trip with automatic real-world station snapping
+# 5. Generate an Eisenhower Grade Climb or Denver -> Vail road trip with automatic real-world station snapping
 drivecycle-gen road-trip \
   --from denver_downtown --to vail_village --region colorado_i70_corridor \
   --auto-stops-km 95 --refuel-stops --datetime 2026-01-24T07:30 \
