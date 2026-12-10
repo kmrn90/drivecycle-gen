@@ -7,9 +7,8 @@ Generates physically consistent `vel(t)`, `accel(t)`, `grade(t)`, `elevation(t)`
 ## Architecture
 
 1. **Map & Routing (`routing.py`, `regions.py`, `elevation.py`):**
-   - Pluggable `RouteProvider` interface.
-   - `OSMnxRouteProvider` downloads and locally caches OpenStreetMap road graphs (`.graphml`) with speed limits, road classes, traffic signals/stop signs, curved road geometry, turn angles, and optional elevation/grade profiles.
-   - `ValhallaRouteProvider` connects to a public or self-hosted Valhalla server (`/route`, `/trace_attributes`, `/height`) with local JSON route caching for multi-state commutes and interstate road trips with real DEM elevation profiles.
+   - `OSMnxRouteProvider` downloads and locally caches OpenStreetMap road graphs (`.graphml`) with speed limits, road classes, traffic signals/stop signs, tunnel/bridge tags, curved road geometry, and stochastic turn- & signal-penalized A* routing — automatically using compact **Corridor Graphs** (highway backbone + local anchor streets) for multi-state and mountain interstate corridors.
+   - `OpenTopoDataProvider` fetches and locally caches USGS 3DEP 10 m DEM elevation profiles with tunnel/bridge portal interpolation and AASHTO road-class grade caps (zero raw maps or DEM tiles stored in git — everything is fetched and cached locally on demand).
    - Built-in **Metro Detroit → Royal Oak → Troy → Auburn Hills** (`metro_detroit_north`), **Great Lakes Road-Trip Corridors** (`great_lakes_corridor`: Detroit ↔ Chicago & Detroit ↔ Traverse City), and **Denver Front Range & I-70 Rocky Mountain Corridor** (`colorado_i70_corridor`: Denver Metro + Ike Gauntlet & Vail Pass) regions.
 2. **Real-World Driver Kinematics & Traffic (`kinematics.py`, `traffic.py`, [docs/DRIVER_BEHAVIOR_MODEL.md](docs/DRIVER_BEHAVIOR_MODEL.md)):**
    - Grounded in empirical U.S. field studies (**NHTSA National Traffic Speeds Survey III**, **SHRP2 Naturalistic Driving Study**, and **MDOT/MSU freeway speed evaluations**).
@@ -52,7 +51,7 @@ drivecycle-gen road-trip \
   --out outputs/denver_vail_winter
 
 # 6. Generate a multi-driver customer fleet (25/55/20% behavior mix + charging & refueling stops)
-drivecycle-gen fleet --region colorado_i70_corridor --router valhalla --drivers 10 --days 7 --condition auto --out outputs/fleet_10x7d
+drivecycle-gen fleet --region colorado_i70_corridor --drivers 10 --days 7 --condition auto --out outputs/fleet_10x7d
 
 # 7. Run tests
 pytest

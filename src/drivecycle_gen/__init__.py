@@ -27,7 +27,7 @@ from drivecycle_gen.models import (
 )
 from drivecycle_gen.personas import PERSONAS, PersonaSpec, get_persona
 from drivecycle_gen.regions import COLORADO_I70_CORRIDOR, GREAT_LAKES_CORRIDOR, METRO_DETROIT_NORTH, REGIONS, get_region
-from drivecycle_gen.routing import OSMnxRouteProvider, RouteProvider, ValhallaRouteProvider, decode_polyline6
+from drivecycle_gen.routing import OSMnxRouteProvider, RouteProvider
 from drivecycle_gen.scheduler import GeneratedFleet, GeneratedSchedule, generate_fleet, generate_road_trip, generate_schedule
 from drivecycle_gen.stations import CURATED_STATIONS, StationFinder
 from drivecycle_gen.traffic import (
@@ -85,13 +85,11 @@ __all__ = [
     "StationRecord",
     "TrafficProfile",
     "TripEventRecord",
-    "ValhallaRouteProvider",
     "VirtualLeadVehicle",
     "WeatherCondition",
     "build_map_viewer_html",
     "cold_soak_accel_factor",
     "compute_route_congestion",
-    "decode_polyline6",
     "export_cycle_geo_json",
     "export_cycle_mat",
     "export_cycle_npz",

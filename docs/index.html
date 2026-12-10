@@ -408,8 +408,8 @@
       </div>
 
       <div class="box" style="font-size:12px;color:var(--muted);">
-        <div style="font-weight:700;color:var(--fg);margin-bottom:4px;">Run Locally for Full OSMnx + Valhalla + Overpass</div>
-        Run <code style="color:var(--accent)">drivecycle-gen ui</code> locally to unlock arbitrary origin/destination routing, live OSM Overpass station queries, and 20 Hz <code>.npz</code> / <code>.mat</code> exports. On GitHub Pages, tweaking Driver Style, Road Friction (Dry/Rain/Snow/Ice), Traffic, and Towing Load dynamically re-synthesizes physics live over real Valhalla/OSM corridors.
+        <div style="font-weight:700;color:var(--fg);margin-bottom:4px;">Run Locally for Full OSMnx + USGS 3DEP + Overpass</div>
+        Run <code style="color:var(--accent)">drivecycle-gen ui</code> locally to unlock arbitrary origin/destination routing, live OSM Overpass station queries, and 20 Hz <code>.npz</code> / <code>.mat</code> exports. On GitHub Pages, tweaking Driver Style, Road Friction (Dry/Rain/Snow/Ice), Ambient Heat, Traffic, and Towing Load dynamically re-synthesizes physics live over real OSM road corridors.
       </div>
     </aside>
 
@@ -594,7 +594,7 @@ function loadPreset(pid) {
   currentPayload = structuredClone(pr);
   ptIdx = 0;
   renderRoutePayload(currentPayload);
-  setStatus(isLive ? 'Loaded preset. Adjust any settings and click Run Simulation for live Python routing.' : 'Loaded real Valhalla/OSM preset. Tweak style, weather friction, traffic, or towing load and click Run Simulation.');
+  setStatus(isLive ? 'Loaded preset. Adjust any settings and click Run Simulation for live Python routing.' : 'Loaded real OSM/DEM preset. Tweak style, weather friction, ambient heat, traffic, or towing load and click Run Simulation.');
 }
 
 function updateLoadLabel() {
@@ -613,20 +613,19 @@ function buildCliCommand() {
   const weather = $('weatherSel').value;
   const load = parseFloat($('loadRange').value).toFixed(1);
   const seed = $('seedInput').value || '42';
-  const router = region === 'metro_detroit_north' ? 'osmnx' : 'valhalla';
 
   if (activeMode === 'fleet') {
-    return `drivecycle-gen fleet --region ${region} --router ${router} --drivers ${$('fleetDrivers').value} --days ${$('fleetDays').value} --start-date ${$('fleetStartDate').value} --weather ${weather} --condition ${cond} --seed ${seed}`;
+    return `drivecycle-gen fleet --region ${region} --drivers ${$('fleetDrivers').value} --days ${$('fleetDays').value} --start-date ${$('fleetStartDate').value} --weather ${weather} --condition ${cond} --seed ${seed}`;
   }
   if (activeMode === 'road-trip') {
     const sm = $('stopModeSel').value;
     const akm = parseFloat($('autoKmInput').value || '0');
-    return `drivecycle-gen road-trip --region ${region} --router valhalla --from ${orig} --to ${dest}`
+    return `drivecycle-gen road-trip --region ${region} --from ${orig} --to ${dest}`
       + (akm > 0 ? ` --auto-stops-km ${akm}` : '')
       + (sm === 'refuel' ? ' --no-plug --refuel-stops' : (sm === 'both' ? ' --refuel-stops' : ''))
       + ` --stop-min ${$('dwellInput').value} --datetime ${dt} --style ${style} --weather ${weather} --condition ${cond} --load-factor ${load} --seed ${seed}`;
   }
-  return `drivecycle-gen trip --region ${region} --router ${router} --from ${orig} --to ${dest} --datetime ${dt} --style ${style} --weather ${weather} --condition ${cond} --load-factor ${load}`
+  return `drivecycle-gen trip --region ${region} --from ${orig} --to ${dest} --datetime ${dt} --style ${style} --weather ${weather} --condition ${cond} --load-factor ${load}`
     + (traffic !== 'auto' ? ` --traffic ${traffic}` : '') + ` --seed ${seed}`;
 }
 
@@ -646,7 +645,7 @@ function _towGradeTrimKph(gPct, elevM, ambC, loadFactor) {
   return (mech + therm) * 3.6;
 }
 
-// Client-side physics re-synthesis for static GitHub Pages mode (preserves real Valhalla/OSM geometry & DEM elevation)
+// Client-side physics re-synthesis for static GitHub Pages mode (preserves real OSM geometry & DEM elevation)
 function resynthesizeClientDemo() {
   if (!basePayload) return;
   const out = structuredClone(basePayload);
@@ -756,7 +755,6 @@ async function runSimulation() {
         weather: $('weatherSel').value,
         condition: $('condSel').value,
         load_factor: parseFloat($('loadRange').value),
-        router: $('regionSel').value === 'metro_detroit_north' ? 'osmnx' : 'valhalla',
         seed: parseInt($('seedInput').value || '42', 10),
       };
     } else if (activeMode === 'road-trip') {

@@ -8,11 +8,11 @@ from pathlib import Path
 
 import numpy as np
 
-from drivecycle_gen.elevation import MetroDetroitTerrainProvider
+from drivecycle_gen.elevation import MetroDetroitTerrainProvider, OpenTopoDataProvider
 from drivecycle_gen.kinematics import synthesize_drive_cycle
 from drivecycle_gen.models import ScheduleManifest, TripEventRecord
 from drivecycle_gen.regions import get_region
-from drivecycle_gen.routing import OSMnxRouteProvider, ValhallaRouteProvider
+from drivecycle_gen.routing import OSMnxRouteProvider
 from drivecycle_gen.scheduler import GeneratedSchedule, generate_fleet, generate_road_trip
 from drivecycle_gen.weather import get_temperature_model
 from drivecycle_gen.web import _config_payload, serialize_schedule_for_ui
@@ -31,7 +31,6 @@ def _run_trip_demo(
     weather: str,
     traffic: str | None,
     load_factor: float,
-    router: str,
     cache_dir: str,
 ) -> dict:
     region = get_region(region_name)
@@ -39,11 +38,8 @@ def _run_trip_demo(
     dest = region.anchors[dest_id]
     dt = datetime.fromisoformat(dt_str)
     rng = np.random.default_rng(42)
-    prov = (
-        ValhallaRouteProvider(cache_dir=cache_dir, elevation_provider=MetroDetroitTerrainProvider(), use_valhalla_height=True)
-        if router == "valhalla"
-        else OSMnxRouteProvider(cache_dir=cache_dir, elevation_provider=MetroDetroitTerrainProvider())
-    )
+    elev = OpenTopoDataProvider(cache_dir=cache_dir) if region_name != "metro_detroit_north" else MetroDetroitTerrainProvider()
+    prov = OSMnxRouteProvider(cache_dir=cache_dir, elevation_provider=elev)
     temp_model = get_temperature_model(
         mode=weather,
         reference_elevation_m=region.reference_elevation_m,
@@ -97,7 +93,7 @@ def _run_trip_demo(
         ground_truth={"mode": "trip"},
     )
     cmd = (
-        f"drivecycle-gen trip --region {region_name} --router {router} --from {origin_id} --to {dest_id} "
+        f"drivecycle-gen trip --region {region_name} --from {origin_id} --to {dest_id} "
         f"--datetime {dt_str} --style {style} --weather {weather} --condition {condition} --load-factor {load_factor:.1f}"
         + (f" --traffic {traffic}" if traffic else "")
     )
@@ -114,7 +110,6 @@ def _run_trip_demo(
         "condition": condition,
         "traffic": traffic or "auto",
         "load_factor": load_factor,
-        "router": router,
     }
     return payload
 
@@ -141,7 +136,8 @@ def _run_roadtrip_demo(
 ) -> dict:
     region = get_region(region_name)
     waypoints = [region.anchors[origin_id], *(region.anchors[s] for s in stop_ids), region.anchors[dest_id]]
-    prov = ValhallaRouteProvider(cache_dir=cache_dir, elevation_provider=MetroDetroitTerrainProvider(), use_valhalla_height=True)
+    elev = OpenTopoDataProvider(cache_dir=cache_dir) if region_name != "metro_detroit_north" else MetroDetroitTerrainProvider()
+    prov = OSMnxRouteProvider(cache_dir=cache_dir, elevation_provider=elev)
     sched = generate_road_trip(
         waypoints=waypoints,
         region=region,
@@ -162,7 +158,7 @@ def _run_roadtrip_demo(
         cache_dir=cache_dir,
     )
     cmd = (
-        f"drivecycle-gen road-trip --region {region_name} --router valhalla --from {origin_id} --to {dest_id} "
+        f"drivecycle-gen road-trip --region {region_name} --from {origin_id} --to {dest_id} "
         + (f"--stops {','.join(stop_ids)} " if stop_ids else "")
         + (f"--auto-stops-km {auto_stops_km:.0f} " if auto_stops_km else "")
         + ("--snap-stops " if snap_stops and stop_ids else "")
@@ -188,7 +184,6 @@ def _run_roadtrip_demo(
         "stop_min": stop_min,
         "auto_stops_km": auto_stops_km or 0,
         "snap_stops": snap_stops,
-        "router": "valhalla",
     }
     return payload
 
@@ -307,14 +302,13 @@ def main() -> None:
             weather="climatology",
             traffic="rush_hour",
             load_factor=1.0,
-            router="osmnx",
             cache_dir=cache_dir,
         ),
     ]
 
     # Sample 6-driver 7-day Colorado fleet for Fleet tab preview on GitHub Pages
     co_region = get_region("colorado_i70_corridor")
-    co_prov = ValhallaRouteProvider(cache_dir=cache_dir, elevation_provider=MetroDetroitTerrainProvider(), use_valhalla_height=True)
+    co_prov = OSMnxRouteProvider(cache_dir=cache_dir, elevation_provider=OpenTopoDataProvider(cache_dir=cache_dir))
     co_fleet = generate_fleet(
         region=co_region,
         route_provider=co_prov,
@@ -333,7 +327,7 @@ def main() -> None:
         "config": _config_payload(),
         "presets": presets,
         "sample_fleet": {
-            "cli_command": "drivecycle-gen fleet --region colorado_i70_corridor --router valhalla --drivers 6 --days 7 --start-date 2026-01-19 --condition auto",
+            "cli_command": "drivecycle-gen fleet --region colorado_i70_corridor --drivers 6 --days 7 --start-date 2026-01-19 --condition auto",
             "fleet": co_fleet.fleet_manifest,
         },
     }

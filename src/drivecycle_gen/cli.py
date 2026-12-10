@@ -27,34 +27,22 @@ from drivecycle_gen.models import (
 )
 from drivecycle_gen.personas import PERSONAS
 from drivecycle_gen.regions import REGIONS, get_region
-from drivecycle_gen.routing import OSMnxRouteProvider, RouteProvider, ValhallaRouteProvider
+from drivecycle_gen.routing import OSMnxRouteProvider, RouteProvider
 from drivecycle_gen.scheduler import GeneratedFleet, GeneratedSchedule, generate_fleet, generate_road_trip, generate_schedule
 from drivecycle_gen.weather import SEASON_PRESETS, get_temperature_model
 
 WEATHER_CHOICES = ["climatology", "open-meteo", *sorted(SEASON_PRESETS)]
 CONDITION_CHOICES = ["dry", "rain", "heavy_rain", "snow", "ice", "auto"]
 STYLE_CHOICES = ["calm", "moderate", "aggressive", "sample", "gentle", "mixed"]
-ROUTER_CHOICES = ["osmnx", "valhalla"]
 
 
 def _build_route_provider(
-    router: str,
     cache_dir: str,
     elevation: str,
-    valhalla_url: str,
+    region_name: str = "metro_detroit_north",
 ) -> RouteProvider:
-    elev = (
-        OpenTopoDataProvider(cache_dir=cache_dir)
-        if elevation == "opentopodata"
-        else MetroDetroitTerrainProvider()
-    )
-    if router == "valhalla":
-        return ValhallaRouteProvider(
-            base_url=valhalla_url,
-            cache_dir=cache_dir,
-            elevation_provider=elev,
-            use_valhalla_height=(elevation != "analytic"),
-        )
+    use_dem = elevation == "opentopodata" or (elevation == "auto" and region_name != "metro_detroit_north")
+    elev = OpenTopoDataProvider(cache_dir=cache_dir) if use_dem else MetroDetroitTerrainProvider()
     return OSMnxRouteProvider(cache_dir=cache_dir, elevation_provider=elev)
 
 
@@ -107,16 +95,14 @@ def _build_parser() -> argparse.ArgumentParser:
     tr.add_argument("--dt", type=float, default=0.05, help="Output sample step in seconds (default 0.05).")
     tr.add_argument("--grade-unit", default="percent", choices=["percent", "fraction"], help="Grade unit in exported files.")
     tr.add_argument("--seed", type=int, default=42, help="Deterministic RNG seed.")
-    tr.add_argument("--router", default="osmnx", choices=ROUTER_CHOICES, help="Routing backend (osmnx or valhalla).")
-    tr.add_argument("--valhalla-url", default=ValhallaRouteProvider.DEFAULT_PUBLIC_URL, help="Valhalla server base URL.")
-    tr.add_argument("--elevation", default="auto", choices=["auto", "analytic", "opentopodata"], help="Elevation source ('auto' uses Valhalla /height for valhalla, analytic for osmnx).")
+    tr.add_argument("--elevation", default="auto", choices=["auto", "analytic", "opentopodata"], help="Elevation source ('auto' uses USGS 3DEP DEM outside Metro Detroit).")
     tr.add_argument("--load-factor", type=float, default=1.0, help="Grade climbing load factor (1.0=unladen, 1.5-2.0=loaded/towing).")
     tr.add_argument("--formats", default="npz,mat", help="Comma-separated export formats (npz,mat).")
     tr.add_argument("--cache-dir", default="cache", help="Local map/elevation/weather cache directory.")
     tr.add_argument("--out", default="outputs/trip", help="Output directory.")
     tr.add_argument("--map", dest="make_map", action="store_true", help="Also generate offline map_view.html.")
 
-    rt = sub.add_parser("road-trip", help="Generate a multi-leg interstate road trip with mid-trip stops via Valhalla.")
+    rt = sub.add_parser("road-trip", help="Generate a multi-leg interstate road trip with real-world station stops.")
     rt.add_argument("--from", dest="origin", required=True, help="Start anchor ID or 'lat,lon'.")
     rt.add_argument("--to", dest="destination", required=True, help="End anchor ID or 'lat,lon'.")
     rt.add_argument("--stops", default="", help="Optional comma-separated intermediate waypoint anchor IDs or 'lat,lon'.")
@@ -132,8 +118,6 @@ def _build_parser() -> argparse.ArgumentParser:
     rt.add_argument("--style", default="moderate", choices=STYLE_CHOICES, help="Driver style or 'sample'.")
     rt.add_argument("--weather", default="climatology", choices=WEATHER_CHOICES, help="Ambient temperature source.")
     rt.add_argument("--condition", default="dry", choices=CONDITION_CHOICES, help="Road-surface weather/friction condition.")
-    rt.add_argument("--router", default="valhalla", choices=ROUTER_CHOICES, help="Routing backend (default: valhalla).")
-    rt.add_argument("--valhalla-url", default=ValhallaRouteProvider.DEFAULT_PUBLIC_URL, help="Valhalla server base URL.")
     rt.add_argument("--elevation", default="auto", choices=["auto", "analytic", "opentopodata"], help="Elevation source.")
     rt.add_argument("--dt", type=float, default=0.05, help="Output sample step in seconds (default 0.05).")
     rt.add_argument("--grade-unit", default="percent", choices=["percent", "fraction"], help="Grade unit in exported files.")
@@ -150,8 +134,7 @@ def _build_parser() -> argparse.ArgumentParser:
     fl.add_argument("--personas", default="", help="Optional comma-separated persona pool (default: all compatible with region).")
     fl.add_argument("--weather", default=None, choices=WEATHER_CHOICES, help="Ambient temp mode (default: date-driven climatology).")
     fl.add_argument("--condition", default="auto", choices=CONDITION_CHOICES, help="Road-surface weather condition (default: auto).")
-    fl.add_argument("--router", default="osmnx", choices=ROUTER_CHOICES, help="Routing backend (osmnx or valhalla).")
-    fl.add_argument("--valhalla-url", default=ValhallaRouteProvider.DEFAULT_PUBLIC_URL, help="Valhalla server base URL.")
+    fl.add_argument("--towing-share", type=float, default=0.0, help="Fraction of fleet drivers towing trailers (0.0-1.0).")
     fl.add_argument("--elevation", default="auto", choices=["auto", "analytic", "opentopodata"], help="Elevation source.")
     fl.add_argument("--dt", type=float, default=0.05, help="Output sample step in seconds.")
     fl.add_argument("--grade-unit", default="percent", choices=["percent", "fraction"], help="Grade unit.")
@@ -238,10 +221,9 @@ def main(argv: list[str] | None = None) -> int:
             cache_dir=args.cache_dir,
         )
         provider = _build_route_provider(
-            router=args.router,
             cache_dir=args.cache_dir,
             elevation=args.elevation,
-            valhalla_url=args.valhalla_url,
+            region_name=region.name,
         )
         route = provider.route(orig_pt, dest_pt, region, rng=rng)
         trip_id = f"trip_{depart_dt.strftime('%Y%m%d_%H%M')}"
@@ -325,10 +307,9 @@ def main(argv: list[str] | None = None) -> int:
     if args.cmd == "fleet":
         region = get_region(args.region)
         provider = _build_route_provider(
-            router=args.router,
             cache_dir=args.cache_dir,
             elevation=args.elevation,
-            valhalla_url=args.valhalla_url,
+            region_name=region.name,
         )
         persona_list = [p.strip() for p in args.personas.split(",") if p.strip()] or None
         start_dt = datetime.fromisoformat(args.start_date)
@@ -341,6 +322,7 @@ def main(argv: list[str] | None = None) -> int:
             start_date=start_dt,
             weather=args.weather,
             weather_condition=args.condition,
+            towing_share=args.towing_share,
             dt_s=args.dt,
             grade_unit=args.grade_unit,
             seed=args.seed,
@@ -376,10 +358,9 @@ def main(argv: list[str] | None = None) -> int:
         waypoints.append(parse_location(args.destination, region, "to"))
 
         provider = _build_route_provider(
-            router=args.router,
             cache_dir=args.cache_dir,
             elevation=args.elevation,
-            valhalla_url=args.valhalla_url,
+            region_name=region.name,
         )
         depart_dt = datetime.fromisoformat(args.start_dt)
         generated = generate_road_trip(

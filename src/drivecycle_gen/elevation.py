@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+import time
 from abc import ABC, abstractmethod
 from pathlib import Path
 
@@ -78,8 +79,9 @@ class OpenTopoDataProvider(ElevationProvider):
             data = json.loads(cache_file.read_text())
             return np.asarray(data["elevations"], dtype=float)
 
-        # Subsample if route has many points (OpenTopoData allows up to 100 locations/request)
-        max_pts = 95
+        # OpenTopoData allows up to 100 locations/request (1 req/s public limit).
+        # Sample up to 380 points across at most 4 chunked batches for crisp mountain DEM resolution.
+        max_pts = 380
         if len(coords) > max_pts:
             idx = np.linspace(0, len(coords) - 1, max_pts).round().astype(int)
             idx = np.unique(idx)
@@ -88,16 +90,25 @@ class OpenTopoDataProvider(ElevationProvider):
             idx = np.arange(len(coords))
             query_coords = coords
 
-        locations = "|".join(f"{lat:.5f},{lon:.5f}" for lat, lon in query_coords)
         url = f"{self.base_url}/{self.dataset}"
+        batch_size = 95
+        queried_all: list[float] = []
         try:
-            resp = requests.get(url, params={"locations": locations}, timeout=self.timeout_s)
-            resp.raise_for_status()
-            payload = resp.json()
-            raw = [r.get("elevation") for r in payload.get("results", [])]
-            if len(raw) != len(query_coords) or any(v is None for v in raw):
-                raise ValueError("Incomplete elevation response from OpenTopoData")
-            queried = np.asarray(raw, dtype=float)
+            for b_start in range(0, len(query_coords), batch_size):
+                if b_start > 0:
+                    time.sleep(1.05)
+                chunk = query_coords[b_start : b_start + batch_size]
+                locations = "|".join(f"{lat:.5f},{lon:.5f}" for lat, lon in chunk)
+                resp = requests.post(url, json={"locations": locations}, timeout=self.timeout_s)
+                if resp.status_code == 405:
+                    resp = requests.get(url, params={"locations": locations}, timeout=self.timeout_s)
+                resp.raise_for_status()
+                payload = resp.json()
+                raw = [r.get("elevation") for r in payload.get("results", [])]
+                if len(raw) != len(chunk) or any(v is None for v in raw):
+                    raise ValueError("Incomplete elevation response from OpenTopoData")
+                queried_all.extend(float(v) for v in raw)
+            queried = np.asarray(queried_all, dtype=float)
             elevs = np.interp(np.arange(len(coords)), idx, queried)
             cache_file.write_text(json.dumps({"elevations": elevs.tolist()}))
             return elevs

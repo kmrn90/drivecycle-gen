@@ -22,9 +22,10 @@ Each generated trip produces aligned time-series arrays:
   * `schedule.json` manifest describing the chronological sequence of trips and parked/soak windows.
 
 ## 3. Map & Routing Layer
-* **Backend abstraction (`RouteProvider`):**
-  * **v0 (Current):** `OSMnxRouteProvider` backed by locally cached OpenStreetMap road networks (`.graphml`).
-  * **v1 (Planned):** `ValhallaRouteProvider` for multi-state road trips, native DEM elevation, and turn-cost routing without changing downstream kinematics or scheduling code.
+* **Routing Engine (`OSMnxRouteProvider`):**
+  * Backed by locally cached OpenStreetMap road networks (`.graphml`) with stochastic intersection signal delays and directional turn penalties.
+  * Automatically uses full `drive` street networks for compact metro regions and compact **Corridor Graphs** (highway backbone + local anchor streets) for multi-state and mountain interstate corridors.
+  * Elevation fetched and cached locally via `OpenTopoDataProvider` (USGS 3DEP 10 m DEM) with OSM tunnel/bridge portal interpolation and AASHTO road-class grade caps.
 * **Initial Region:** Metro Detroit through Royal Oak, Troy, and Auburn Hills (flat urban/suburban arterial + I-75 / I-696 / M-59 / Woodward corridors).
 * **Route features extracted:** Segment length, curved road geometry, road class (`highway` tag), posted speed limit (`maxspeed` with road-class fallbacks), traffic signals / stop signs / intersections, turn deflection angles (for cornering speed reduction), and distance-indexed elevation/grade.
 * **Offline caching:** Road graphs, vector basemaps, and elevation profiles are cached on disk so repeated generations run offline and deterministically.

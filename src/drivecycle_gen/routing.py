@@ -1,10 +1,9 @@
-"""Pluggable routing backends (OSMnx v0 + Valhalla v1 interface)."""
+"""Local OpenStreetMap routing engine with stochastic signal/turn penalties and corridor graphs."""
 
 from __future__ import annotations
 
 import hashlib
 import heapq
-import json
 import math
 import re
 from abc import ABC, abstractmethod
@@ -13,7 +12,6 @@ from typing import Any
 
 import networkx as nx
 import numpy as np
-import requests
 
 from drivecycle_gen.elevation import (
     ElevationProvider,
@@ -25,7 +23,7 @@ from drivecycle_gen.models import GeoPoint, RegionSpec, Route, RouteSegment, Rou
 MPH_TO_MPS = 0.44704
 KPH_TO_MPS = 1.0 / 3.6
 
-# Realistic Michigan / US default speed limits (mph) by OSM highway class when maxspeed is absent
+# Realistic US default speed limits (mph) by OSM highway class when maxspeed is absent
 DEFAULT_SPEED_MPH: dict[str, float] = {
     "motorway": 70.0,
     "motorway_link": 45.0,
@@ -66,6 +64,18 @@ def normalize_highway_type(raw: Any) -> str:
     if isinstance(raw, list) and raw:
         return str(raw[0])
     return str(raw) if raw else "unclassified"
+
+
+def _is_osm_flag(raw: Any) -> bool:
+    """Return True if an OSM boolean-like edge tag (`tunnel`, `bridge`) is active."""
+    if raw is None or raw is False:
+        return False
+    if raw is True:
+        return True
+    if isinstance(raw, list):
+        return any(_is_osm_flag(item) for item in raw)
+    s = str(raw).strip().lower()
+    return s not in ("", "no", "false", "0", "none", "nan")
 
 
 def _bearing_deg(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
@@ -188,7 +198,7 @@ def _turn_and_signal_penalty_s(
 
 
 class RouteProvider(ABC):
-    """Abstract interface for map-based routing engines (OSMnx, Valhalla, etc.)."""
+    """Abstract interface for map-based routing engines."""
 
     provider_name: str = "base"
 
@@ -205,7 +215,13 @@ class RouteProvider(ABC):
 
 
 class OSMnxRouteProvider(RouteProvider):
-    """Local OpenStreetMap routing backed by cached OSMnx GraphML files."""
+    """Local OpenStreetMap routing backed by cached OSMnx GraphML files.
+
+    Automatically selects:
+    - Full `drive` street network download for compact metro boxes (<= 0.75 deg lat x 0.90 deg lon).
+    - Compact **Corridor Graph** (highway backbone + local `drive` streets around each anchor)
+      for multi-state and mountain interstate corridors so graphs stay small and fast offline.
+    """
 
     provider_name: str = "osmnx"
 
@@ -231,6 +247,65 @@ class OSMnxRouteProvider(RouteProvider):
     def graph_path(self, region: RegionSpec) -> Path:
         return self.cache_dir / f"{region.name}.graphml"
 
+    @staticmethod
+    def _is_corridor_region(region: RegionSpec) -> bool:
+        return (region.north - region.south) > 0.75 or (region.east - region.west) > 0.90
+
+    OVERPASS_MIRRORS: tuple[str, ...] = (
+        "https://overpass-api.de/api",
+        "https://overpass.kumi.systems/api",
+        "https://overpass.private.coffee/api",
+        "https://maps.mail.ru/osm/tools/overpass/api",
+    )
+
+    def _run_with_overpass_mirrors(self, fn: Any, single_tile: bool = False) -> nx.MultiDiGraph:
+        """Execute an OSMnx download function, failing over across public Overpass mirrors."""
+        import osmnx as ox
+
+        last_exc: Exception | None = None
+        orig_url = ox.settings.overpass_url
+        orig_timeout = ox.settings.requests_timeout
+        orig_area = ox.settings.max_query_area_size
+        orig_rl = ox.settings.overpass_rate_limit
+        try:
+            ox.settings.requests_timeout = 30
+            ox.settings.overpass_rate_limit = False
+            if single_tile:
+                ox.settings.max_query_area_size = 500_000_000_000
+            for mirror in self.OVERPASS_MIRRORS:
+                ox.settings.overpass_url = mirror
+                try:
+                    return fn(ox)
+                except Exception as exc:
+                    last_exc = exc
+                    continue
+        finally:
+            ox.settings.overpass_url = orig_url
+            ox.settings.requests_timeout = orig_timeout
+            ox.settings.max_query_area_size = orig_area
+            ox.settings.overpass_rate_limit = orig_rl
+        assert last_exc is not None
+        raise last_exc
+
+    def _download_corridor_graph(self, region: RegionSpec) -> nx.MultiDiGraph:
+        """Build a compact interstate corridor graph in a single Overpass query."""
+        bbox = (region.west, region.south, region.east, region.north)
+        wide = (region.east - region.west) > 2.5 or (region.north - region.south) > 2.0
+        hwy_filter = (
+            '["highway"~"motorway|motorway_link|trunk|trunk_link"]'
+            if wide
+            else '["highway"~"motorway|motorway_link|trunk|trunk_link|primary|primary_link|secondary|secondary_link"]'
+        )
+        G = self._run_with_overpass_mirrors(
+            lambda ox: ox.graph_from_bbox(bbox=bbox, custom_filter=hwy_filter, simplify=True, retain_all=True),
+            single_tile=True,
+        )
+        # Keep the largest strongly-connected component so every corridor anchor/stop is reachable
+        if len(G.nodes) > 100:
+            scc = max(nx.strongly_connected_components(G), key=len)
+            G = G.subgraph(scc).copy()
+        return G
+
     def ensure_graph(self, region: RegionSpec, force_download: bool = False) -> nx.MultiDiGraph:
         """Load cached GraphML for a region, downloading from OpenStreetMap if absent."""
         if "__injected__" in self._graphs:
@@ -244,9 +319,14 @@ class OSMnxRouteProvider(RouteProvider):
         if path.exists() and not force_download:
             G = ox.load_graphml(path)
         else:
-            # OSMnx v2 bbox convention: (left/west, bottom/south, right/east, top/north)
-            bbox = (region.west, region.south, region.east, region.north)
-            G = ox.graph_from_bbox(bbox=bbox, network_type="drive", simplify=True)
+            if self._is_corridor_region(region):
+                G = self._download_corridor_graph(region)
+            else:
+                # OSMnx v2 bbox convention: (left/west, bottom/south, right/east, top/north)
+                bbox = (region.west, region.south, region.east, region.north)
+                G = self._run_with_overpass_mirrors(
+                    lambda o: o.graph_from_bbox(bbox=bbox, network_type="drive", simplify=True)
+                )
             G = self._enrich_graph_speeds(G)
             ox.save_graphml(G, path)
 
@@ -277,7 +357,6 @@ class OSMnxRouteProvider(RouteProvider):
 
             return ox.distance.nearest_nodes(G, X=lon, Y=lat)
         except Exception:
-            # Pure-Python fallback (useful for synthetic test graphs without spatial index)
             best_node = None
             best_d2 = float("inf")
             for n, d in G.nodes(data=True):
@@ -346,14 +425,11 @@ class OSMnxRouteProvider(RouteProvider):
             dx = (lo - dest_lon) * 111_320.0 * cos_ref
             return math.hypot(dx, dy) * inv_vmax
 
-        # Cache sampled (sig_pen_s, turn_pen_s) per (prev_n, u, v) transition for A* weight consistency
         pen_cache: dict[tuple[Any, Any, Any], tuple[float, float]] = {}
 
-        # State key = (prev_node, curr_node); start state = (None, orig_node)
         start_state = (None, orig_node)
         g_score: dict[tuple[Any, Any], float] = {start_state: 0.0}
         parent: dict[tuple[Any, Any], tuple[Any, Any] | None] = {start_state: None}
-        # Heap items: (f_cost, tie_id, g_cost, prev_node, curr_node, prev_exit_brg, prev_hw)
         tie = 0
         pq: list[tuple[float, int, float, Any, Any, float, str]] = [
             (h_sec(orig_node), tie, 0.0, None, orig_node, 0.0, "")
@@ -461,7 +537,7 @@ class OSMnxRouteProvider(RouteProvider):
 
         node_elevs = self.elevation_provider.get_elevations(coords)
         struct_flags = [
-            bool(e.get("tunnel")) or (bool(e.get("bridge")) and lengths[idx] >= 120.0)
+            _is_osm_flag(e.get("tunnel")) or (_is_osm_flag(e.get("bridge")) and lengths[idx] >= 120.0)
             for idx, e in enumerate(raw_edges)
         ]
         hw_types = [normalize_highway_type(e.get("highway")) for e in raw_edges]
@@ -549,344 +625,4 @@ class OSMnxRouteProvider(RouteProvider):
         )
         if cache_key is not None:
             self._route_cache[cache_key] = route
-        return route
-
-
-def decode_polyline6(encoded: str) -> list[tuple[float, float]]:
-    """Decode a Valhalla 6-decimal-place encoded polyline into [(lat, lon), ...]."""
-    coords: list[tuple[float, float]] = []
-    idx = 0
-    n = len(encoded)
-    lat = 0
-    lon = 0
-    while idx < n:
-        shift = 0
-        result = 0
-        while True:
-            b = ord(encoded[idx]) - 63
-            idx += 1
-            result |= (b & 0x1F) << shift
-            shift += 5
-            if b < 0x20:
-                break
-        lat += ~(result >> 1) if (result & 1) else (result >> 1)
-
-        shift = 0
-        result = 0
-        while True:
-            b = ord(encoded[idx]) - 63
-            idx += 1
-            result |= (b & 0x1F) << shift
-            shift += 5
-            if b < 0x20:
-                break
-        lon += ~(result >> 1) if (result & 1) else (result >> 1)
-        coords.append((lat * 1e-6, lon * 1e-6))
-    return coords
-
-
-def _map_valhalla_road_class(road_class: str | None, use: str | None = None) -> str:
-    """Map Valhalla edge `road_class` and `use` into canonical OSM highway tags."""
-    rc = (road_class or "unclassified").lower()
-    u = (use or "").lower()
-    if u in ("ramp", "turn_channel"):
-        if rc == "motorway":
-            return "motorway_link"
-        if rc == "trunk":
-            return "trunk_link"
-        if rc == "primary":
-            return "primary_link"
-    mapping = {
-        "motorway": "motorway",
-        "trunk": "trunk",
-        "primary": "primary",
-        "secondary": "secondary",
-        "tertiary": "tertiary",
-        "unclassified": "unclassified",
-        "residential": "residential",
-        "service_other": "service",
-    }
-    return mapping.get(rc, "unclassified")
-
-
-def _subsample_coords(pts: list[tuple[float, float]], max_pts: int = 12) -> list[tuple[float, float]]:
-    if len(pts) <= max_pts:
-        return [(round(lat, 6), round(lon, 6)) for lat, lon in pts]
-    step = max(1, (len(pts) - 1) // (max_pts - 1))
-    out = [(round(pts[i][0], 6), round(pts[i][1], 6)) for i in range(0, len(pts) - 1, step)]
-    out.append((round(pts[-1][0], 6), round(pts[-1][1], 6)))
-    return out
-
-
-class ValhallaRouteProvider(RouteProvider):
-    """Valhalla HTTP routing client (MIT) for metro commutes and multi-state road trips.
-
-    Calls a public or local Valhalla server (`/route`, `/trace_attributes`, `/height`)
-    and translates the road network edges, curved geometry, posted speed limits,
-    traffic signals, turn angles, and DEM elevation profiles into the exact same
-    `Route` model used by `OSMnxRouteProvider`. Results are cached locally as JSON.
-    """
-
-    provider_name: str = "valhalla"
-    DEFAULT_PUBLIC_URL: str = "https://valhalla1.openstreetmap.de"
-
-    def __init__(
-        self,
-        base_url: str = DEFAULT_PUBLIC_URL,
-        cache_dir: Path | str = "cache",
-        elevation_provider: ElevationProvider | None = None,
-        use_valhalla_height: bool = True,
-        timeout_s: float = 30.0,
-    ) -> None:
-        self.base_url = base_url.rstrip("/")
-        self.cache_dir = Path(cache_dir) / "valhalla"
-        self.cache_dir.mkdir(parents=True, exist_ok=True)
-        self.elevation_provider = elevation_provider or MetroDetroitTerrainProvider()
-        self.use_valhalla_height = use_valhalla_height
-        self.timeout_s = timeout_s
-        self._headers = {
-            "Content-Type": "application/json",
-            "User-Agent": "drivecycle-gen/0.4",
-        }
-        self._route_cache: dict[str, Route] = {}
-
-    def _post(self, path: str, payload: dict[str, Any]) -> dict[str, Any]:
-        resp = requests.post(
-            f"{self.base_url}{path}",
-            json=payload,
-            headers=self._headers,
-            timeout=self.timeout_s,
-        )
-        resp.raise_for_status()
-        return resp.json()
-
-    def _query_elevations(
-        self,
-        encoded_shape: str,
-        cum_dist_m: np.ndarray,
-        node_coords: list[tuple[float, float]],
-        total_km: float,
-    ) -> np.ndarray:
-        """Query Valhalla `/height` DEM elevations along the route, with fallback."""
-        if self.use_valhalla_height:
-            try:
-                resample_m = 100 if total_km < 50.0 else (250 if total_km < 150.0 else 500)
-                h_resp = self._post(
-                    "/height",
-                    {
-                        "encoded_polyline": encoded_shape,
-                        "range": True,
-                        "resample_distance": resample_m,
-                    },
-                )
-                rh = h_resp.get("range_height") or []
-                valid = [(float(d), float(e)) for d, e in rh if d is not None and e is not None]
-                if len(valid) >= 2:
-                    d_arr = np.array([p[0] for p in valid], dtype=float)
-                    e_arr = np.array([p[1] for p in valid], dtype=float)
-                    return np.interp(cum_dist_m, d_arr, e_arr)
-            except Exception:
-                pass
-        return self.elevation_provider.get_elevations(node_coords)
-
-    def route(
-        self,
-        origin: GeoPoint,
-        destination: GeoPoint,
-        region: RegionSpec,
-        weight: str = "travel_time",
-        rng: np.random.Generator | None = None,
-    ) -> Route:
-        key = hashlib.sha256(
-            f"v5|{origin.lat:.5f},{origin.lon:.5f}->{destination.lat:.5f},{destination.lon:.5f}".encode()
-        ).hexdigest()[:16]
-        if key in self._route_cache:
-            return self._route_cache[key]
-        cache_file = self.cache_dir / f"route_{key}.json"
-        if cache_file.exists():
-            route = Route.model_validate_json(cache_file.read_text())
-            self._route_cache[key] = route
-            return route
-
-        req = {
-            "locations": [
-                {"lat": origin.lat, "lon": origin.lon},
-                {"lat": destination.lat, "lon": destination.lon},
-            ],
-            "costing": "auto",
-            "units": "kilometers",
-            "directions_options": {"units": "kilometers"},
-        }
-        trip_resp = self._post("/route", req)
-        leg = trip_resp["trip"]["legs"][0]
-        encoded_shape: str = leg["shape"]
-        shape_pts = decode_polyline6(encoded_shape)
-        if len(shape_pts) < 2:
-            raise ValueError(f"Valhalla returned degenerate shape for {origin.id}->{destination.id}")
-
-        total_km = float(leg.get("summary", {}).get("length", 0.0))
-
-        # Fetch true OSM edge attributes (posted speed limits, road classes, traffic signals)
-        edges: list[dict[str, Any]] = []
-        try:
-            ta_resp = self._post(
-                "/trace_attributes",
-                {
-                    "encoded_polyline": encoded_shape,
-                    "shape_match": "edge_walk",
-                    "costing": "auto",
-                    "filters": {
-                        "attributes": [
-                            "edge.names",
-                            "edge.length",
-                            "edge.speed",
-                            "edge.speed_limit",
-                            "edge.road_class",
-                            "edge.use",
-                            "edge.tunnel",
-                            "edge.bridge",
-                            "edge.begin_shape_index",
-                            "edge.end_shape_index",
-                            "node.type",
-                            "node.traffic_signal",
-                        ],
-                        "action": "include",
-                    },
-                },
-            )
-            edges = ta_resp.get("edges") or []
-        except Exception:
-            edges = []
-
-        raw_segs: list[dict[str, Any]] = []
-        n_shape = len(shape_pts)
-
-        if edges:
-            for e in edges:
-                i0 = max(0, min(n_shape - 2, int(e.get("begin_shape_index", 0))))
-                i1 = max(i0 + 1, min(n_shape - 1, int(e.get("end_shape_index", i0 + 1))))
-                pts = shape_pts[i0 : i1 + 1]
-                length_m = max(1.0, float(e.get("length", 0.0)) * 1000.0)
-                hw = _map_valhalla_road_class(e.get("road_class"), e.get("use"))
-                sl_kph = e.get("speed_limit")
-                spd_kph = e.get("speed")
-                if sl_kph is not None and float(sl_kph) > 0:
-                    spd_mps = float(sl_kph) * KPH_TO_MPS
-                elif spd_kph is not None and float(spd_kph) > 0:
-                    spd_mps = float(spd_kph) * KPH_TO_MPS
-                else:
-                    spd_mps = DEFAULT_SPEED_MPH.get(hw, 35.0) * MPH_TO_MPS
-                spd_mps = float(np.clip(spd_mps, 4.5, 36.0))
-                end_node = e.get("end_node") or {}
-                has_signal = bool(end_node.get("traffic_signal", False))
-                names = e.get("names") or []
-                road_name = str(names[0]) if names else hw
-                raw_segs.append(
-                    {
-                        "pts": pts,
-                        "length_m": length_m,
-                        "speed_mps": spd_mps,
-                        "highway": hw,
-                        "has_signal": has_signal,
-                        "road_name": road_name,
-                        "is_structure": bool(e.get("tunnel")) or (bool(e.get("bridge")) and length_m >= 120.0),
-                    }
-                )
-        else:
-            # Graceful fallback to maneuvers if trace_attributes is unavailable
-            for m in leg.get("maneuvers", []):
-                length_m = float(m.get("length", 0.0)) * 1000.0
-                if length_m < 1.0:
-                    continue
-                i0 = max(0, min(n_shape - 2, int(m.get("begin_shape_index", 0))))
-                i1 = max(i0 + 1, min(n_shape - 1, int(m.get("end_shape_index", i0 + 1))))
-                pts = shape_pts[i0 : i1 + 1]
-                dur_s = max(1.0, float(m.get("time", 1.0)))
-                spd_mps = float(np.clip(length_m / dur_s, 4.5, 34.0))
-                hw = "motorway" if spd_mps >= 25.0 else ("primary" if spd_mps >= 15.0 else "secondary")
-                names = m.get("street_names") or []
-                raw_segs.append(
-                    {
-                        "pts": pts,
-                        "length_m": length_m,
-                        "speed_mps": spd_mps,
-                        "highway": hw,
-                        "has_signal": False,
-                        "road_name": ", ".join(names) if names else hw,
-                    }
-                )
-
-        if not raw_segs:
-            raise ValueError(f"Valhalla produced zero segments for {origin.id}->{destination.id}")
-
-        lengths = np.array([s["length_m"] for s in raw_segs], dtype=float)
-        cum_dist = np.concatenate([[0.0], np.cumsum(lengths)])
-        node_coords = [raw_segs[0]["pts"][0]] + [s["pts"][-1] for s in raw_segs]
-
-        raw_elevs = self._query_elevations(encoded_shape, cum_dist, node_coords, total_km=max(total_km, float(cum_dist[-1]) / 1000.0))
-        struct_flags = [bool(s.get("is_structure", False)) for s in raw_segs]
-        hw_types = [str(s["highway"]) for s in raw_segs]
-        smooth_elevs, grades_pct = compute_smoothed_grades(
-            lengths, raw_elevs, structure_flags=struct_flags, highway_types=hw_types
-        )
-
-        # Compute local entry/exit bearings for signed turn angles between consecutive edges
-        entry_bearings: list[float] = []
-        exit_bearings: list[float] = []
-        for s in raw_segs:
-            pts = s["pts"]
-            if len(pts) >= 2:
-                entry_bearings.append(_bearing_deg(pts[0][0], pts[0][1], pts[1][0], pts[1][1]))
-                exit_bearings.append(_bearing_deg(pts[-2][0], pts[-2][1], pts[-1][0], pts[-1][1]))
-            else:
-                entry_bearings.append(0.0)
-                exit_bearings.append(0.0)
-
-        segments: list[RouteSegment] = []
-        total_dist = 0.0
-        total_time = 0.0
-        for i, s in enumerate(raw_segs):
-            length_m = float(s["length_m"])
-            spd = float(s["speed_mps"])
-            total_dist += length_m
-            total_time += length_m / max(spd, 1.0)
-            if i + 1 < len(entry_bearings):
-                signed_turn = _signed_turn_deg(exit_bearings[i], entry_bearings[i + 1])
-                turn_angle = abs(signed_turn)
-            else:
-                signed_turn = 0.0
-                turn_angle = 0.0
-            pts = s["pts"]
-            segments.append(
-                RouteSegment(
-                    length_m=round(length_m, 2),
-                    speed_limit_mps=round(spd, 3),
-                    highway_type=str(s["highway"]),
-                    grade_pct=round(float(grades_pct[i]), 3),
-                    start_elevation_m=round(float(smooth_elevs[i]), 2),
-                    end_elevation_m=round(float(smooth_elevs[i + 1]), 2),
-                    has_signal=bool(s["has_signal"]),
-                    has_stop_sign=False,
-                    turn_angle_deg=round(turn_angle, 2),
-                    signed_turn_deg=round(signed_turn, 2),
-                    road_name=str(s["road_name"]),
-                    start_lat=round(pts[0][0], 6),
-                    start_lon=round(pts[0][1], 6),
-                    end_lat=round(pts[-1][0], 6),
-                    end_lon=round(pts[-1][1], 6),
-                    geometry=_subsample_coords(pts, max_pts=12),
-                )
-            )
-
-        route = Route(
-            origin_id=origin.id,
-            destination_id=destination.id,
-            region=region.name,
-            provider=self.provider_name,
-            total_distance_m=round(total_dist, 2),
-            estimated_duration_s=round(total_time, 2),
-            segments=segments,
-        )
-        cache_file.write_text(route.model_dump_json(indent=2))
-        self._route_cache[key] = route
         return route

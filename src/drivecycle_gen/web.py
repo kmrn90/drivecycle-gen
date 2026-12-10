@@ -20,12 +20,12 @@ from urllib.parse import parse_qs, urlparse
 
 import numpy as np
 
-from drivecycle_gen.elevation import MetroDetroitTerrainProvider
+from drivecycle_gen.elevation import MetroDetroitTerrainProvider, OpenTopoDataProvider
 from drivecycle_gen.kinematics import DRIVING_STYLES, TRAFFIC_PROFILES, get_driving_style, sample_driver_style, synthesize_drive_cycle
 from drivecycle_gen.models import DriveCycle, GeoPoint, SoakEventRecord, TripEventRecord
 from drivecycle_gen.personas import PERSONAS
 from drivecycle_gen.regions import REGIONS, get_region
-from drivecycle_gen.routing import OSMnxRouteProvider, RouteProvider, ValhallaRouteProvider
+from drivecycle_gen.routing import OSMnxRouteProvider, RouteProvider
 from drivecycle_gen.scheduler import GeneratedSchedule, generate_fleet, generate_road_trip
 from drivecycle_gen.stations import CURATED_STATIONS, StationFinder
 from drivecycle_gen.weather import SEASON_PRESETS, WEATHER_CONDITIONS, get_temperature_model
@@ -279,21 +279,14 @@ class _StudioState:
         self._lock = threading.Lock()
         self._providers: dict[str, RouteProvider] = {}
 
-    def get_provider(self, router: str) -> RouteProvider:
+    def get_provider(self, region_name: str = "metro_detroit_north") -> RouteProvider:
+        use_dem = region_name != "metro_detroit_north"
+        key = "dem" if use_dem else "analytic"
         with self._lock:
-            if router not in self._providers:
-                if router == "valhalla":
-                    self._providers[router] = ValhallaRouteProvider(
-                        cache_dir=self.cache_dir,
-                        elevation_provider=MetroDetroitTerrainProvider(),
-                        use_valhalla_height=True,
-                    )
-                else:
-                    self._providers[router] = OSMnxRouteProvider(
-                        cache_dir=self.cache_dir,
-                        elevation_provider=MetroDetroitTerrainProvider(),
-                    )
-            return self._providers[router]
+            if key not in self._providers:
+                elev = OpenTopoDataProvider(cache_dir=self.cache_dir) if use_dem else MetroDetroitTerrainProvider()
+                self._providers[key] = OSMnxRouteProvider(cache_dir=self.cache_dir, elevation_provider=elev)
+            return self._providers[key]
 
 
 def _make_handler(state: _StudioState) -> type[BaseHTTPRequestHandler]:
@@ -382,7 +375,6 @@ def _make_handler(state: _StudioState) -> type[BaseHTTPRequestHandler]:
             weather_mode = str(body.get("weather", "climatology"))
             condition = str(body.get("condition", "dry"))
             load_factor = float(body.get("load_factor", 1.0))
-            router = str(body.get("router", "valhalla" if region.name != "metro_detroit_north" else "osmnx"))
             seed = int(body.get("seed", 42))
 
             rng = np.random.default_rng(seed)
@@ -395,7 +387,7 @@ def _make_handler(state: _StudioState) -> type[BaseHTTPRequestHandler]:
                 lon=0.5 * (orig.lon + dest.lon),
                 cache_dir=state.cache_dir,
             )
-            provider = state.get_provider(router)
+            provider = state.get_provider(region.name)
             route = provider.route(orig, dest, region, rng=rng)
             cyc = synthesize_drive_cycle(
                 route=route,
@@ -443,7 +435,7 @@ def _make_handler(state: _StudioState) -> type[BaseHTTPRequestHandler]:
                 ground_truth={"mode": "trip"},
             )
             cmd = (
-                f"drivecycle-gen trip --region {region.name} --router {router} --from {orig.id} --to {dest.id} "
+                f"drivecycle-gen trip --region {region.name} --from {orig.id} --to {dest.id} "
                 f"--datetime {dt.strftime('%Y-%m-%dT%H:%M')} --style {style_name} --weather {weather_mode} "
                 f"--condition {condition} --load-factor {load_factor:.1f} --seed {seed}"
                 + (f" --traffic {traffic_val}" if traffic_val else "")
@@ -476,7 +468,7 @@ def _make_handler(state: _StudioState) -> type[BaseHTTPRequestHandler]:
             use_overpass = bool(body.get("use_overpass", True))
             seed = int(body.get("seed", 42))
 
-            provider = state.get_provider("valhalla")
+            provider = state.get_provider(region.name)
             sched = generate_road_trip(
                 waypoints=waypoints,
                 region=region,
@@ -497,7 +489,7 @@ def _make_handler(state: _StudioState) -> type[BaseHTTPRequestHandler]:
                 cache_dir=state.cache_dir,
             )
             cmd = (
-                f"drivecycle-gen road-trip --region {region.name} --router valhalla --from {orig.id} --to {dest.id} "
+                f"drivecycle-gen road-trip --region {region.name} --from {orig.id} --to {dest.id} "
                 + (f"--stops {','.join(mid_ids)} " if mid_ids else "")
                 + (f"--auto-stops-km {auto_km_f:.0f} " if auto_km_f else "")
                 + ("--snap-stops " if snap_stops and mid_ids else "")
@@ -521,10 +513,9 @@ def _make_handler(state: _StudioState) -> type[BaseHTTPRequestHandler]:
             start_dt = datetime.fromisoformat(str(body.get("start_date", "2026-04-06")))
             weather_mode = str(body.get("weather", "climatology"))
             condition = str(body.get("condition", "auto"))
-            router = str(body.get("router", "valhalla" if region.name != "metro_detroit_north" else "osmnx"))
             seed = int(body.get("seed", 42))
 
-            provider = state.get_provider(router)
+            provider = state.get_provider(region.name)
             fleet = generate_fleet(
                 region=region,
                 route_provider=provider,
@@ -538,7 +529,7 @@ def _make_handler(state: _StudioState) -> type[BaseHTTPRequestHandler]:
                 cache_dir=state.cache_dir,
             )
             cmd = (
-                f"drivecycle-gen fleet --region {region.name} --router {router} "
+                f"drivecycle-gen fleet --region {region.name} "
                 f"--drivers {n_drivers} --days {days} --start-date {start_dt.strftime('%Y-%m-%d')} "
                 f"--weather {weather_mode} --condition {condition} --seed {seed}"
             )
