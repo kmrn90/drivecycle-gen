@@ -989,11 +989,18 @@ let secPlotMode = 'range';
 let zoomMinF = 0.0;
 let zoomMaxF = 1.0;
 
-// Drag-to-zoom state
+// Drag-to-zoom & hover-cursor state
 let dragCanvas = null;
 let dragStartX = 0;
 let dragCurX = 0;
 let dragMoved = false;
+let hoverIdx = null;
+function activeCursorIdx() {
+  if (!currentPayload || !currentPayload.prof) return 0;
+  const n = currentPayload.prof.dist_km.length;
+  const raw = (hoverIdx !== null && !playing) ? hoverIdx : ptIdx;
+  return Math.max(0, Math.min(n - 1, raw));
+}
 
 // MapLibre state
 let mapGl = null;
@@ -1597,7 +1604,7 @@ function updateMapVehicleMarker() {
   if (!src) return;
   const p = currentPayload.prof;
   if (!p || !p.lat || !p.lat.length) return;
-  const idx = Math.min(ptIdx, p.lat.length - 1);
+  const idx = activeCursorIdx();
   src.setData({
     type: 'FeatureCollection',
     features: [{
@@ -1819,6 +1826,7 @@ function loadPreset(pid) {
   currentPayload = structuredClone(pr);
   ensureProfileRangeFields(currentPayload);
   ptIdx = 0;
+  hoverIdx = null;
   resetZoom(false);
   renderRoutePayload(currentPayload, true);
   setStatus(isLive ? 'Loaded preset. Search any address, click/drag pins anywhere on the map, and click Run Simulation.' : 'Loaded real OSM/DEM preset. Run `drivecycle-gen ui` locally for free-map arbitrary routing.');
@@ -2250,6 +2258,7 @@ async function runSimulation() {
       basePayload = structuredClone(data);
       currentPayload = data;
       ptIdx = 0;
+      hoverIdx = null;
       resetZoom(false);
       renderRoutePayload(currentPayload, true);
       const rInfo = data.router_used ? ` via ${data.router_used}` : '';
@@ -2525,6 +2534,130 @@ function drawDragSelection(ctx, canvas, padL, plotW, padT, plotH) {
   ctx.strokeRect(left, padT, width, plotH);
 }
 
+function drawRoundedRectPath(ctx, x, y, w, h, r) {
+  const rr = Math.min(r, w / 2, h / 2);
+  ctx.beginPath();
+  ctx.moveTo(x + rr, y);
+  ctx.arcTo(x + w, y, x + w, y + h, rr);
+  ctx.arcTo(x + w, y + h, x, y + h, rr);
+  ctx.arcTo(x, y + h, x, y, rr);
+  ctx.arcTo(x, y, x + w, y, rr);
+  ctx.closePath();
+}
+
+function drawCursorCallouts(ctx, cx, padL, plotW, padT, plotH, items, xChipText) {
+  if (!items || !items.length) return;
+  const isDark = document.documentElement.classList.contains('dark');
+  const pillBg = isDark ? 'rgba(24, 24, 27, 0.92)' : 'rgba(255, 255, 255, 0.94)';
+  const pillBorder = isDark ? 'rgba(82, 82, 91, 0.9)' : 'rgba(203, 213, 225, 0.95)';
+  const fg = cssVar('--fg');
+  const panelBg = cssVar('--panel');
+
+  ctx.save();
+  ctx.font = '600 10.5px ui-monospace, SFMono-Regular, Menlo, monospace';
+  const pillH = 17;
+  const gapY = 3;
+  const padX = 5;
+  const dotR = 2.6;
+  const dotSpace = 8;
+
+  // Measure each pill and clamp raw Y inside plot area
+  const boxes = items.map((it) => {
+    const tw = ctx.measureText(it.text).width;
+    const bw = Math.ceil(tw + padX * 2 + dotSpace);
+    const targetY = Math.max(padT + pillH / 2 + 2, Math.min(padT + plotH - pillH / 2 - 2, it.y));
+    return { ...it, bw, cy: targetY, rawY: it.y };
+  });
+
+  // Sort top-to-bottom and resolve vertical overlap with two-pass relaxation
+  boxes.sort((a, b) => a.cy - b.cy);
+  const minCenter = padT + pillH / 2 + 2;
+  const maxCenter = padT + plotH - pillH / 2 - 2;
+  const minSep = pillH + gapY;
+  for (let i = 1; i < boxes.length; i++) {
+    if (boxes[i].cy - boxes[i - 1].cy < minSep) {
+      boxes[i].cy = boxes[i - 1].cy + minSep;
+    }
+  }
+  if (boxes[boxes.length - 1].cy > maxCenter) {
+    boxes[boxes.length - 1].cy = maxCenter;
+    for (let i = boxes.length - 2; i >= 0; i--) {
+      if (boxes[i + 1].cy - boxes[i].cy < minSep) {
+        boxes[i].cy = Math.max(minCenter, boxes[i + 1].cy - minSep);
+      }
+    }
+  }
+
+  // Flip all badges to the left of the cursor when near right plot boundary
+  const maxW = Math.max(...boxes.map(b => b.bw));
+  const placeLeft = (cx + 8 + maxW) > (padL + plotW - 2);
+
+  // Draw crisp ringed data points on the cursor line first
+  for (const b of boxes) {
+    ctx.beginPath();
+    ctx.arc(cx, b.rawY, 4.0, 0, Math.PI * 2);
+    ctx.fillStyle = b.color;
+    ctx.fill();
+    ctx.lineWidth = 1.5;
+    ctx.strokeStyle = panelBg;
+    ctx.stroke();
+  }
+
+  // Draw each small value pill (plus hairline connector if vertically nudged)
+  for (const b of boxes) {
+    const bx = placeLeft ? Math.max(padL + 2, cx - 8 - b.bw) : Math.min(padL + plotW - b.bw - 2, cx + 8);
+    const by = b.cy - pillH / 2;
+
+    if (Math.abs(b.cy - b.rawY) > 2.5) {
+      ctx.beginPath();
+      ctx.moveTo(cx, b.rawY);
+      ctx.lineTo(placeLeft ? bx + b.bw : bx, b.cy);
+      ctx.strokeStyle = b.color;
+      ctx.globalAlpha = 0.55;
+      ctx.lineWidth = 1;
+      ctx.stroke();
+      ctx.globalAlpha = 1;
+    }
+
+    drawRoundedRectPath(ctx, bx, by, b.bw, pillH, 4);
+    ctx.fillStyle = pillBg;
+    ctx.fill();
+    ctx.lineWidth = 1;
+    ctx.strokeStyle = pillBorder;
+    ctx.stroke();
+
+    // Colored series dot inside pill
+    ctx.beginPath();
+    ctx.arc(bx + padX + dotR, b.cy, dotR, 0, Math.PI * 2);
+    ctx.fillStyle = b.color;
+    ctx.fill();
+
+    // Compact value label
+    ctx.fillStyle = fg;
+    ctx.textAlign = 'left';
+    ctx.textBaseline = 'middle';
+    ctx.fillText(b.text, bx + padX + dotSpace, b.cy + 0.5);
+  }
+
+  // Optional compact X-axis cursor chip along the bottom axis
+  if (xChipText) {
+    ctx.font = '600 10px ui-monospace, SFMono-Regular, Menlo, monospace';
+    const xw = Math.ceil(ctx.measureText(xChipText).width + 10);
+    const xh = 15;
+    const xx = Math.max(padL, Math.min(padL + plotW - xw, cx - xw / 2));
+    const xy = padT + plotH + 3;
+    drawRoundedRectPath(ctx, xx, xy, xw, xh, 3.5);
+    ctx.fillStyle = fg;
+    ctx.fill();
+    ctx.fillStyle = panelBg;
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.fillText(xChipText, xx + xw / 2, xy + xh / 2 + 0.5);
+  }
+
+  ctx.restore();
+}
+
 // ---------- Primary Plot: Velocity + Speed Limit + DEM Elevation ----------
 function drawProfile() {
   if (!currentPayload) return;
@@ -2613,12 +2746,12 @@ function drawProfile() {
     ctx.restore();
   }
 
-  const cx = xOf(xs[ptIdx]);
-  if (cx >= padL && cx <= padL + plotW) {
-    ctx.strokeStyle = fg; ctx.lineWidth = 1.2;
+  const curIdx = activeCursorIdx();
+  const cx = xOf(xs[curIdx]);
+  const showCursor = cx >= padL && cx <= padL + plotW;
+  if (showCursor) {
+    ctx.strokeStyle = fg; ctx.lineWidth = 1.15;
     ctx.beginPath(); ctx.moveTo(cx, padT); ctx.lineTo(cx, padT + plotH); ctx.stroke();
-    ctx.beginPath(); ctx.arc(cx, yElev(convElevM(elevs[ptIdx])), 3.8, 0, Math.PI * 2); ctx.fillStyle = elevCol; ctx.fill();
-    ctx.beginPath(); ctx.arc(cx, ySpd(convSpdKph(spds[ptIdx])), 4, 0, Math.PI * 2); ctx.fillStyle = spdCol; ctx.fill();
   }
 
   drawDragSelection(ctx, canvas, padL, plotW, padT, plotH);
@@ -2635,6 +2768,30 @@ function drawProfile() {
     const px = padL + f * plotW;
     ctx.textAlign = i === 0 ? 'left' : (i === 4 ? 'right' : 'center');
     ctx.fillText(fmtXLabel(xVal, fullMax), px, padT + plotH + 17);
+  }
+
+  if (showCursor) {
+    const vDisp = convSpdKph(spds[curIdx]);
+    const slRaw = sls.length === n ? sls[curIdx] : 0;
+    const spdTxt = slRaw > 1
+      ? `${vDisp.toFixed(1)} ${speedUnit()} (lim ${Math.round(convSpdKph(slRaw))})`
+      : `${vDisp.toFixed(1)} ${speedUnit()}`;
+    const eDisp = convElevM(elevs[curIdx]);
+    const grd = (p.grade_pct && p.grade_pct[curIdx] !== undefined) ? p.grade_pct[curIdx] : 0;
+    const elevTxt = `${Math.round(eDisp).toLocaleString()} ${elevUnit()} (${grd >= 0 ? '+' : ''}${grd.toFixed(1)}%)`;
+    drawCursorCallouts(
+      ctx,
+      cx,
+      padL,
+      plotW,
+      padT,
+      plotH,
+      [
+        { y: ySpd(vDisp), text: spdTxt, color: spdCol },
+        { y: yElev(eDisp), text: elevTxt, color: elevCol },
+      ],
+      fmtXLabel(xs[curIdx], fullMax),
+    );
   }
 
   canvas._plot = { padL, plotW, x0, x1 };
@@ -2657,6 +2814,11 @@ function drawEnergyProfile() {
   const plotW = w - padL - padR, plotH = h - padT - padB;
   const xSpan = Math.max(1e-4, x1 - x0);
   const xOf = x => padL + ((x - x0) / xSpan) * plotW;
+
+  const curIdx = activeCursorIdx();
+  const cx = xOf(xs[curIdx]);
+  const showCursor = cx >= padL && cx <= padL + plotW;
+  let cursorItems = [];
 
   if (secPlotMode === 'power') {
     const wp = p.wheel_power_kw || new Array(n).fill(0);
@@ -2696,11 +2858,16 @@ function drawEnergyProfile() {
     for (let i = 0; i < n; i++) { const x = xOf(xs[i]), y = yP(wp[i]); if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y); }
     ctx.strokeStyle = pwrPos; ctx.lineWidth = 1.8; ctx.stroke();
 
-    const cx = xOf(xs[ptIdx]);
-    if (cx >= padL && cx <= padL + plotW) {
-      ctx.strokeStyle = fg; ctx.lineWidth = 1.2;
+    if (showCursor) {
+      ctx.strokeStyle = fg; ctx.lineWidth = 1.15;
       ctx.beginPath(); ctx.moveTo(cx, padT); ctx.lineTo(cx, padT + plotH); ctx.stroke();
-      ctx.beginPath(); ctx.arc(cx, yP(wp[ptIdx]), 4, 0, Math.PI * 2); ctx.fillStyle = wp[ptIdx] >= 0 ? pwrPos : pwrNeg; ctx.fill();
+      const pwVal = wp[curIdx] || 0;
+      const pwCol = pwVal >= 0 ? pwrPos : pwrNeg;
+      cursorItems.push({
+        y: yP(pwVal),
+        text: `${pwVal >= 0 ? '+' : '−'}${Math.abs(pwVal).toFixed(1)} kW`,
+        color: pwCol,
+      });
     }
     drawDragSelection(ctx, canvas, padL, plotW, padT, plotH);
     ctx.restore();
@@ -2782,13 +2949,35 @@ function drawEnergyProfile() {
       ctx.strokeStyle = evCol; ctx.lineWidth = 2.1; ctx.stroke();
     }
 
-    const cx = xOf(xs[ptIdx]);
-    if (cx >= padL && cx <= padL + plotW) {
-      ctx.strokeStyle = fg; ctx.lineWidth = 1.2;
+    if (showCursor) {
+      ctx.strokeStyle = fg; ctx.lineWidth = 1.15;
       ctx.beginPath(); ctx.moveTo(cx, padT); ctx.lineTo(cx, padT + plotH); ctx.stroke();
-      if (showEv) { ctx.beginPath(); ctx.arc(cx, yRng(convRangeMi(evR[ptIdx] || 0)), 4, 0, Math.PI * 2); ctx.fillStyle = evCol; ctx.fill(); }
-      if (showFuel) { ctx.beginPath(); ctx.arc(cx, yRng(convRangeMi(flR[ptIdx] || 0)), 4, 0, Math.PI * 2); ctx.fillStyle = fuelCol; ctx.fill(); }
-      ctx.beginPath(); ctx.arc(cx, yPct(enPct[ptIdx] || 0), 3.5, 0, Math.PI * 2); ctx.fillStyle = socCol; ctx.fill();
+      if (showEv) {
+        const evVal = convRangeMi(evR[curIdx] || 0);
+        cursorItems.push({
+          y: yRng(evVal),
+          text: (vtype === 'phev' ? 'EV ' : '') + `${evVal.toFixed(1)} ${distUnit()}`,
+          color: evCol,
+        });
+      }
+      if (showFuel) {
+        const flVal = convRangeMi(flR[curIdx] || 0);
+        cursorItems.push({
+          y: yRng(flVal),
+          text: (vtype === 'phev' ? 'Fuel ' : '') + `${flVal.toFixed(1)} ${distUnit()}`,
+          color: fuelCol,
+        });
+      }
+      const pctVal = enPct[curIdx] || 0;
+      const isPlug = plug[curIdx] === 1;
+      const pctTxt = isPlug
+        ? `${pctVal.toFixed(1)}% · ${Math.round(chgKw[curIdx] || 0)} kW`
+        : `${pctVal.toFixed(1)}%`;
+      cursorItems.push({
+        y: yPct(pctVal),
+        text: pctTxt,
+        color: socCol,
+      });
     }
 
     drawDragSelection(ctx, canvas, padL, plotW, padT, plotH);
@@ -2818,6 +3007,10 @@ function drawEnergyProfile() {
     ctx.fillText(fmtXLabel(xVal, fullMax), px, padT + plotH + 17);
   }
 
+  if (showCursor && cursorItems.length) {
+    drawCursorCallouts(ctx, cx, padL, plotW, padT, plotH, cursorItems, fmtXLabel(xs[curIdx], fullMax));
+  }
+
   canvas._plot = { padL, plotW, x0, x1 };
 }
 
@@ -2828,22 +3021,23 @@ function updateHUD() {
   const vtype = (s.vehicle_type || 'bev').toLowerCase();
   const n = p.dist_km.length;
   ptIdx = Math.min(ptIdx, n - 1);
+  const idx = activeCursorIdx();
   $('scrub').max = String(n - 1);
-  $('scrub').value = String(ptIdx);
+  $('scrub').value = String(idx);
 
   const totalT = p.time_s[n - 1] || 1;
-  $('hudTime').textContent = fmtTimeVal(p.time_s[ptIdx] || 0, totalT);
-  $('hudDist').textContent = `${convDistKm(p.dist_km[ptIdx]).toFixed(1)} / ${fmtDist(s.distance_km)}`;
-  $('hudSpd').textContent = fmtSpd(p.speed_kph[ptIdx]);
-  $('hudElev').textContent = fmtElev(p.elev_m[ptIdx]);
-  const g = p.grade_pct[ptIdx];
+  $('hudTime').textContent = fmtTimeVal(p.time_s[idx] || 0, totalT);
+  $('hudDist').textContent = `${convDistKm(p.dist_km[idx]).toFixed(1)} / ${fmtDist(s.distance_km)}`;
+  $('hudSpd').textContent = fmtSpd(p.speed_kph[idx]);
+  $('hudElev').textContent = fmtElev(p.elev_m[idx]);
+  const g = p.grade_pct[idx];
   $('hudGrade').textContent = `${g >= 0 ? '+' : ''}${g.toFixed(1)}%`;
   $('hudGrade').style.color = Math.abs(g) >= 5 ? (g > 0 ? cssVar('--bad') : cssVar('--accent')) : '';
-  $('hudTemp').textContent = fmtTemp(p.temp_c[ptIdx]);
+  $('hudTemp').textContent = fmtTemp(p.temp_c[idx]);
 
-  const evR = p.ev_range_mi ? p.ev_range_mi[ptIdx] : 0;
-  const flR = p.fuel_range_mi ? p.fuel_range_mi[ptIdx] : 0;
-  const pct = p.energy_pct ? p.energy_pct[ptIdx] : 0;
+  const evR = p.ev_range_mi ? p.ev_range_mi[idx] : 0;
+  const flR = p.fuel_range_mi ? p.fuel_range_mi[idx] : 0;
+  const pct = p.energy_pct ? p.energy_pct[idx] : 0;
   if (vtype === 'phev') {
     $('hudRange').textContent = `EV ${fmtRange(evR)} · Fuel ${fmtRange(flR)}`;
     $('hudRange').style.color = cssVar('--ev-stroke');
@@ -2855,12 +3049,12 @@ function updateHUD() {
     $('hudRange').style.color = cssVar('--fuel-stroke');
   }
 
-  const isPlugged = p.plugged_in && p.plugged_in[ptIdx] === 1;
-  const isRefuel = p.refueling && p.refueling[ptIdx] === 1;
+  const isPlugged = p.plugged_in && p.plugged_in[idx] === 1;
+  const isRefuel = p.refueling && p.refueling[idx] === 1;
   const badge = $('hudPlug');
   if (isPlugged) {
     badge.classList.remove('hidden');
-    badge.textContent = `PLUGGED IN (${Math.round((p.charger_kw && p.charger_kw[ptIdx]) || 0)} kW)`;
+    badge.textContent = `PLUGGED IN (${Math.round((p.charger_kw && p.charger_kw[idx]) || 0)} kW)`;
     badge.style.color = cssVar('--accent');
     badge.style.borderColor = cssVar('--accent');
   } else if (isRefuel) {
@@ -2908,11 +3102,13 @@ function rerenderActiveForUnits() {
 }
 
 // ---------- Interactive Plot Scrub, Drag-to-Zoom, Wheel-Zoom & Double-Click Reset ----------
-function scrubPlotAtClientX(canvas, clientX) {
+function nearestIdxAtClientX(canvas, clientX) {
   const info = canvas._plot;
-  if (!info || !currentPayload) return;
+  if (!info || !currentPayload) return null;
   const rect = canvas.getBoundingClientRect();
-  const frac = Math.min(1, Math.max(0, (clientX - rect.left - info.padL) / info.plotW));
+  const relX = clientX - rect.left;
+  if (relX < info.padL - 4 || relX > info.padL + info.plotW + 4) return null;
+  const frac = Math.min(1, Math.max(0, (relX - info.padL) / info.plotW));
   const targetX = info.x0 + frac * (info.x1 - info.x0);
   const xs = getXArray(currentPayload.prof);
   let best = 0, bestDiff = Infinity;
@@ -2920,6 +3116,12 @@ function scrubPlotAtClientX(canvas, clientX) {
     const df = Math.abs(xs[i] - targetX);
     if (df < bestDiff) { bestDiff = df; best = i; }
   }
+  return best;
+}
+
+function scrubPlotAtClientX(canvas, clientX) {
+  const best = nearestIdxAtClientX(canvas, clientX);
+  if (best === null) return;
   ptIdx = best;
   drawAll();
 }
@@ -2942,6 +3144,20 @@ function bindPlotInteractions(canvas) {
         drawProfile();
         drawEnergyProfile();
       }
+      return;
+    }
+    if (!playing) {
+      const idx = nearestIdxAtClientX(canvas, ev.clientX);
+      if (idx !== hoverIdx) {
+        hoverIdx = idx;
+        drawAll();
+      }
+    }
+  });
+  canvas.addEventListener('pointerleave', () => {
+    if (hoverIdx !== null) {
+      hoverIdx = null;
+      drawAll();
     }
   });
   canvas.addEventListener('pointerup', (ev) => {
