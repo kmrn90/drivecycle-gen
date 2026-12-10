@@ -90,10 +90,13 @@ class OpenTopoDataProvider(ElevationProvider):
             idx = np.arange(len(coords))
             query_coords = coords
 
+        max_lat = max(abs(lat) for lat, _ in query_coords)
         datasets_to_try = [self.dataset]
         if self.dataset == "ned10m":
-            # Fall back to global SRTM 90 m if a cross-country route dips outside CONUS (e.g. Ontario)
-            datasets_to_try.append("srtm90m")
+            # Fall back to SRTM 90m (<= 60 deg lat), then ASTER 30m (<= 83 deg, covers Canada/Yukon/Alaska), then ETOPO1
+            if max_lat <= 59.5:
+                datasets_to_try.append("srtm90m")
+            datasets_to_try.extend(["aster30m", "etopo1"])
 
         batch_size = 95
         for ds in datasets_to_try:

@@ -120,7 +120,23 @@ class ClimatologyTemperatureModel(TemperatureModel):
         lapse = 0.0
         if elevation_m is not None:
             lapse = -self.lapse_rate_c_per_km * ((elevation_m - self.reference_elevation_m) / 1000.0)
-        lat_shift = self.lat_gradient_c_per_deg * (lat - self.reference_lat) if lat is not None else 0.0
+        lat_shift = 0.0
+        if lat is not None:
+            # Seasonal & zonal North American latitude gradient:
+            # - Mid-latitudes (33-50 N): ~-0.65 C/deg in summer, ~-0.85 C/deg in winter
+            # - Subtropics (<33 N) & subarctic (>50 N): flattened in summer by maritime humidity & long Arctic daylight
+            summer_frac = 0.5 * (1.0 - math.cos(2.0 * math.pi * (doy - 15.0) / 365.0))
+            scale = self.lat_gradient_c_per_deg / -0.75
+            g_mid = (-0.85 + 0.20 * summer_frac) * scale
+            g_ext = (-0.70 + 0.45 * summer_frac) * scale
+            if lat < 33.0:
+                lat_shift = g_mid * (33.0 - self.reference_lat) + g_ext * (lat - 33.0)
+                diurnal *= max(0.58, 1.0 - 0.05 * (33.0 - lat))
+            elif lat > 50.0:
+                lat_shift = g_mid * (50.0 - self.reference_lat) + g_ext * (lat - 50.0)
+                diurnal *= max(0.62, 1.0 - 0.03 * (lat - 50.0))
+            else:
+                lat_shift = g_mid * (lat - self.reference_lat)
         return round(t_mean + diurnal + synoptic + lapse + lat_shift, 2)
 
 
