@@ -305,7 +305,31 @@ def test_directional_bottleneck_and_idm_car_following() -> None:
     assert cyc_calm_jam.metadata["idm_active_share"] > 0.20
     assert cyc_calm_jam.summary_metrics()["mean_speed_kph"] < cyc_free.summary_metrics()["mean_speed_kph"] - 8.0
     assert get_driving_style("aggressive").idm_headway_s < get_driving_style("calm").idm_headway_s
-    assert cyc_aggr_jam.summary_metrics()["a_rms_mps2"] > cyc_calm_jam.summary_metrics()["a_rms_mps2"]
+    assert cyc_aggr_jam.summary_metrics()["a_rms_mps2"] > cyc_calm_jam.summary_metrics()["a_rms_mps2"] * 1.25
+
+    # Calm driver must NOT exhibit artificial high-frequency speed toggling during rush hour
+    def _accel_reversals_per_min(cyc: DriveCycle) -> float:
+        # Count significant accel->decel reversals (> 0.25 m/s^2 hysteresis) while moving
+        a_s = np.convolve(cyc.accel_mps2, np.ones(11) / 11.0, mode="same")
+        state = 0
+        rev = 0
+        for ai, vi in zip(a_s, cyc.vel_mps):
+            if vi < 2.0:
+                continue
+            if ai > 0.25 and state <= 0:
+                if state == -1:
+                    rev += 1
+                state = 1
+            elif ai < -0.25 and state >= 0:
+                if state == 1:
+                    rev += 1
+                state = -1
+        return rev / max(cyc.duration_s / 60.0, 0.1)
+
+    calm_rev = _accel_reversals_per_min(cyc_calm_jam)
+    aggr_rev = _accel_reversals_per_min(cyc_aggr_jam)
+    assert calm_rev < 1.6, f"Calm driver toggled too often in rush hour: {calm_rev:.2f}/min"
+    assert aggr_rev > calm_rev * 1.35, f"Expected aggressive ({aggr_rev:.2f}/min) to toggle more than calm ({calm_rev:.2f}/min)"
 
 
 def test_corridor_osmnx_road_trip_and_tunnel_flags(tmp_path: Path) -> None:

@@ -219,14 +219,28 @@ def compute_route_congestion(
 
 @dataclass
 class VirtualLeadVehicle:
-    """Stochastic lead-vehicle stream for IDM car-following & stop-and-go accordion waves."""
+    """Aperiodic stochastic traffic stream for realistic IDM car-following.
+
+    Replaces artificial periodic sine-wave oscillations with an empirical
+    Ornstein-Uhlenbeck + Markov shockwave stream:
+    - Urban arterials hold steady congested platoon speeds between traffic signals
+      with only gentle, slow speed drift (stops come from actual intersections).
+    - Congested freeways (`c >= 0.52`) cruise in steady congested plateaus punctuated
+      by irregular, aperiodic braking shockwaves (separated by 25-75 s refractory
+      cooldowns) and occasional full crawl-to-stop holds in severe jams (`c >= 0.74`).
+    - Maintains a low-pass-filtered `stream_mean_v` for multi-anticipative calm drivers
+      who look several vehicles ahead and damp upstream ripples in their headway buffer.
+    """
 
     active: bool = False
     s: float = 0.0
     v: float = 0.0
     a: float = 0.0
-    wave_phase: float = 0.0
-    wave_omega: float = 0.22
+    ou_noise: float = 0.0
+    stream_mean_v: float = 0.0
+    shock_timer: float = 0.0
+    shock_target_ratio: float = 1.0
+    shock_cooldown: float = 20.0
     stop_timer: float = 0.0
     veh_length_m: float = 4.6
 
@@ -240,10 +254,11 @@ class VirtualLeadVehicle:
         ego_style: DrivingStyle,
         rng: np.random.Generator,
         weather: WeatherCondition | None = None,
-    ) -> tuple[bool, float, float]:
+        is_highway: bool = True,
+    ) -> tuple[bool, float, float, float]:
         """Advance the virtual lead vehicle one step.
 
-        Returns `(is_constraining, net_gap_m, lead_vel_mps)`.
+        Returns `(is_constraining, net_gap_m, lead_vel_mps, smooth_stream_vel_mps)`.
         """
         engage_thresh = 0.24
         disengage_thresh = 0.16
@@ -253,67 +268,92 @@ class VirtualLeadVehicle:
         w_hdw = weather.headway_mult if weather is not None else 1.0
         eff_v_lim = v_limit_mps * w_spd
 
+        base_stream_v = self._target_stream_speed(local_cong, eff_v_lim)
+
         if not self.active:
             if local_cong < engage_thresh:
-                return False, 1e6, eff_v_lim
+                return False, 1e6, eff_v_lim, eff_v_lim
             # Spawn lead vehicle cleanly ahead at generous preview headway so entry is smooth
-            stream_v = self._target_stream_speed(local_cong, eff_v_lim, 0.0)
-            init_gap = max(25.0, ego_style.idm_min_gap_m + ego_v * (ego_style.idm_headway_s * w_hdw + 1.4))
+            init_gap = max(25.0, ego_style.idm_min_gap_m + ego_v * (ego_style.idm_headway_s * w_hdw + 1.5))
             self.active = True
             self.s = ego_s + self.veh_length_m + init_gap
-            self.v = max(0.0, min(ego_v + 1.5, max(stream_v, ego_v * 0.92)))
+            self.v = max(0.0, min(ego_v + 1.5, max(base_stream_v, ego_v * 0.92)))
+            self.stream_mean_v = self.v
             self.a = 0.0
-            self.wave_phase = float(rng.uniform(0.0, 2.0 * math.pi))
-            self.wave_omega = float(rng.uniform(0.14, 0.30))  # 20-45 s accordion wave period
+            self.ou_noise = 0.0
+            self.shock_timer = 0.0
+            self.shock_target_ratio = 1.0
+            self.shock_cooldown = float(rng.uniform(18.0, 50.0))
             self.stop_timer = 0.0
         elif local_cong < disengage_thresh and (self.s - ego_s - self.veh_length_m) > 60.0:
             self.active = False
-            return False, 1e6, eff_v_lim
+            return False, 1e6, eff_v_lim, eff_v_lim
 
-        # Advance accordion wave oscillation
-        self.wave_phase += self.wave_omega * dt + float(rng.normal(0.0, 0.04)) * math.sqrt(dt)
+        # Slow Ornstein-Uhlenbeck stream drift (aperiodic, tau = 22 s; very mild on arterials)
+        ou_tau = 22.0
+        ou_decay = math.exp(-dt / ou_tau)
+        ou_std = (0.55 + 1.15 * local_cong) if is_highway else (0.35 + 0.45 * local_cong)
+        self.ou_noise = ou_decay * self.ou_noise + ou_std * math.sqrt(max(0.0, 1.0 - ou_decay * ou_decay)) * float(rng.standard_normal())
+
+        if self.shock_cooldown > 0.0:
+            self.shock_cooldown = max(0.0, self.shock_cooldown - dt)
 
         # In open stretches below disengage_thresh, lead vehicle pulls away cleanly so traffic opens up
         if local_cong < disengage_thresh:
             self.stop_timer = 0.0
+            self.shock_timer = 0.0
             v_des = max(eff_v_lim * 1.15, ego_v + 4.5)
         elif self.stop_timer > 0.0:
-            self.stop_timer -= dt
+            self.stop_timer = max(0.0, self.stop_timer - dt)
             v_des = 0.0
+        elif self.shock_timer > 0.0:
+            self.shock_timer = max(0.0, self.shock_timer - dt)
+            v_des = max(0.0, base_stream_v * self.shock_target_ratio + 0.35 * self.ou_noise)
+            if self.shock_timer <= 0.0:
+                self.shock_cooldown = float(rng.uniform(28.0, 75.0))
         else:
-            # In severe bottleneck jams (c >= 0.72), periodically trigger full freeway crawl-to-stop holds
-            if local_cong >= 0.72 and self.v < 6.5 and rng.random() < (0.045 * (local_cong - 0.65) * dt * 10.0):
-                self.stop_timer = float(rng.uniform(3.0, 10.0))
-                v_des = 0.0
+            # Irregular, aperiodic freeway shockwaves only in heavy/severe congestion (never metronomic)
+            if is_highway and local_cong >= 0.52 and self.shock_cooldown <= 0.0:
+                # Mean interval between shockwaves: ~75 s at c=0.55 down to ~35 s at c=0.90
+                rate_per_s = 0.010 + 0.025 * (local_cong - 0.52) / 0.48
+                if rng.random() < rate_per_s * dt:
+                    if local_cong >= 0.74 and rng.random() < 0.45:
+                        self.stop_timer = float(rng.uniform(3.5, 10.5))
+                        self.shock_cooldown = float(rng.uniform(30.0, 70.0))
+                        v_des = 0.0
+                    else:
+                        self.shock_timer = float(rng.uniform(9.0, 24.0))
+                        self.shock_target_ratio = float(rng.uniform(0.32, 0.65))
+                        v_des = max(0.0, base_stream_v * self.shock_target_ratio)
+                else:
+                    v_des = max(0.0, base_stream_v + self.ou_noise)
             else:
-                v_des = self._target_stream_speed(local_cong, eff_v_lim, math.sin(self.wave_phase))
+                v_des = max(0.0, base_stream_v + self.ou_noise)
 
         # Smooth physical lead-car longitudinal dynamics (scaled by road friction)
-        a_cmd = np.clip((v_des - self.v) / 2.2, -3.0 * w_dec, 2.4 * w_acc)
-        self.a = float(np.clip(a_cmd, self.a - 2.4 * dt, self.a + 2.4 * dt))
+        a_cmd = np.clip((v_des - self.v) / 2.8, -2.8 * w_dec, 2.0 * w_acc)
+        self.a = float(np.clip(a_cmd, self.a - 2.0 * dt, self.a + 2.0 * dt))
         v_next = max(0.0, self.v + self.a * dt)
         self.s = max(self.s + 0.5 * (self.v + v_next) * dt, ego_s + self.veh_length_m + 1.2)
         self.v = v_next
 
+        # Multi-vehicle smoothed stream velocity (what a calm lookahead driver perceives ~14 s ahead)
+        alpha_smooth = min(1.0, dt / 14.0)
+        self.stream_mean_v = (1.0 - alpha_smooth) * self.stream_mean_v + alpha_smooth * self.v
+
         gap = max(1.0, self.s - ego_s - self.veh_length_m)
-        if gap > 90.0 and local_cong < engage_thresh:
+        if gap > 95.0 and local_cong < engage_thresh:
             self.active = False
-            return False, 1e6, eff_v_lim
-        return True, gap, self.v
+            return False, 1e6, eff_v_lim, eff_v_lim
+        return True, gap, self.v, self.stream_mean_v
 
     @staticmethod
-    def _target_stream_speed(local_cong: float, v_limit_mps: float, wave_sin: float) -> float:
-        """Traffic stream mean speed + accordion wave swing as a function of congestion c in [0, 1]."""
+    def _target_stream_speed(local_cong: float, v_limit_mps: float) -> float:
+        """Fundamental-diagram mean traffic stream speed as a function of congestion c in [0, 1]."""
         c = float(np.clip(local_cong, 0.0, 1.0))
-        # Nonlinear fundamental-diagram drop:
-        # c=0.20 -> ~0.92*v_lim, c=0.50 -> ~0.58*v_lim, c=0.75 -> ~0.26*v_lim, c=0.90 -> ~0.12*v_lim
+        # c=0.20 -> ~0.90*v_lim, c=0.50 -> ~0.60*v_lim, c=0.75 -> ~0.29*v_lim, c=0.90 -> ~0.12*v_lim
         mean_ratio = max(0.08, 1.0 - 1.08 * (c ** 1.45))
-        mean_v = v_limit_mps * mean_ratio
-        # Accordion wave amplitude peaks in heavy/severe congestion (c in 0.45..0.90)
-        wave_amp = 0.0
-        if c >= 0.35:
-            wave_amp = min(6.5, 0.48 * mean_v + 2.5 * (c - 0.35))
-        return max(0.0, mean_v + wave_amp * wave_sin)
+        return max(0.0, v_limit_mps * mean_ratio)
 
 
 def idm_follow_accel(
@@ -322,26 +362,57 @@ def idm_follow_accel(
     gap_m: float,
     v_lead: float,
     style: DrivingStyle,
+    v_stream_smooth: float | None = None,
+    aggressive_surge_mps: float = 0.0,
 ) -> float:
-    """Compute Intelligent Driver Model (IDM) longitudinal acceleration (m/s^2).
+    """Compute multi-anticipative Intelligent Driver Model (IDM) longitudinal acceleration (m/s^2).
 
-    Uses a kinematic safety-floor guard (similar to IDM/CAH) so calm drivers with
-    long desired headways damp smoothly near `-nominal_decel_mps2` when gaps are
-    still generous, reserving emergency braking for genuine close-range closure.
+    Models real-world string stability differences across driver tiers:
+    - Calm drivers (`z < -0.5`, headway ~1.8-2.1 s) look multiple vehicles ahead
+      (`v_stream_smooth`), cap chase speed near the smoothed platoon average, and absorb
+      upstream ripples inside their generous gap buffer (string-stable, smooth trace).
+    - Moderate drivers (`-0.5 <= z <= 0.65`) damp ripples mildly while tracking the stream.
+    - Aggressive drivers (`z > 0.65`, headway ~0.65-0.85 s) track the immediate bumper
+      tightly, accelerate assertively into brief gaps, and brake late (rubber-banding).
     """
     a_nom = max(0.5, style.nominal_accel_mps2)
     b_nom = max(0.5, style.nominal_decel_mps2)
-    dv = v - v_lead
+
+    # Continuous calm-to-aggressive damping weight: 1.0 = very calm, 0.0 = very aggressive
+    calm_w = float(np.clip((0.85 - style.aggressiveness_z) / 2.0, 0.0, 1.0))
+
+    # Multi-anticipation: calm drivers blend lead speed with smoothed multi-car stream speed
+    # when gap is safely above emergency clearance; aggressive drivers react to immediate bumper
+    v_lead_eff = v_lead
+    v_des_eff = v_target
+    if v_stream_smooth is not None:
+        safe_gap_ref = style.idm_min_gap_m + max(4.0, v * 0.95)
+        gap_margin = float(np.clip((gap_m - safe_gap_ref) / max(12.0, safe_gap_ref), 0.0, 1.0))
+        if calm_w > 0.25:
+            # Calm drivers absorb transient lead surges/dips into their headway buffer
+            blend = calm_w * 0.72 * gap_margin
+            v_lead_eff = (1.0 - blend) * v_lead + blend * v_stream_smooth
+            # Don't chase brief lead-car openings far above the steady platoon flow
+            platoon_cap = v_stream_smooth + (1.2 + 2.8 * (1.0 - calm_w))
+            v_des_eff = min(v_target, max(platoon_cap, v_lead + 0.8))
+        elif aggressive_surge_mps > 0.0 and gap_m > style.idm_min_gap_m + v * style.idm_headway_s * 1.15:
+            # Aggressive drivers accelerate impatiently into brief openings before braking late
+            v_des_eff = min(v_target + aggressive_surge_mps, v_target * 1.15)
+
+    dv = v - v_lead_eff
+    # Calm drivers apply softer closing-rate gain when gap is ample; aggressive drivers react sharper
+    dv_gain = 0.72 + 0.45 * (1.0 - calm_w)
     s_star = style.idm_min_gap_m + max(
         0.0,
-        v * style.idm_headway_s + (v * dv) / (2.0 * math.sqrt(a_nom * b_nom)),
+        v * style.idm_headway_s + (v * dv * dv_gain) / (2.0 * math.sqrt(a_nom * b_nom)),
     )
-    free_term = (v / max(v_target, 0.5)) ** 4
+    free_term = (v / max(v_des_eff, 0.5)) ** 4
     interact_term = (s_star / max(gap_m, 0.8)) ** 2
     a_idm = a_nom * (1.0 - free_term - interact_term)
 
-    # Physical braking required to avoid closing past jam gap
+    # Physical braking required to avoid closing past jam gap (always uses true immediate v_lead)
+    dv_true = max(0.0, v - v_lead)
     net_clear = max(0.6, gap_m - style.idm_min_gap_m)
-    a_kin = -(max(0.0, dv) ** 2) / (2.0 * net_clear)
-    a_floor = -min(style.max_decel_mps2, max(b_nom * 1.10, abs(a_kin) * 1.30))
+    a_kin = -(dv_true ** 2) / (2.0 * net_clear)
+    a_floor = -min(style.max_decel_mps2, max(b_nom * (0.95 + 0.25 * (1.0 - calm_w)), abs(a_kin) * 1.30))
     return float(np.clip(a_idm, a_floor, style.max_accel_mps2))

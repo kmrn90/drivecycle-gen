@@ -604,6 +604,8 @@ def synthesize_drive_cycle(
     stop_ptr = 0
     lead = VirtualLeadVehicle()
     idm_steps = 0
+    aggr_surge_timer = 0.0
+    aggr_surge_cooldown = 12.0
 
     ou_decay = math.exp(-dt_sim / max(eff_style.cruise_noise_tau_s, 1.0))
     ou_scale = eff_style.cruise_noise_std_mps * w_cond.highway_speed_factor * math.sqrt(max(0.0, 1.0 - ou_decay * ou_decay))
@@ -649,9 +651,10 @@ def synthesize_drive_cycle(
         local_cong = float(np.interp(s, s_grid, cong_grid))
         local_grade_pct = float(np.interp(s, s_grid, grade_grid))
         local_therm = float(np.interp(s, s_grid, thermal_derate_grid))
+        local_is_hwy = bool(is_hwy_grid[min(n_grid - 1, max(0, int(round(s / ds))))])
 
         # Step virtual lead vehicle when inside a congested bottleneck or busy corridor
-        has_lead, gap_m, v_lead = lead.step(
+        has_lead, gap_m, v_lead, v_stream_smooth = lead.step(
             dt=dt_sim,
             ego_s=s,
             ego_v=v,
@@ -660,6 +663,7 @@ def synthesize_drive_cycle(
             ego_style=eff_style,
             rng=rng,
             weather=w_cond,
+            is_highway=local_is_hwy,
         )
 
         v_stop_curve = math.sqrt(2.0 * a_brake_plan * max(dist_to_stop, 0.0))
@@ -692,10 +696,35 @@ def synthesize_drive_cycle(
             a_des = max(-eff_style.max_decel_mps2, min(0.0, -(v - v_target) / 1.4))
             jerk_cap = eff_style.max_jerk_mps3
 
-        # Blend IDM car-following constraint when following a virtual lead vehicle in traffic
+        # Blend multi-anticipative IDM car-following constraint when following a virtual lead vehicle
         if has_lead:
             idm_steps += 1
-            a_follow = idm_follow_accel(v=v, v_target=max(v_target, 1.0), gap_m=gap_m, v_lead=v_lead, style=eff_style)
+            if aggr_surge_cooldown > 0.0:
+                aggr_surge_cooldown = max(0.0, aggr_surge_cooldown - dt_sim)
+            surge_mps = 0.0
+            gap_eff = gap_m
+            if eff_style.aggressiveness_z > 0.65 and local_cong >= 0.30 and v > 2.5 and dist_to_stop > 60.0:
+                if aggr_surge_timer > 0.0:
+                    aggr_surge_timer = max(0.0, aggr_surge_timer - dt_sim)
+                    # Impatient lane-probe / gap-jump surge before closing onto next platoon bumper
+                    surge_mps = min(4.5, eff_style.passing_burst_delta_mps * 0.65)
+                    gap_eff = gap_m + 18.0
+                    if aggr_surge_timer <= 0.0:
+                        aggr_surge_cooldown = float(rng.uniform(14.0, 32.0))
+                elif aggr_surge_cooldown <= 0.0 and rng.random() < 0.065 * dt_sim:
+                    aggr_surge_timer = float(rng.uniform(3.5, 7.5))
+            else:
+                aggr_surge_timer = 0.0
+
+            a_follow = idm_follow_accel(
+                v=v,
+                v_target=max(v_target, 1.0),
+                gap_m=gap_eff,
+                v_lead=v_lead,
+                style=eff_style,
+                v_stream_smooth=v_stream_smooth,
+                aggressive_surge_mps=surge_mps,
+            )
             if a_follow < a_des:
                 a_des = a_follow
                 if a_follow < -eff_style.nominal_decel_mps2:
