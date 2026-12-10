@@ -142,6 +142,7 @@ def generate_schedule(
     weather_condition: WeatherCondition | str = "dry",
     temp_model: TemperatureModel | None = None,
     driving_style_override: DrivingStyle | str | None = None,
+    grade_load_factor: float = 1.0,
     snap_stations: bool = True,
     use_overpass: bool = False,
     dt_s: float = 0.05,
@@ -255,6 +256,7 @@ def generate_schedule(
                 dt_out_s=dt_s,
                 rng=rng,
                 bottlenecks=region.bottlenecks,
+                grade_load_factor=grade_load_factor,
                 weather_condition=weather_condition,
             )
             violations = cycle.validate()
@@ -681,6 +683,7 @@ def generate_fleet(
     start_date: datetime | None = None,
     weather: str | None = None,
     weather_condition: WeatherCondition | str = "dry",
+    towing_share: float = 0.0,
     dt_s: float = 0.05,
     grade_unit: Literal["percent", "fraction"] = "percent",
     seed: int = 42,
@@ -708,6 +711,7 @@ def generate_fleet(
         style_obj = sample_driver_style(rng)
         tier_counts[style_obj.tier] += 1
         driver_seed = int(rng.integers(0, 2**31 - 1))
+        driver_load = round(float(rng.uniform(1.35, 2.0)), 2) if (towing_share > 0.0 and rng.random() < towing_share) else 1.0
 
         sched = generate_schedule(
             region=region,
@@ -718,6 +722,7 @@ def generate_fleet(
             weather=weather,
             weather_condition=weather_condition,
             driving_style_override=style_obj,
+            grade_load_factor=driver_load,
             dt_s=dt_s,
             grade_unit=grade_unit,
             seed=driver_seed,

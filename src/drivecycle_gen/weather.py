@@ -252,7 +252,9 @@ SEASON_PRESETS: dict[str, dict[str, float]] = {
     "detroit_extreme_cold": {"mean_c": -14.0, "diurnal_half_amp_c": 3.5, "synoptic_amp_c": 3.0},
     "denver_spring": {"mean_c": 10.0, "diurnal_half_amp_c": 7.5, "synoptic_amp_c": 4.0},
     "denver_summer": {"mean_c": 23.5, "diurnal_half_amp_c": 8.0, "synoptic_amp_c": 2.5},
+    "denver_heatwave": {"mean_c": 31.0, "diurnal_half_amp_c": 7.5, "synoptic_amp_c": 2.0},
     "denver_winter": {"mean_c": -0.5, "diurnal_half_amp_c": 7.2, "synoptic_amp_c": 4.5},
+    "desert_summer": {"mean_c": 38.5, "diurnal_half_amp_c": 7.0, "synoptic_amp_c": 1.5},
 }
 
 

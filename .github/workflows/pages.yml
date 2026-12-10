@@ -16,6 +16,9 @@ concurrency:
 
 jobs:
   deploy:
+    # GitHub Pages on Free plans requires a public repository; skip gracefully on private pushes
+    # and auto-enable + deploy as soon as the repo is public (or manually triggered with GitHub Pro).
+    if: ${{ !github.event.repository.private || github.event_name == 'workflow_dispatch' }}
     environment:
       name: github-pages
       url: ${{ steps.deployment.outputs.page_url }}
@@ -25,6 +28,8 @@ jobs:
         uses: actions/checkout@v4
       - name: Setup Pages
         uses: actions/configure-pages@v5
+        with:
+          enablement: true
       - name: Upload docs artifact
         uses: actions/upload-pages-artifact@v3
         with:

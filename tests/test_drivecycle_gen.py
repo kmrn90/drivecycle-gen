@@ -708,3 +708,67 @@ def test_station_snapping_and_ui_serialization(tmp_path: Path) -> None:
     assert ui_payload["summary"]["distance_km"] > 5.0
     assert len(ui_payload["prof"]["speed_kph"]) >= 20
     assert len(ui_payload["segs"]) >= 1
+
+
+def test_summer_vs_winter_towing_thermal_derating_and_fleet_variability() -> None:
+    """Verify SAE J2807-style summer uphill towing thermal derating and stochastic 100-cycle fleet spread."""
+    from drivecycle_gen import DiurnalTemperatureModel
+
+    # Synthetic Davis Dam grade: 18 km sustained +6.0% climb from 200 m to 1,280 m (65 mph limit)
+    davis_segs = [
+        RouteSegment(
+            length_m=1500.0,
+            speed_limit_mps=29.058,  # 65 mph
+            highway_type="motorway",
+            grade_pct=6.0,
+            start_elevation_m=200.0 + k * 90.0,
+            end_elevation_m=290.0 + k * 90.0,
+            start_lat=35.19 + k * 0.005,
+            start_lon=-114.57 + k * 0.012,
+            end_lat=35.195 + k * 0.005,
+            end_lon=-114.558 + k * 0.012,
+        )
+        for k in range(12)
+    ]
+    davis_route = Route(
+        origin_id="laughlin_base",
+        destination_id="union_pass",
+        region="davis_dam_benchmark",
+        provider="test",
+        total_distance_m=18_000.0,
+        estimated_duration_s=720.0,
+        segments=davis_segs,
+    )
+
+    tm_summer = DiurnalTemperatureModel("davis_summer", mean_c=42.0, diurnal_half_amp_c=2.0, reference_elevation_m=200.0, synoptic_amp_c=0.0)
+    tm_winter = DiurnalTemperatureModel("davis_winter", mean_c=2.0, diurnal_half_amp_c=2.0, reference_elevation_m=200.0, synoptic_amp_c=0.0)
+    t_midday = datetime(2026, 7, 18, 15, 0)
+
+    summer_speeds_kph: list[float] = []
+    winter_speeds_kph: list[float] = []
+    for seed in range(100):
+        c_sum = synthesize_drive_cycle(
+            davis_route, f"dd_sum_{seed}", t_midday, style="moderate", traffic="free_flow",
+            temp_model=tm_summer, dt_out_s=0.5, rng=np.random.default_rng(seed),
+            bottlenecks=[], grade_load_factor=2.0, weather_condition="dry",
+        )
+        summer_speeds_kph.append(c_sum.summary_metrics()["mean_speed_kph"])
+        if seed < 25:
+            c_win = synthesize_drive_cycle(
+                davis_route, f"dd_win_{seed}", t_midday, style="moderate", traffic="free_flow",
+                temp_model=tm_winter, dt_out_s=0.5, rng=np.random.default_rng(seed),
+                bottlenecks=[], grade_load_factor=2.0, weather_condition="dry",
+            )
+            winter_speeds_kph.append(c_win.summary_metrics()["mean_speed_kph"])
+
+    mean_sum = float(np.mean(summer_speeds_kph))
+    std_sum = float(np.std(summer_speeds_kph))
+    mean_win = float(np.mean(winter_speeds_kph))
+
+    # 1. Summer 42 C GCW uphill towing averages near ~45 mph (64-82 kph), far slower than dry winter!
+    assert 62.0 <= mean_sum <= 84.0
+    assert mean_win > mean_sum + 18.0
+    # 2. Genuine stochastic fleet variability across 100 towing cycles (not identical clones)
+    assert std_sum >= 4.0
+    assert len(set(round(v, 1) for v in summer_speeds_kph)) >= 50
+    assert (max(summer_speeds_kph) - min(summer_speeds_kph)) >= 18.0

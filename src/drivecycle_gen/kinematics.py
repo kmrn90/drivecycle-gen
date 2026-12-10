@@ -339,6 +339,16 @@ def synthesize_drive_cycle(
         }
     )
 
+    # Per-trip stochastic towing thermal & climb variability (ensures fleets of towing
+    # cycles have realistic vehicle/trailer/cooling-margin spread rather than identical curves)
+    tow_frac = max(0.0, float(grade_load_factor) - 1.0)
+    if tow_frac > 0.02:
+        tow_climb_var = _sample_dwell_lognormal(1.0, 0.22, 0.62, 1.55, rng)
+        tow_thermal_var = _sample_dwell_lognormal(1.0, 0.25, 0.55, 1.65, rng)
+    else:
+        tow_climb_var = 1.0
+        tow_thermal_var = 1.0
+
     # 1. Build spatial speed-cap, speed-limit, grade, elevation, road-class, and curved lat/lon grids (ds = 5 m)
     ds = 5.0
     n_grid = int(math.ceil(total_len / ds)) + 1
@@ -347,11 +357,13 @@ def synthesize_drive_cycle(
     v_limit_grid = np.full(n_grid, 15.0, dtype=float)
     grade_grid = np.zeros(n_grid, dtype=float)
     elev_grid = np.full(n_grid, route.segments[0].start_elevation_m, dtype=float)
+    thermal_derate_grid = np.zeros(n_grid, dtype=float)
     lat_grid = np.full(n_grid, route.segments[0].start_lat, dtype=float)
     lon_grid = np.full(n_grid, route.segments[0].start_lon, dtype=float)
     hw_grid: list[str] = ["unclassified"] * n_grid
     is_hwy_grid = np.zeros(n_grid, dtype=bool)
     seg_s_bounds: list[tuple[float, float]] = []
+    thermal_trims_mps: list[float] = []
 
     s_cursor = 0.0
     for seg_idx, seg in enumerate(route.segments):
@@ -370,18 +382,48 @@ def synthesize_drive_cycle(
         v_ff = _segment_freeflow_speed_mps(seg.highway_type, seg.speed_limit_mps, eff_style)
         tfac = traffic_obj.highway_speed_factor if is_hwy else traffic_obj.arterial_speed_factor
         wfac = w_cond.highway_speed_factor if is_hwy else w_cond.arterial_speed_factor
-        # Steep mountain grade speed moderation (uphill climbing load, downhill safety, & winter traction)
+
+        # Local ambient temperature and altitude air-density loss for thermal climb derating
+        seg_elev_m = 0.5 * (seg.start_elevation_m + seg.end_elevation_m)
+        seg_lat = 0.5 * (seg.start_lat + seg.end_lat)
+        seg_amb_c = temp_model.temperature_at(start_time, elevation_m=seg_elev_m, lat=seg_lat)
+        # Cooling-pack heat-rejection margin shrinks nonlinearly above 10 C (SAE J2807 Davis Dam physics)
+        thermal_factor = max(0.0, (seg_amb_c - 10.0) / 30.0) ** 1.25
+        # Thin mountain air reduces cooling airflow mass (~30% density loss at 3,000 m)
+        alt_density_loss = max(0.0, 1.0 - math.exp(-max(0.0, seg_elev_m) / 8500.0))
+        alt_thermal_add = alt_density_loss * (0.25 + 0.55 * min(1.3, thermal_factor))
+        local_thermal_load = (thermal_factor + alt_thermal_add) * tow_thermal_var
+        thermal_derate_grid[i0:i1] = local_thermal_load
+
+        # Steep grade speed moderation:
+        # - Unladen: mild moderation above +4% climb / -4.5% descent
+        # - Loaded/towing: mechanical climb trim + strong summer thermal/altitude derating
+        #   (e.g. GCW 2.0x on +6% Davis Dam at 42 C -> ~72 kph / 45 mph median with stochastic fleet spread,
+        #    while crisp dry winter 0 C climbs substantially faster)
         g_pct = float(seg.grade_pct)
         grade_speed_trim = 0.0
-        if g_pct > 4.0:
-            # e.g. on a 7% grade: ~1.5 m/s trim unladen (1.0x), ~4.5 m/s trim when towing (2.0x)
-            grade_speed_trim = (g_pct - 4.0) * (0.50 * max(1.0, grade_load_factor) ** 1.4)
+        if g_pct > 2.0 and tow_frac > 0.02:
+            # Subtle per-segment climb drift (+/- 4%) so long grades don't hold a robotic flat speed
+            seg_jitter = float(np.clip(rng.normal(1.0, 0.04), 0.88, 1.12))
+            mech_trim = (g_pct - 2.0) * 1.15 * (tow_frac ** 1.15) * tow_climb_var * seg_jitter
+            therm_trim = (g_pct - 2.0) * 1.65 * (tow_frac ** 1.10) * local_thermal_load * seg_jitter
+            grade_speed_trim = mech_trim + therm_trim
+            if g_pct > 4.0:
+                grade_speed_trim += (g_pct - 4.0) * 0.40
+            thermal_trims_mps.append(therm_trim)
+        elif g_pct > 4.0:
+            # Unladen vehicle on steep grades (with tiny hot-weather A/C & altitude trim)
+            grade_speed_trim = (g_pct - 4.0) * (0.50 + 0.12 * thermal_factor + 0.10 * alt_density_loss)
         elif g_pct < -4.5:
-            # Drivers moderate speed slightly on steep sustained mountain descents (-5%..-7%)
-            grade_speed_trim = (abs(g_pct) - 4.5) * (0.75 * max(1.0, grade_load_factor) ** 1.1)
+            # Drivers moderate speed on steep sustained mountain descents (-5%..-7%), more so when towing
+            desc_var = tow_climb_var if tow_frac > 0.02 else 1.0
+            grade_speed_trim = (abs(g_pct) - 4.5) * (0.75 * max(1.0, grade_load_factor) ** 1.1) * (0.7 + 0.3 * desc_var)
+
         if abs(g_pct) > 2.5 and w_cond.grade_traction_penalty_mps_per_pct > 0.0:
             grade_speed_trim += (abs(g_pct) - 2.5) * w_cond.grade_traction_penalty_mps_per_pct
-        v_cap[i0:i1] = float(np.clip(v_ff * tfac * wfac - grade_speed_trim, 4.0, 42.5))
+
+        min_grade_speed = 9.0 if (is_hwy and g_pct > 3.0) else 4.0
+        v_cap[i0:i1] = float(np.clip(v_ff * tfac * wfac - grade_speed_trim, min_grade_speed, 42.5))
         grade_grid[i0:i1] = seg.grade_pct
 
         if i1 > i0:
@@ -603,6 +645,7 @@ def synthesize_drive_cycle(
         v_limit_here = float(np.interp(s, s_grid, v_limit_grid))
         local_cong = float(np.interp(s, s_grid, cong_grid))
         local_grade_pct = float(np.interp(s, s_grid, grade_grid))
+        local_therm = float(np.interp(s, s_grid, thermal_derate_grid))
 
         # Step virtual lead vehicle when inside a congested bottleneck or busy corridor
         has_lead, gap_m, v_lead = lead.step(
@@ -633,9 +676,10 @@ def synthesize_drive_cycle(
             jerk_cap = eff_style.max_jerk_mps3 * 1.8
         elif v < v_target:
             ratio = min(1.0, v / max(v_target, 0.5))
-            # Physical uphill gravity pull gently derates available climb acceleration on steep grades
+            # Physical uphill gravity pull + summer thermal/altitude derating on climb acceleration
             g_pull = 9.81 * max(0.0, local_grade_pct / 100.0)
-            a_nom_eff = max(0.35, eff_style.nominal_accel_mps2 * cold_fac - g_pull * 0.45 * max(1.0, grade_load_factor))
+            therm_acc_mult = (1.0 + 0.55 * local_therm) if tow_frac > 0.02 else 1.0
+            a_nom_eff = max(0.30, eff_style.nominal_accel_mps2 * cold_fac - g_pull * 0.45 * max(1.0, grade_load_factor) * tow_climb_var * therm_acc_mult)
             a_free = a_nom_eff * (1.0 - ratio**4)
             if v < 3.0 and v_target > 6.0:
                 a_free = min(eff_style.max_accel_mps2 * cold_fac, a_free * 1.15)
@@ -766,6 +810,9 @@ def synthesize_drive_cycle(
             "turn_stops": turn_stops,
             "turn_delay_s": round(turn_delay_s, 1),
             "grade_load_factor": round(float(grade_load_factor), 2),
+            "tow_climb_variability": round(float(tow_climb_var), 3),
+            "tow_thermal_variability": round(float(tow_thermal_var), 3),
+            "tow_thermal_trim_mean_kph": round(float(np.mean(thermal_trims_mps) * 3.6), 2) if thermal_trims_mps else 0.0,
             "weather_condition": w_cond.name,
             "road_friction_mu": round(float(w_cond.road_friction_mu), 2),
             "weather_speed_factor": round(float(w_cond.highway_speed_factor), 2),
