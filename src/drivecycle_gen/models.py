@@ -168,6 +168,47 @@ class WeatherCondition(BaseModel):
     grade_traction_penalty_mps_per_pct: float = Field(default=0.0, ge=0.0, le=3.0)
 
 
+VehicleSegment = Literal[
+    "compact_car",
+    "midsize_car",
+    "large_car",
+    "compact_suv",
+    "midsize_suv",
+    "three_row_suv",
+    "minivan",
+    "large_suv",
+    "light_duty_truck",
+]
+VehicleType = Literal["bev", "phev", "hybrid", "ice"]
+PlugInCadence = Literal["every_day", "every_other_day", "every_3_days", "workplace", "never"]
+
+
+class VehicleSpec(BaseModel):
+    """Simplified EPA road-load vehicle & energy-storage specification for range and stop planning."""
+
+    segment: VehicleSegment = "midsize_suv"
+    vehicle_type: VehicleType = "bev"
+    etw_lbs: float = Field(default=4750.0, gt=1500.0, le=12000.0)
+    road_load_a_lbf: float = Field(default=37.16, gt=1.0)
+    road_load_b_lbf_per_mph: float = Field(default=0.2099)
+    road_load_c_lbf_per_mph2: float = Field(default=0.02416, gt=0.002)
+    ev_range_mi: float = Field(default=280.0, ge=0.0)
+    fuel_range_mi: float = Field(default=0.0, ge=0.0)
+    usable_ev_kwh: float = Field(default=0.0, ge=0.0)
+    usable_fuel_gal: float = Field(default=0.0, ge=0.0)
+    regen_efficiency: float = Field(default=0.78, ge=0.0, le=0.98)
+    regen_power_cap_kw: float = Field(default=150.0, ge=0.0)
+    regen_rolling_60s_kwh_cap: float = Field(default=0.0, ge=0.0)
+    regen_soc_cutoff: float = Field(default=0.90, gt=0.0, le=1.01)
+    plug_in_cadence: PlugInCadence = "every_day"
+    home_charger_kw: float = Field(default=7.2, ge=0.0)
+    daily_charge_target_frac: float = Field(default=0.90, gt=0.2, le=1.0)
+    long_trip_ev_buffer_min_mi: float = Field(default=20.0, ge=5.0)
+    long_trip_ev_buffer_max_mi: float = Field(default=50.0, ge=10.0)
+    long_trip_fuel_min_mi: float = Field(default=200.0, ge=50.0)
+    long_trip_fuel_max_mi: float = Field(default=300.0, ge=80.0)
+
+
 class StationRecord(BaseModel):
     """A real-world refueling or EV charging station discovered along a route or corridor."""
 
@@ -209,6 +250,13 @@ class DriveCycle:
     lat: np.ndarray | None = None
     lon: np.ndarray | None = None
     speed_limit_mps: np.ndarray | None = None
+    elevation_m: np.ndarray | None = None
+    plugged_in: np.ndarray | None = None
+    charger_kw: np.ndarray | None = None
+    refueling: np.ndarray | None = None
+    wheel_power_kw: np.ndarray | None = None
+    est_range_mi: np.ndarray | None = None
+    energy_pct: np.ndarray | None = None
     route_segments_summary: list[dict[str, Any]] = field(default_factory=list)
 
     @property
@@ -235,6 +283,13 @@ class DriveCycle:
         lat_new = np.interp(t_new, self.time_s, self.lat) if self.lat is not None else None
         lon_new = np.interp(t_new, self.time_s, self.lon) if self.lon is not None else None
         sl_new = np.interp(t_new, self.time_s, self.speed_limit_mps) if self.speed_limit_mps is not None else None
+        elev_new = np.interp(t_new, self.time_s, self.elevation_m) if self.elevation_m is not None else None
+        plug_new = np.round(np.interp(t_new, self.time_s, self.plugged_in)) if self.plugged_in is not None else None
+        chg_new = np.interp(t_new, self.time_s, self.charger_kw) if self.charger_kw is not None else None
+        ref_new = np.round(np.interp(t_new, self.time_s, self.refueling)) if self.refueling is not None else None
+        wp_new = np.interp(t_new, self.time_s, self.wheel_power_kw) if self.wheel_power_kw is not None else None
+        rng_new = np.interp(t_new, self.time_s, self.est_range_mi) if self.est_range_mi is not None else None
+        en_new = np.interp(t_new, self.time_s, self.energy_pct) if self.energy_pct is not None else None
         meta = dict(self.metadata)
         meta["resampled_from_dt_s"] = self.dt_s
         return DriveCycle(
@@ -249,6 +304,13 @@ class DriveCycle:
             lat=lat_new,
             lon=lon_new,
             speed_limit_mps=sl_new,
+            elevation_m=elev_new,
+            plugged_in=plug_new,
+            charger_kw=chg_new,
+            refueling=ref_new,
+            wheel_power_kw=wp_new,
+            est_range_mi=rng_new,
+            energy_pct=en_new,
             route_segments_summary=list(self.route_segments_summary),
         )
 

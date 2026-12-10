@@ -24,16 +24,49 @@ from drivecycle_gen.models import (
     ScheduleManifest,
     SoakEventRecord,
     TripEventRecord,
+    VehicleSpec,
 )
 from drivecycle_gen.personas import PERSONAS
 from drivecycle_gen.regions import REGIONS, get_region
 from drivecycle_gen.routing import OSMnxRouteProvider, RouteProvider
 from drivecycle_gen.scheduler import GeneratedFleet, GeneratedSchedule, generate_fleet, generate_road_trip, generate_schedule
+from drivecycle_gen.vehicle import EPA_VEHICLE_SEGMENTS, build_vehicle_spec
 from drivecycle_gen.weather import SEASON_PRESETS, get_temperature_model
 
 WEATHER_CHOICES = ["climatology", "open-meteo", *sorted(SEASON_PRESETS)]
 CONDITION_CHOICES = ["dry", "rain", "heavy_rain", "snow", "ice", "auto"]
 STYLE_CHOICES = ["calm", "moderate", "aggressive", "sample", "gentle", "mixed"]
+SEGMENT_CHOICES = list(EPA_VEHICLE_SEGMENTS.keys())
+VEHICLE_TYPE_CHOICES = ["bev", "phev", "hybrid", "ice"]
+CADENCE_CHOICES = ["every_day", "every_other_day", "every_3_days", "workplace", "never"]
+
+
+def _add_vehicle_args(sp: argparse.ArgumentParser, default_vtype: str | None = None) -> None:
+    sp.add_argument("--segment", default=None, choices=SEGMENT_CHOICES, help="EPA vehicle segment (default: midsize_suv).")
+    sp.add_argument("--vehicle-type", default=default_vtype, choices=VEHICLE_TYPE_CHOICES, help="Vehicle propulsion class (bev, phev, hybrid, ice).")
+    sp.add_argument("--ev-range-mi", type=float, default=None, help="Target rated EV range in miles (BEV/PHEV).")
+    sp.add_argument("--fuel-range-mi", type=float, default=None, help="Target rated fuel tank range in miles (ICE/Hybrid/PHEV).")
+    sp.add_argument("--plug-in", default=None, choices=CADENCE_CHOICES, help="Driver plug-in cadence (every_day, every_other_day, every_3_days, workplace, never).")
+    sp.add_argument("--regen-eff", type=float, default=None, help="Override braking regen capture efficiency (0.0-0.95).")
+    sp.add_argument("--soak-dt", type=float, default=60.0, help="Coarse soak time step (s) for stitched continuous full_cycle export (default: 60.0).")
+    sp.add_argument("--no-stitched", action="store_true", help="Skip exporting variable-step stitched full_cycle.npz/.mat.")
+
+
+def _vehicle_from_args(args: argparse.Namespace, always_build: bool = False) -> VehicleSpec | None:
+    has_explicit = any(
+        getattr(args, k, None) is not None
+        for k in ("segment", "vehicle_type", "ev_range_mi", "fuel_range_mi", "plug_in", "regen_eff")
+    )
+    if not has_explicit and not always_build:
+        return None
+    return build_vehicle_spec(
+        segment=getattr(args, "segment", None) or "midsize_suv",
+        vehicle_type=getattr(args, "vehicle_type", None) or "bev",
+        ev_range_mi=getattr(args, "ev_range_mi", None),
+        fuel_range_mi=getattr(args, "fuel_range_mi", None),
+        plug_in_cadence=getattr(args, "plug_in", None),
+        regen_efficiency=getattr(args, "regen_eff", None),
+    )
 
 
 def _build_route_provider(
@@ -77,6 +110,7 @@ def _build_parser() -> argparse.ArgumentParser:
 
     sub.add_parser("list-regions", help="List built-in map regions and anchors.")
     sub.add_parser("list-personas", help="List built-in multi-day driver personas.")
+    sub.add_parser("list-vehicles", help="List MY2026 EPA road-load vehicle segments.")
 
     fm = sub.add_parser("fetch-map", help="Download and cache an OpenStreetMap region graph.")
     fm.add_argument("--region", default="metro_detroit_north", help="Region name.")
@@ -101,6 +135,7 @@ def _build_parser() -> argparse.ArgumentParser:
     tr.add_argument("--cache-dir", default="cache", help="Local map/elevation/weather cache directory.")
     tr.add_argument("--out", default="outputs/trip", help="Output directory.")
     tr.add_argument("--map", dest="make_map", action="store_true", help="Also generate offline map_view.html.")
+    _add_vehicle_args(tr, default_vtype="bev")
 
     rt = sub.add_parser("road-trip", help="Generate a multi-leg interstate road trip with real-world station stops.")
     rt.add_argument("--from", dest="origin", required=True, help="Start anchor ID or 'lat,lon'.")
@@ -126,6 +161,7 @@ def _build_parser() -> argparse.ArgumentParser:
     rt.add_argument("--cache-dir", default="cache", help="Local cache directory.")
     rt.add_argument("--out", default="outputs/road_trip", help="Output directory.")
     rt.add_argument("--map", dest="make_map", action="store_true", help="Also generate offline map_view.html.")
+    _add_vehicle_args(rt, default_vtype=None)
 
     fl = sub.add_parser("fleet", help="Generate a multi-driver synthetic customer fleet (25/55/20% behavior mix).")
     fl.add_argument("--region", default="metro_detroit_north", help="Region name.")
@@ -143,6 +179,7 @@ def _build_parser() -> argparse.ArgumentParser:
     fl.add_argument("--formats", default="npz", help="Comma-separated export formats (default: npz).")
     fl.add_argument("--cache-dir", default="cache", help="Local cache directory.")
     fl.add_argument("--out", default="outputs/fleet", help="Output directory.")
+    _add_vehicle_args(fl, default_vtype=None)
 
     gen = sub.add_parser("generate", help="Generate a multi-day commute/road-trip schedule.")
     gen.add_argument("--region", default="metro_detroit_north", help="Region name.")
@@ -160,6 +197,7 @@ def _build_parser() -> argparse.ArgumentParser:
     gen.add_argument("--formats", default="npz,mat", help="Comma-separated export formats (npz,mat).")
     gen.add_argument("--cache-dir", default="cache", help="Local map/elevation cache directory.")
     gen.add_argument("--out", default="outputs/schedule", help="Output directory.")
+    _add_vehicle_args(gen, default_vtype=None)
 
     ins = sub.add_parser("inspect", help="Print summary of an exported schedule.json.")
     ins.add_argument("manifest", help="Path to schedule.json.")
@@ -197,6 +235,17 @@ def main(argv: list[str] | None = None) -> int:
             )
         return 0
 
+    if args.cmd == "list-vehicles":
+        print("MY2026 U.S. EPA Certified Road-Load Vehicle Segments:")
+        for seg_id, st in EPA_VEHICLE_SEGMENTS.items():
+            print(
+                f"  {seg_id:<17s} | {st.display_name:<17s} | n={st.sample_count:3d} | "
+                f"ETW={st.etw_lbs_median:5.0f} lb | A={st.a_lbf_median:5.2f} lbf | "
+                f"B={st.b_lbf_per_mph_median:6.4f} | C={st.c_lbf_per_mph2_median:7.5f} | "
+                f"EV~{st.default_bev_range_mi:.0f} mi / Fuel~{st.default_fuel_range_mi:.0f} mi"
+            )
+        return 0
+
     if args.cmd == "fetch-map":
         region = get_region(args.region)
         provider = OSMnxRouteProvider(cache_dir=args.cache_dir)
@@ -226,6 +275,7 @@ def main(argv: list[str] | None = None) -> int:
             region_name=region.name,
         )
         route = provider.route(orig_pt, dest_pt, region, rng=rng)
+        vspec = _vehicle_from_args(args, always_build=True)
         trip_id = f"trip_{depart_dt.strftime('%Y%m%d_%H%M')}"
         cycle = synthesize_drive_cycle(
             route=route,
@@ -239,6 +289,7 @@ def main(argv: list[str] | None = None) -> int:
             bottlenecks=region.bottlenecks,
             grade_load_factor=args.load_factor,
             weather_condition=args.condition,
+            vehicle=vspec,
         )
         violations = cycle.validate()
         if violations:
@@ -287,15 +338,27 @@ def main(argv: list[str] | None = None) -> int:
         )
         generated = GeneratedSchedule(manifest=manifest, cycles={trip_id: cycle})
         formats = tuple(f.strip() for f in args.formats.split(",") if f.strip())
-        manifest_path = export_schedule(generated, args.out, formats=formats)
+        manifest_path = export_schedule(
+            generated,
+            args.out,
+            formats=formats,
+            export_stitched=not args.no_stitched,
+            soak_dt_s=args.soak_dt,
+        )
+        energy_str = (
+            f" | {cycle.metadata.get('wh_per_mi', 0.0):.0f} Wh/mi (regen {cycle.metadata.get('trip_regen_kwh', 0.0):.2f} kWh)"
+            if vspec and vspec.vehicle_type == "bev"
+            else (f" | {cycle.metadata.get('mpg', 0.0):.1f} mpg" if vspec else "")
+        )
         print(
             f"Generated {trip_id} ({orig_pt.id} -> {dest_pt.id}) | style={style_obj.name} | "
+            f"veh={vspec.segment}/{vspec.vehicle_type} | "
             f"cond={cycle.metadata['weather_condition']} (mu={cycle.metadata['road_friction_mu']:.2f}) | "
             f"traffic={traffic_label} (cong {cycle.metadata['congestion_mean']:.2f}/max {cycle.metadata['congestion_max']:.2f}, "
             f"IDM {cycle.metadata['idm_active_share']:.0%}) | {metrics['distance_km']:.1f} km | "
             f"{metrics['duration_s']/60:.1f} min | avg {metrics['mean_speed_kph']:.1f} kph | "
             f"max {metrics['max_speed_kph']:.1f} kph | stops {int(metrics['stop_count'])} | "
-            f"T={metrics['amb_temp_mean_c']:.1f} C"
+            f"T={metrics['amb_temp_mean_c']:.1f} C{energy_str}"
         )
         print(f"Manifest written to {manifest_path}")
         if args.make_map:
@@ -313,6 +376,7 @@ def main(argv: list[str] | None = None) -> int:
         )
         persona_list = [p.strip() for p in args.personas.split(",") if p.strip()] or None
         start_dt = datetime.fromisoformat(args.start_date)
+        vspec = _vehicle_from_args(args, always_build=False)
         fleet: GeneratedFleet = generate_fleet(
             region=region,
             route_provider=provider,
@@ -323,6 +387,7 @@ def main(argv: list[str] | None = None) -> int:
             weather=args.weather,
             weather_condition=args.condition,
             towing_share=args.towing_share,
+            vehicle=vspec,
             dt_s=args.dt,
             grade_unit=args.grade_unit,
             seed=args.seed,
@@ -332,7 +397,13 @@ def main(argv: list[str] | None = None) -> int:
         out_root.mkdir(parents=True, exist_ok=True)
         formats = tuple(f.strip() for f in args.formats.split(",") if f.strip())
         for did, sched in fleet.schedules.items():
-            export_schedule(sched, out_root / did, formats=formats)
+            export_schedule(
+                sched,
+                out_root / did,
+                formats=formats,
+                export_stitched=not args.no_stitched,
+                soak_dt_s=args.soak_dt,
+            )
         fm_path = out_root / "fleet_manifest.json"
         fm_path.write_text(json.dumps(fleet.fleet_manifest, indent=2))
         tc = fleet.fleet_manifest["tier_counts"]
@@ -363,6 +434,7 @@ def main(argv: list[str] | None = None) -> int:
             region_name=region.name,
         )
         depart_dt = datetime.fromisoformat(args.start_dt)
+        vspec = _vehicle_from_args(args, always_build=False)
         generated = generate_road_trip(
             waypoints=waypoints,
             region=region,
@@ -375,6 +447,7 @@ def main(argv: list[str] | None = None) -> int:
             plug_at_stops=not args.no_plug,
             refuel_at_stops=args.refuel_stops,
             grade_load_factor=args.load_factor,
+            vehicle=vspec,
             auto_stop_interval_km=args.auto_stops_km,
             snap_stops=args.snap_stops,
             use_overpass=not args.no_overpass,
@@ -384,7 +457,13 @@ def main(argv: list[str] | None = None) -> int:
             cache_dir=args.cache_dir,
         )
         formats = tuple(f.strip() for f in args.formats.split(",") if f.strip())
-        manifest_path = export_schedule(generated, args.out, formats=formats)
+        manifest_path = export_schedule(
+            generated,
+            args.out,
+            formats=formats,
+            export_stitched=not args.no_stitched,
+            soak_dt_s=args.soak_dt,
+        )
 
         trips = [e for e in generated.manifest.events if isinstance(e, TripEventRecord)]
         soaks = [e for e in generated.manifest.events if isinstance(e, SoakEventRecord)]
@@ -431,6 +510,7 @@ def main(argv: list[str] | None = None) -> int:
         )
         provider = OSMnxRouteProvider(cache_dir=args.cache_dir, elevation_provider=elev)
         start_dt = datetime.fromisoformat(args.start_date)
+        vspec = _vehicle_from_args(args, always_build=False)
         generated = generate_schedule(
             region=region,
             route_provider=provider,
@@ -441,13 +521,20 @@ def main(argv: list[str] | None = None) -> int:
             weather=args.weather,
             weather_condition=args.condition,
             driving_style_override=args.style,
+            vehicle=vspec,
             dt_s=args.dt,
             grade_unit=args.grade_unit,
             seed=args.seed,
             cache_dir=args.cache_dir,
         )
         formats = tuple(f.strip() for f in args.formats.split(",") if f.strip())
-        manifest_path = export_schedule(generated, args.out, formats=formats)
+        manifest_path = export_schedule(
+            generated,
+            args.out,
+            formats=formats,
+            export_stitched=not args.no_stitched,
+            soak_dt_s=args.soak_dt,
+        )
 
         trips = [e for e in generated.manifest.events if isinstance(e, TripEventRecord)]
         soaks = [e for e in generated.manifest.events if isinstance(e, SoakEventRecord)]

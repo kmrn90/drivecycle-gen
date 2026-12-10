@@ -18,7 +18,7 @@ from typing import Literal
 
 import numpy as np
 
-from drivecycle_gen.models import BottleneckZone, DriveCycle, DrivingStyle, Route, TrafficProfile, WeatherCondition
+from drivecycle_gen.models import BottleneckZone, DriveCycle, DrivingStyle, Route, TrafficProfile, VehicleSpec, WeatherCondition
 from drivecycle_gen.regions import REGIONS
 from drivecycle_gen.traffic import (
     VirtualLeadVehicle,
@@ -278,6 +278,9 @@ def synthesize_drive_cycle(
     bottlenecks: list[BottleneckZone] | None = None,
     grade_load_factor: float = 1.0,
     weather_condition: WeatherCondition | str = "dry",
+    vehicle: VehicleSpec | None = None,
+    init_ev_frac: float = 1.0,
+    init_fuel_frac: float = 1.0,
 ) -> DriveCycle:
     """Convert a spatial map Route into a physically consistent time-series DriveCycle.
 
@@ -827,6 +830,21 @@ def synthesize_drive_cycle(
         lat=lat_arr,
         lon=lon_arr,
         speed_limit_mps=sl_arr,
+        elevation_m=elev_arr,
+        plugged_in=np.zeros(len(t_arr), dtype=float),
+        charger_kw=np.zeros(len(t_arr), dtype=float),
+        refueling=np.zeros(len(t_arr), dtype=float),
         route_segments_summary=seg_summaries,
     )
-    return cycle.resample(dt_out_s)
+    out = cycle.resample(dt_out_s)
+    if vehicle is not None:
+        from drivecycle_gen.vehicle import apply_vehicle_energy_to_cycle
+
+        apply_vehicle_energy_to_cycle(
+            out,
+            vehicle=vehicle,
+            init_ev_frac=init_ev_frac,
+            init_fuel_frac=init_fuel_frac,
+            grade_load_factor=grade_load_factor,
+        )
+    return out

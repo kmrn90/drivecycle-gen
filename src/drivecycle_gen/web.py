@@ -28,6 +28,7 @@ from drivecycle_gen.regions import REGIONS, get_region
 from drivecycle_gen.routing import OSMnxRouteProvider, RouteProvider
 from drivecycle_gen.scheduler import GeneratedSchedule, generate_fleet, generate_road_trip
 from drivecycle_gen.stations import CURATED_STATIONS, StationFinder
+from drivecycle_gen.vehicle import EPA_VEHICLE_SEGMENTS, build_vehicle_spec
 from drivecycle_gen.weather import SEASON_PRESETS, WEATHER_CONDITIONS, get_temperature_model
 
 _MAX_PROFILE_POINTS = 220
@@ -76,6 +77,8 @@ def serialize_schedule_for_ui(
     lat_all: list[float] = []
     lon_all: list[float] = []
     sl_all: list[float] = []
+    wp_all: list[float] = []
+    rng_all: list[float] = []
     stops_out: list[dict[str, Any]] = []
 
     cum_dist_km = 0.0
@@ -109,19 +112,18 @@ def serialize_schedule_for_ui(
             else:
                 segs_out.append([flat, c_idx])
 
-        # Integrate distance & elevation cleanly along the cycle
+        # Integrate distance & use native elevation array when present
         dt_arr = np.diff(cyc.time_s, prepend=cyc.time_s[0])
         s_m = np.cumsum(cyc.vel_mps * dt_arr)
-        elev_start = float(cyc.metadata.get("elev_min_m", 200.0))
-        # Reconstruct smooth elevation trajectory from grade & speed (anchored to metadata elev_min/max)
-        de = cyc.vel_mps * dt_arr * (cyc.grade_pct / 100.0)
-        elev_rel = np.cumsum(de)
-        e_min_meta = float(cyc.metadata.get("elev_min_m", 0.0))
-        e_max_meta = float(cyc.metadata.get("elev_max_m", 0.0))
-        if e_max_meta > e_min_meta + 1.0:
-            elev_arr = elev_rel - float(np.min(elev_rel)) + e_min_meta
+        if cyc.elevation_m is not None and len(cyc.elevation_m) == len(cyc.time_s):
+            elev_arr = cyc.elevation_m
         else:
-            elev_arr = np.full_like(cyc.time_s, elev_start)
+            elev_start = float(cyc.metadata.get("elev_min_m", 200.0))
+            de = cyc.vel_mps * dt_arr * (cyc.grade_pct / 100.0)
+            elev_rel = np.cumsum(de)
+            e_min_meta = float(cyc.metadata.get("elev_min_m", 0.0))
+            e_max_meta = float(cyc.metadata.get("elev_max_m", 0.0))
+            elev_arr = (elev_rel - float(np.min(elev_rel)) + e_min_meta) if e_max_meta > e_min_meta + 1.0 else np.full_like(cyc.time_s, elev_start)
 
         idx_sample = np.linspace(0, len(cyc.time_s) - 1, min(pts_per_leg, len(cyc.time_s))).astype(int)
         for k in idx_sample:
@@ -134,6 +136,8 @@ def serialize_schedule_for_ui(
             lat_all.append(round(float(cyc.lat[k]), 5) if cyc.lat is not None else 0.0)
             lon_all.append(round(float(cyc.lon[k]), 5) if cyc.lon is not None else 0.0)
             sl_all.append(round(float(cyc.speed_limit_mps[k] * 3.6), 1) if cyc.speed_limit_mps is not None else 90.0)
+            wp_all.append(round(float(cyc.wheel_power_kw[k]), 1) if cyc.wheel_power_kw is not None else 0.0)
+            rng_all.append(round(float(cyc.est_range_mi[k]), 1) if cyc.est_range_mi is not None else 0.0)
 
         leg_records.append(
             {
@@ -187,6 +191,11 @@ def serialize_schedule_for_ui(
     total_drive_s = sum(t.duration_s for t in trips)
     total_stop_s = sum(s.duration_s for s in soaks)
     first_cyc = sched.cycles[trips[0].trip_id] if trips else None
+    last_cyc = sched.cycles[trips[-1].trip_id] if trips else None
+    total_ev_kwh = round(sum(float(sched.cycles[t.trip_id].metadata.get("trip_ev_kwh", 0.0)) for t in trips), 2)
+    total_fuel_gal = round(sum(float(sched.cycles[t.trip_id].metadata.get("trip_fuel_gal", 0.0)) for t in trips), 2)
+    total_regen_kwh = round(sum(float(sched.cycles[t.trip_id].metadata.get("trip_regen_kwh", 0.0)) for t in trips), 2)
+    total_mi = total_km * 0.621371
     summary = {
         "distance_km": total_km,
         "drive_min": round(total_drive_s / 60.0, 1),
@@ -207,6 +216,14 @@ def serialize_schedule_for_ui(
         "driving_style": first_cyc.metadata.get("driving_style", "moderate") if first_cyc else "moderate",
         "grade_load_factor": first_cyc.metadata.get("grade_load_factor", 1.0) if first_cyc else 1.0,
         "a_rms_mps2": round(float(np.mean([t.summary_metrics["a_rms_mps2"] for t in trips])), 3) if trips else 0.0,
+        "vehicle_segment": first_cyc.metadata.get("vehicle_segment", "midsize_suv") if first_cyc else "midsize_suv",
+        "vehicle_type": first_cyc.metadata.get("vehicle_type", "bev") if first_cyc else "bev",
+        "trip_ev_kwh": total_ev_kwh,
+        "trip_fuel_gal": total_fuel_gal,
+        "trip_regen_kwh": total_regen_kwh,
+        "wh_per_mi": round((total_ev_kwh * 1000.0 / total_mi), 1) if (total_mi > 0.1 and total_ev_kwh > 0.0) else 0.0,
+        "mpg": round((total_mi / total_fuel_gal), 1) if (total_fuel_gal > 0.01 and total_mi > 0.1) else 0.0,
+        "end_range_mi": float(last_cyc.metadata.get("end_range_mi", 0.0)) if last_cyc else 0.0,
     }
 
     anchors_in_region = []
@@ -234,6 +251,8 @@ def serialize_schedule_for_ui(
             "lat": lat_all,
             "lon": lon_all,
             "speed_limit_kph": sl_all,
+            "wheel_power_kw": wp_all,
+            "est_range_mi": rng_all,
         },
     }
 
@@ -268,6 +287,18 @@ def _config_payload() -> dict[str, Any]:
         "weather_modes": ["climatology", *sorted(SEASON_PRESETS.keys())],
         "conditions": {k: v.model_dump() for k, v in WEATHER_CONDITIONS.items()},
         "personas": {k: {"name": v.name, "description": v.description} for k, v in PERSONAS.items()},
+        "vehicle_segments": {
+            k: {
+                "display_name": v.display_name,
+                "etw_lbs": v.etw_lbs_median,
+                "a_lbf": v.a_lbf_median,
+                "b_lbf_mph": v.b_lbf_per_mph_median,
+                "c_lbf_mph2": v.c_lbf_per_mph2_median,
+                "default_bev_range_mi": v.default_bev_range_mi,
+                "default_fuel_range_mi": v.default_fuel_range_mi,
+            }
+            for k, v in EPA_VEHICLE_SEGMENTS.items()
+        },
         "curated_stations": [s.model_dump() for s in CURATED_STATIONS],
     }
 
@@ -376,6 +407,16 @@ def _make_handler(state: _StudioState) -> type[BaseHTTPRequestHandler]:
             condition = str(body.get("condition", "dry"))
             load_factor = float(body.get("load_factor", 1.0))
             seed = int(body.get("seed", 42))
+            v_seg = str(body.get("vehicle_segment", "midsize_suv"))
+            v_type = str(body.get("vehicle_type", "bev"))
+            ev_rng = float(body["ev_range_mi"]) if body.get("ev_range_mi") not in (None, "", 0, "0") else None
+            cadence = str(body.get("plug_in_cadence", "every_day"))
+            vspec = build_vehicle_spec(
+                segment=v_seg,  # type: ignore[arg-type]
+                vehicle_type=v_type,  # type: ignore[arg-type]
+                ev_range_mi=ev_rng,
+                plug_in_cadence=cadence,  # type: ignore[arg-type]
+            )
 
             rng = np.random.default_rng(seed)
             style_obj = sample_driver_style(rng) if style_name == "sample" else get_driving_style(style_name)
@@ -401,6 +442,7 @@ def _make_handler(state: _StudioState) -> type[BaseHTTPRequestHandler]:
                 bottlenecks=region.bottlenecks,
                 grade_load_factor=load_factor,
                 weather_condition=condition,
+                vehicle=vspec,
             )
             m = cyc.summary_metrics()
             from datetime import timedelta
@@ -437,7 +479,8 @@ def _make_handler(state: _StudioState) -> type[BaseHTTPRequestHandler]:
             cmd = (
                 f"drivecycle-gen trip --region {region.name} --from {orig.id} --to {dest.id} "
                 f"--datetime {dt.strftime('%Y-%m-%dT%H:%M')} --style {style_name} --weather {weather_mode} "
-                f"--condition {condition} --load-factor {load_factor:.1f} --seed {seed}"
+                f"--condition {condition} --load-factor {load_factor:.1f} --segment {v_seg} --vehicle-type {v_type} --seed {seed}"
+                + (f" --ev-range-mi {ev_rng:.0f}" if ev_rng else "")
                 + (f" --traffic {traffic_val}" if traffic_val else "")
             )
             payload = serialize_schedule_for_ui(
@@ -467,6 +510,16 @@ def _make_handler(state: _StudioState) -> type[BaseHTTPRequestHandler]:
             snap_stops = bool(body.get("snap_stops", True))
             use_overpass = bool(body.get("use_overpass", True))
             seed = int(body.get("seed", 42))
+            v_seg = str(body.get("vehicle_segment", "midsize_suv"))
+            v_type = str(body.get("vehicle_type", "bev"))
+            ev_rng = float(body["ev_range_mi"]) if body.get("ev_range_mi") not in (None, "", 0, "0") else None
+            cadence = str(body.get("plug_in_cadence", "every_day"))
+            vspec = build_vehicle_spec(
+                segment=v_seg,  # type: ignore[arg-type]
+                vehicle_type=v_type,  # type: ignore[arg-type]
+                ev_range_mi=ev_rng,
+                plug_in_cadence=cadence,  # type: ignore[arg-type]
+            )
 
             provider = state.get_provider(region.name)
             sched = generate_road_trip(
@@ -481,6 +534,7 @@ def _make_handler(state: _StudioState) -> type[BaseHTTPRequestHandler]:
                 plug_at_stops=plug,
                 refuel_at_stops=refuel,
                 grade_load_factor=load_factor,
+                vehicle=vspec,
                 auto_stop_interval_km=auto_km_f,
                 snap_stops=snap_stops,
                 use_overpass=use_overpass,
@@ -493,8 +547,8 @@ def _make_handler(state: _StudioState) -> type[BaseHTTPRequestHandler]:
                 + (f"--stops {','.join(mid_ids)} " if mid_ids else "")
                 + (f"--auto-stops-km {auto_km_f:.0f} " if auto_km_f else "")
                 + ("--snap-stops " if snap_stops and mid_ids else "")
-                + ("--no-plug " if not plug else "")
-                + ("--refuel-stops " if refuel else "")
+                + f"--segment {v_seg} --vehicle-type {v_type} "
+                + (f"--ev-range-mi {ev_rng:.0f} " if ev_rng else "")
                 + f"--stop-min {stop_dwell:.0f} --datetime {dt.strftime('%Y-%m-%dT%H:%M')} "
                 f"--style {style_name} --weather {weather_mode} --condition {condition} "
                 f"--load-factor {load_factor:.1f} --seed {seed}"
@@ -514,6 +568,16 @@ def _make_handler(state: _StudioState) -> type[BaseHTTPRequestHandler]:
             weather_mode = str(body.get("weather", "climatology"))
             condition = str(body.get("condition", "auto"))
             seed = int(body.get("seed", 42))
+            v_seg = str(body.get("vehicle_segment", "midsize_suv"))
+            v_type = str(body.get("vehicle_type", "bev"))
+            ev_rng = float(body["ev_range_mi"]) if body.get("ev_range_mi") not in (None, "", 0, "0") else None
+            cadence = str(body.get("plug_in_cadence", "every_day"))
+            vspec = build_vehicle_spec(
+                segment=v_seg,  # type: ignore[arg-type]
+                vehicle_type=v_type,  # type: ignore[arg-type]
+                ev_range_mi=ev_rng,
+                plug_in_cadence=cadence,  # type: ignore[arg-type]
+            )
 
             provider = state.get_provider(region.name)
             fleet = generate_fleet(
@@ -524,6 +588,7 @@ def _make_handler(state: _StudioState) -> type[BaseHTTPRequestHandler]:
                 start_date=start_dt,
                 weather=weather_mode,
                 weather_condition=condition,
+                vehicle=vspec,
                 dt_s=0.25,
                 seed=seed,
                 cache_dir=state.cache_dir,
@@ -531,6 +596,7 @@ def _make_handler(state: _StudioState) -> type[BaseHTTPRequestHandler]:
             cmd = (
                 f"drivecycle-gen fleet --region {region.name} "
                 f"--drivers {n_drivers} --days {days} --start-date {start_dt.strftime('%Y-%m-%d')} "
+                f"--segment {v_seg} --vehicle-type {v_type} --plug-in {cadence} "
                 f"--weather {weather_mode} --condition {condition} --seed {seed}"
             )
             self._send_json({"mode": "fleet", "cli_command": cmd, "fleet": fleet.fleet_manifest})

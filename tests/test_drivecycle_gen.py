@@ -730,3 +730,219 @@ def test_summer_vs_winter_towing_thermal_derating_and_fleet_variability() -> Non
     assert std_sum >= 4.0
     assert len(set(round(v, 1) for v in summer_speeds_kph)) >= 50
     assert (max(summer_speeds_kph) - min(summer_speeds_kph)) >= 18.0
+
+
+def test_epa_road_load_segments_and_regen_top_of_charge_caps() -> None:
+    """Verify MY2026 EPA 9-segment road loads, BEV/PHEV >=90% regen cutoff, Hybrid 60s 0.5kWh cap, and ICE zero regen."""
+    from drivecycle_gen import EPA_VEHICLE_SEGMENTS, build_vehicle_spec, estimate_cycle_energy
+
+    # 1. All 9 EPA segments present with physically ordered mass/drag
+    expected_segs = {
+        "compact_car", "midsize_car", "large_car",
+        "compact_suv", "midsize_suv", "three_row_suv",
+        "minivan", "large_suv", "light_duty_truck",
+    }
+    assert set(EPA_VEHICLE_SEGMENTS.keys()) == expected_segs
+    v_compact = build_vehicle_spec("compact_car", "bev")
+    v_mid_suv = build_vehicle_spec("midsize_suv", "bev")
+    v_truck = build_vehicle_spec("light_duty_truck", "bev")
+    v_phev = build_vehicle_spec("midsize_suv", "phev")
+    v_hybrid = build_vehicle_spec("midsize_suv", "hybrid")
+    v_ice = build_vehicle_spec("midsize_suv", "ice")
+
+    assert v_compact.etw_lbs < v_mid_suv.etw_lbs < v_truck.etw_lbs
+    assert v_mid_suv.regen_efficiency == v_phev.regen_efficiency
+    assert v_mid_suv.regen_soc_cutoff == 0.90 and v_phev.regen_soc_cutoff == 0.90
+    assert v_hybrid.regen_rolling_60s_kwh_cap == 0.50 and v_hybrid.regen_power_cap_kw == 45.0
+    assert v_ice.regen_efficiency == 0.0
+
+    # 2. Sustained 10 km -7.0% mountain descent (Ike Gauntlet grade) at 105 kph (29.2 m/s)
+    n_desc = 341
+    t_desc = np.linspace(0.0, 340.0, n_desc)
+    from drivecycle_gen.models import DriveCycle
+
+    descent_cyc = DriveCycle(
+        trip_id="mtn_descent",
+        time_s=t_desc,
+        vel_mps=np.full(n_desc, 29.2),
+        accel_mps2=np.zeros(n_desc),
+        grade_pct=np.full(n_desc, -7.0),
+        ambient_temp_c=np.full(n_desc, 18.0),
+        dt_s=1.0,
+        elevation_m=np.linspace(3400.0, 2700.0, n_desc),
+    )
+
+    # BEV at 60% SOC captures strong regen; BEV starting at 95% SOC disables regen (>=90% top-of-charge cutoff)
+    res_bev_60 = estimate_cycle_energy(descent_cyc, v_mid_suv, init_ev_frac=0.60)
+    res_bev_95 = estimate_cycle_energy(descent_cyc, v_mid_suv, init_ev_frac=0.95)
+    assert res_bev_60["trip_regen_kwh"] > 2.0
+    assert res_bev_60["trip_regen_capped_s"] == 0.0
+    assert res_bev_95["trip_regen_capped_s"] > 250.0
+    assert res_bev_95["trip_regen_kwh"] < 0.1
+
+    # PHEV shares BEV regen behavior & 90% cutoff
+    res_phev_60 = estimate_cycle_energy(descent_cyc, v_phev, init_ev_frac=0.60)
+    res_phev_95 = estimate_cycle_energy(descent_cyc, v_phev, init_ev_frac=0.95)
+    assert abs(res_phev_60["trip_regen_kwh"] - res_bev_60["trip_regen_kwh"]) < 0.05
+    assert res_phev_95["trip_regen_capped_s"] > 250.0
+
+    # Hybrid hits rolling 60-second 0.5 kWh cap on sustained steep descent (with 1.4x load) and throttles regen cleanly
+    v_hyb_large = build_vehicle_spec("large_suv", "hybrid")
+    res_hyb = estimate_cycle_energy(descent_cyc, v_hyb_large, init_fuel_frac=0.80, grade_load_factor=1.4)
+    assert res_hyb["trip_regen_capped_s"] > 20.0
+    assert 0.5 <= res_hyb["trip_regen_kwh"] < res_bev_60["trip_regen_kwh"] * 1.5
+
+    # Conventional ICE recovers zero regen
+    res_ice_desc = estimate_cycle_energy(descent_cyc, v_ice, init_fuel_frac=0.80)
+    assert res_ice_desc["trip_regen_kwh"] == 0.0
+
+    # 3. Flat highway cruise: compact car uses less Wh/mi than midsize SUV < light-duty truck
+    flat_hwy = DriveCycle(
+        trip_id="flat_hwy",
+        time_s=np.linspace(0.0, 600.0, 601),
+        vel_mps=np.full(601, 29.0),  # ~65 mph
+        accel_mps2=np.zeros(601),
+        grade_pct=np.zeros(601),
+        ambient_temp_c=np.full(601, 20.0),
+        dt_s=1.0,
+        elevation_m=np.full(601, 250.0),
+    )
+    wh_compact = estimate_cycle_energy(flat_hwy, v_compact)["wh_per_mi"]
+    wh_suv = estimate_cycle_energy(flat_hwy, v_mid_suv)["wh_per_mi"]
+    wh_truck = estimate_cycle_energy(flat_hwy, v_truck)["wh_per_mi"]
+    assert 180.0 < wh_compact < wh_suv < wh_truck < 700.0
+
+    # Conventional ICE highway MPG beats realistic stop-and-go city MPG (speed-dependent efficiency + accel losses)
+    t_city = np.linspace(0.0, 600.0, 601)
+    phase = t_city % 60.0
+    v_city = np.where(phase < 10.0, 1.5 * phase, np.where(phase < 30.0, 15.0, np.where(phase < 40.0, 15.0 - 1.5 * (phase - 30.0), 0.0)))
+    a_city = np.gradient(v_city, t_city)
+    city_slow = DriveCycle(
+        trip_id="city_slow",
+        time_s=t_city,
+        vel_mps=v_city,
+        accel_mps2=a_city,
+        grade_pct=np.zeros(601),
+        ambient_temp_c=np.full(601, 20.0),
+        dt_s=1.0,
+        elevation_m=np.full(601, 250.0),
+    )
+    mpg_hwy = estimate_cycle_energy(flat_hwy, v_ice)["mpg"]
+    mpg_city = estimate_cycle_energy(city_slow, v_ice)["mpg"]
+    assert mpg_hwy > mpg_city + 5.0
+
+
+def test_cadence_overnight_plugin_and_range_driven_road_trips(tmp_path: Path) -> None:
+    """Verify plug-in cadence scheduling, BEV 20-50 mi buffer stops, and ICE 200-300 mi refuel stops."""
+    from drivecycle_gen import build_vehicle_spec
+
+    G = _build_synthetic_detroit_graph()
+    prov = OSMnxRouteProvider(graph=G)
+
+    v_daily = build_vehicle_spec("midsize_suv", "bev", ev_range_mi=280.0, plug_in_cadence="every_day")
+    v_eod = build_vehicle_spec("midsize_suv", "bev", ev_range_mi=280.0, plug_in_cadence="every_other_day")
+    v_3d = build_vehicle_spec("midsize_suv", "bev", ev_range_mi=280.0, plug_in_cadence="every_3_days")
+
+    s_daily = generate_schedule(METRO_DETROIT_NORTH, prov, persona="nightly_commuter", days=7, vehicle=v_daily, dt_s=0.5, seed=21)
+    s_eod = generate_schedule(METRO_DETROIT_NORTH, prov, persona="nightly_commuter", days=7, vehicle=v_eod, dt_s=0.5, seed=21)
+    s_3d = generate_schedule(METRO_DETROIT_NORTH, prov, persona="nightly_commuter", days=7, vehicle=v_3d, dt_s=0.5, seed=21)
+
+    p_daily = sum(1 for e in s_daily.manifest.events if isinstance(e, SoakEventRecord) and e.plugged_in)
+    p_eod = sum(1 for e in s_eod.manifest.events if isinstance(e, SoakEventRecord) and e.plugged_in)
+    p_3d = sum(1 for e in s_3d.manifest.events if isinstance(e, SoakEventRecord) and e.plugged_in)
+    assert p_daily > p_eod >= p_3d >= 2
+
+    # Long-trip corridor: ~455 km (~283 mi) synthetic highway across Great Lakes
+    G_long = nx.MultiDiGraph()
+    coords = [
+        (42.3314, -83.0458),  # Detroit
+        (42.2800, -83.7500),  # Ann Arbor
+        (42.2900, -84.4000),  # Jackson
+        (42.3100, -85.1800),  # Battle Creek
+        (42.2900, -85.5900),  # Kalamazoo
+        (42.1000, -86.4500),  # Benton Harbor
+        (41.7200, -86.9000),  # Michigan City
+        (41.8781, -87.6298),  # Chicago
+    ]
+    for i, (la, lo) in enumerate(coords):
+        G_long.add_node(i, y=la, x=lo)
+    for u, v in zip(range(len(coords) - 1), range(1, len(coords))):
+        G_long.add_edge(u, v, length=65_000.0, highway="motorway", maxspeed="70 mph", name="I-94")
+        G_long.add_edge(v, u, length=65_000.0, highway="motorway", maxspeed="70 mph", name="I-94")
+    prov_long = OSMnxRouteProvider(graph=G_long, cache_dir=tmp_path / "cache")
+    orig = GREAT_LAKES_CORRIDOR.anchors["downtown_detroit"]
+    dest = GREAT_LAKES_CORRIDOR.anchors["chicago_loop"]
+
+    # 1) 210-mi BEV on 283-mi trip must insert at least 1 DC fast charging stop
+    v_bev_short = build_vehicle_spec("midsize_suv", "bev", ev_range_mi=210.0)
+    rt_bev_short = generate_road_trip(
+        [orig, dest], GREAT_LAKES_CORRIDOR, prov_long, vehicle=v_bev_short,
+        use_overpass=False, dt_s=1.0, seed=17, cache_dir=str(tmp_path / "cache"),
+    )
+    soaks_short = [e for e in rt_bev_short.manifest.events if isinstance(e, SoakEventRecord)]
+    assert len(soaks_short) >= 1
+    assert all(s.plugged_in and not s.refueled for s in soaks_short)
+
+    # 2) Long-range 460-mi BEV on 283-mi 75+ mph summer trip finishes non-stop (0 stops)
+    v_bev_long = build_vehicle_spec("compact_car", "bev", ev_range_mi=460.0)
+    rt_bev_long = generate_road_trip(
+        [orig, dest], GREAT_LAKES_CORRIDOR, prov_long, vehicle=v_bev_long,
+        use_overpass=False, dt_s=1.0, seed=17, cache_dir=str(tmp_path / "cache"),
+    )
+    soaks_long = [e for e in rt_bev_long.manifest.events if isinstance(e, SoakEventRecord)]
+    assert len(soaks_long) == 0
+
+    # 3) Conventional ICE on 283-mi trip with deterministic seed triggering 200-255 mi fuel stop -> quick 6-10 min refuel
+    v_ice = build_vehicle_spec("midsize_suv", "ice")
+    rt_ice = generate_road_trip(
+        [orig, dest], GREAT_LAKES_CORRIDOR, prov_long, vehicle=v_ice,
+        use_overpass=False, dt_s=1.0, seed=3, cache_dir=str(tmp_path / "cache"),
+    )
+    soaks_ice = [e for e in rt_ice.manifest.events if isinstance(e, SoakEventRecord)]
+    assert len(soaks_ice) >= 1
+    assert all(s.refueled and not s.plugged_in for s in soaks_ice)
+    assert all(350.0 <= s.duration_s <= 620.0 for s in soaks_ice)
+
+
+def test_stitched_continuous_variable_step_export_and_channels(tmp_path: Path) -> None:
+    """Verify full_cycle.npz/.mat variable-step stitching (60s soaks, elevation, plugged_in, charger_kw, refueling)."""
+    from drivecycle_gen import build_vehicle_spec
+
+    G = _build_synthetic_detroit_graph()
+    prov = OSMnxRouteProvider(graph=G)
+    v_bev = build_vehicle_spec("midsize_suv", "bev", ev_range_mi=260.0, plug_in_cadence="every_day")
+    sched = generate_schedule(
+        METRO_DETROIT_NORTH, prov, persona="nightly_commuter", days=3,
+        vehicle=v_bev, dt_s=0.2, seed=42,
+    )
+
+    out_dir = tmp_path / "stitched_3d"
+    export_schedule(sched, out_dir, formats=("npz", "mat"), export_stitched=True, soak_dt_s=60.0)
+
+    npz_path = out_dir / "full_cycle.npz"
+    mat_path = out_dir / "full_cycle.mat"
+    assert npz_path.exists() and mat_path.exists()
+
+    npz = np.load(npz_path)
+    for key in ("time", "vel", "accel", "grade", "elevation", "ambient_temp", "plugged_in", "charger_kw", "refueling", "wheel_power_kw", "est_range_mi", "energy_pct"):
+        assert key in npz, f"Missing {key} in full_cycle.npz"
+        assert len(npz[key]) == len(npz["time"])
+
+    t = npz["time"]
+    dt = np.diff(t)
+    assert float(np.min(dt)) > 0.0  # strictly monotonic
+    assert float(t[-1]) > 2.5 * 86400.0  # spans ~3 full days
+    # Variable-step: driving steps ~0.2 s, parked/overnight soak steps ~60 s
+    assert float(np.min(dt)) <= 0.25
+    assert float(np.max(dt)) >= 59.5
+    # Overnight plug-in shows up cleanly while parked (vel == 0) and is 0 while driving (vel > 1)
+    assert np.any(npz["plugged_in"] > 0.5)
+    assert np.all(npz["vel"][npz["plugged_in"] > 0.5] < 1e-6)
+    assert np.all(npz["plugged_in"][npz["vel"] > 1.0] == 0.0)
+    assert np.any(npz["charger_kw"] > 5.0)
+    assert float(np.min(npz["elevation"])) > 100.0
+
+    mat = loadmat(mat_path)
+    for key in ("cyc_time", "cyc_vel", "cyc_elev", "cyc_plugged_in", "cyc_charger_kw", "cyc_refueling", "cyc_wheel_power_kw", "cyc_est_range_mi", "cyc_energy_pct"):
+        assert key in mat, f"Missing {key} in full_cycle.mat"
+        assert mat[key].shape[0] == len(t)

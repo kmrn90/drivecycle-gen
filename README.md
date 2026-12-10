@@ -2,7 +2,7 @@
 
 Map-based synthetic drive cycle and multi-day commute generator (MIT license).
 
-Generates physically consistent `vel(t)`, `accel(t)`, `grade(t)`, `elevation(t)` and `ambient_temp(t)` drive cycles from real OpenStreetMap road networks, schedules multi-day commutes, errands, parked/charging soaks, and occasional road trips, and renders an offline interactive traffic map viewer.
+Generates physically consistent `vel(t)`, `accel(t)`, `grade(t)`, `elevation(t)`, `ambient_temp(t)`, `plugged_in(t)`, `charger_kw(t)`, `refueling(t)`, and EPA road-load energy/range drive cycles from real OpenStreetMap road networks, schedules multi-day commutes, errands, overnight charging, and range-planned road trips, and renders an offline interactive traffic map viewer.
 
 ## Architecture
 
@@ -17,8 +17,11 @@ Generates physically consistent `vel(t)`, `accel(t)`, `grade(t)`, `elevation(t)`
 3. **Weather, Road-Surface Friction, Seasonal Traffic & Real-World Stations (`weather.py`, `traffic.py`, `stations.py`, `scheduler.py`):**
    - Date-driven NOAA monthly climatology (Metro Detroit & Mile-High Denver normals), elevation lapse rate, sub-freezing cold-soak warm-up moderation, and optional historical hourly lookup via Open-Meteo (`--weather open-meteo`).
    - Empirical road-surface weather & friction conditions (`dry μ=0.85`, `rain μ=0.62`, `heavy_rain μ=0.48`, `snow μ=0.32`, `ice μ=0.18`, or temperature-aware `auto`) bounding acceleration, braking, cornering, speed, IDM headway, and steep-grade traction — plus seasonal weekend ski/vacation corridor surges.
-   - Real-world charging & refueling station snapping (`StationFinder` querying OSM Overpass with local caching + curated corridor plazas) for automatic mid-trip road-trip stops (`--auto-stops-km`, `--snap-stops`) and multi-day fleet refueling stops.
-4. **Interactive Web Studio, GitHub Pages Demo, Exporters & CLI (`web.py`, `docs/index.html`, `export.py`, `map_view.py`, `cli.py`):**
+   - Real-world charging & refueling station snapping (`StationFinder` querying OSM Overpass with local caching + curated corridor plazas) for range-driven road-trip stops (BEV 20–50 mi buffer DC fast stops; ICE/Hybrid/PHEV 200–300 mi fuel stops) and multi-day cadence-based overnight charging (`every_day`, `every_other_day`, `every_3_days`, `workplace`, `never`).
+4. **MY2026 EPA Road-Load Vehicle Model & Stitched Continuous Exports (`vehicle.py`, `export.py`):**
+   - 9 vehicle segments (`compact_car` through `light_duty_truck`) calibrated from the public-domain U.S. EPA Model Year 2026 Test Car List (median & spread of `ETW`, `A`, `B`, `C`), speed-dependent propulsion efficiency (`BEV`, `PHEV`, `Hybrid`, `ICE`), ambient HVAC/aux draw, BEV/PHEV top-of-charge regen cutoff (`>= 90%`), and Hybrid `45 kW` + rolling 60-second `0.5 kWh` regen energy cap.
+   - Exports per-trip `.npz` / `.mat` / `_geo.json` PLUS variable-step stitched continuous `full_cycle.npz` / `full_cycle.mat` (`0.05 s` driving, `60 s` overnight/parked soaks via `--soak-dt`) with `elevation`, `plugged_in`, `charger_kw`, `refueling`, `wheel_power_kw`, `est_range_mi`, and `energy_pct`.
+5. **Interactive Web Studio, GitHub Pages Demo & CLI (`web.py`, `docs/index.html`, `map_view.py`, `cli.py`):**
    - Launch `drivecycle-gen ui` locally for a zero-dependency interactive web studio to configure settings, run single trips, road trips with station snapping, and multi-day fleets, visualize live traffic/elevation telemetry, and export CSV/JSON.
    - Automatically deploys to **GitHub Pages** (`docs/index.html` + `.github/workflows/pages.yml`) as an interactive static demo with client-side weather/friction/load/style physics re-synthesis and live CLI command generation.
    - Exports NumPy `.npz`, MATLAB `.mat`, per-trip route/traffic telemetry `*_geo.json`, and `schedule.json` manifests with built-in kinematic validation and summary metrics.
@@ -62,6 +65,7 @@ pytest
 * **Code:** Released under the [MIT License](LICENSE).
 * **Map Data (fetched at runtime, not redistributed in this repository):** Road networks downloaded via `OSMnx` come from [OpenStreetMap](https://www.openstreetmap.org/copyright) under the **ODbL 1.0** license (`© OpenStreetMap contributors`). Generated map views include OpenStreetMap attribution automatically.
 * **Elevation Data (optional):** `OpenTopoDataProvider` queries public-domain USGS 3DEP / SRTM elevation datasets.
+* **Vehicle Road-Load Coefficients:** Segment statistics in `vehicle.py` are derived from the public-domain U.S. EPA Model Year 2026 Test Car List Data (`epa.gov`).
 * **Historical Weather Data (optional `--weather open-meteo`):** Queries the [Open-Meteo](https://open-meteo.com/) Archive API (CC BY 4.0; free tier is non-commercial). Default `--weather climatology` runs 100% offline from NOAA monthly climate normals.
 
 See [REQUIREMENTS.md](REQUIREMENTS.md) and [docs/DRIVER_BEHAVIOR_MODEL.md](docs/DRIVER_BEHAVIOR_MODEL.md) for full specifications.

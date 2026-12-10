@@ -1,4 +1,4 @@
-"""Exporters for NumPy (.npz), MATLAB (.mat), route telemetry, and JSON manifests."""
+"""Exporters for NumPy (.npz), MATLAB (.mat), variable-step stitched cycles, and JSON manifests."""
 
 from __future__ import annotations
 
@@ -9,7 +9,7 @@ from typing import Literal
 import numpy as np
 from scipy.io import savemat
 
-from drivecycle_gen.models import DriveCycle, TripEventRecord
+from drivecycle_gen.models import DriveCycle, SoakEventRecord, TripEventRecord
 from drivecycle_gen.scheduler import GeneratedSchedule
 
 
@@ -18,18 +18,45 @@ def export_cycle_npz(
     path: Path | str,
     grade_unit: Literal["percent", "fraction"] = "percent",
 ) -> Path:
-    """Save a DriveCycle to compressed NumPy .npz format."""
+    """Save a DriveCycle to compressed NumPy .npz format (including elevation & plug-in channels)."""
     out_path = Path(path)
     out_path.parent.mkdir(parents=True, exist_ok=True)
     grade = cycle.grade_pct if grade_unit == "percent" else (cycle.grade_pct / 100.0)
+    n = len(cycle.time_s)
     payload: dict[str, np.ndarray] = {
         "time": cycle.time_s.astype(np.float64),
         "vel": cycle.vel_mps.astype(np.float64),
         "accel": cycle.accel_mps2.astype(np.float64),
         "grade": grade.astype(np.float64),
+        "elevation": (
+            cycle.elevation_m.astype(np.float64)
+            if cycle.elevation_m is not None
+            else np.zeros(n, dtype=np.float64)
+        ),
         "ambient_temp": cycle.ambient_temp_c.astype(np.float64),
+        "plugged_in": (
+            cycle.plugged_in.astype(np.float64)
+            if cycle.plugged_in is not None
+            else np.zeros(n, dtype=np.float64)
+        ),
+        "charger_kw": (
+            cycle.charger_kw.astype(np.float64)
+            if cycle.charger_kw is not None
+            else np.zeros(n, dtype=np.float64)
+        ),
+        "refueling": (
+            cycle.refueling.astype(np.float64)
+            if cycle.refueling is not None
+            else np.zeros(n, dtype=np.float64)
+        ),
         "dt": np.array([cycle.dt_s], dtype=np.float64),
     }
+    if cycle.wheel_power_kw is not None:
+        payload["wheel_power_kw"] = cycle.wheel_power_kw.astype(np.float64)
+    if cycle.est_range_mi is not None:
+        payload["est_range_mi"] = cycle.est_range_mi.astype(np.float64)
+    if cycle.energy_pct is not None:
+        payload["energy_pct"] = cycle.energy_pct.astype(np.float64)
     if cycle.lat is not None and cycle.lon is not None:
         payload["lat"] = cycle.lat.astype(np.float64)
         payload["lon"] = cycle.lon.astype(np.float64)
@@ -49,7 +76,9 @@ def export_cycle_geo_json(cycle: DriveCycle, path: Path | str, trace_step_s: flo
         "v_kph": [round(float(x) * 3.6, 1) for x in cycle.vel_mps[::stride]],
         "a": [round(float(x), 2) for x in cycle.accel_mps2[::stride]],
         "g": [round(float(x), 2) for x in cycle.grade_pct[::stride]],
+        "elev_m": [round(float(x), 1) for x in cycle.elevation_m[::stride]] if cycle.elevation_m is not None else [],
         "temp_c": [round(float(x), 1) for x in cycle.ambient_temp_c[::stride]],
+        "plugged_in": [int(round(float(x))) for x in cycle.plugged_in[::stride]] if cycle.plugged_in is not None else [],
         "lat": [round(float(x), 5) for x in cycle.lat[::stride]] if cycle.lat is not None else [],
         "lon": [round(float(x), 5) for x in cycle.lon[::stride]] if cycle.lon is not None else [],
         "sl_kph": [round(float(x) * 3.6, 1) for x in cycle.speed_limit_mps[::stride]]
@@ -78,30 +107,229 @@ def export_cycle_mat(
     out_path = Path(path)
     out_path.parent.mkdir(parents=True, exist_ok=True)
     grade = cycle.grade_pct if grade_unit == "percent" else (cycle.grade_pct / 100.0)
-    savemat(
-        out_path,
-        {
-            "cyc_time": cycle.time_s.reshape(-1, 1).astype(np.float64),
-            "cyc_vel": cycle.vel_mps.reshape(-1, 1).astype(np.float64),
-            "cyc_accel": cycle.accel_mps2.reshape(-1, 1).astype(np.float64),
-            "cyc_grade": grade.reshape(-1, 1).astype(np.float64),
-            "cyc_amb_temp": cycle.ambient_temp_c.reshape(-1, 1).astype(np.float64),
-            "cyc_dt": np.array([[cycle.dt_s]], dtype=np.float64),
-            "cyc_distance_m": np.array([[cycle.distance_m]], dtype=np.float64),
-            "cyc_duration_s": np.array([[cycle.duration_s]], dtype=np.float64),
-            "cyc_grade_unit": grade_unit,
-        },
-        do_compression=True,
-    )
+    n = len(cycle.time_s)
+    mat_payload: dict[str, object] = {
+        "cyc_time": cycle.time_s.reshape(-1, 1).astype(np.float64),
+        "cyc_vel": cycle.vel_mps.reshape(-1, 1).astype(np.float64),
+        "cyc_accel": cycle.accel_mps2.reshape(-1, 1).astype(np.float64),
+        "cyc_grade": grade.reshape(-1, 1).astype(np.float64),
+        "cyc_elev": (
+            cycle.elevation_m.reshape(-1, 1).astype(np.float64)
+            if cycle.elevation_m is not None
+            else np.zeros((n, 1), dtype=np.float64)
+        ),
+        "cyc_amb_temp": cycle.ambient_temp_c.reshape(-1, 1).astype(np.float64),
+        "cyc_plugged_in": (
+            cycle.plugged_in.reshape(-1, 1).astype(np.float64)
+            if cycle.plugged_in is not None
+            else np.zeros((n, 1), dtype=np.float64)
+        ),
+        "cyc_charger_kw": (
+            cycle.charger_kw.reshape(-1, 1).astype(np.float64)
+            if cycle.charger_kw is not None
+            else np.zeros((n, 1), dtype=np.float64)
+        ),
+        "cyc_refueling": (
+            cycle.refueling.reshape(-1, 1).astype(np.float64)
+            if cycle.refueling is not None
+            else np.zeros((n, 1), dtype=np.float64)
+        ),
+        "cyc_dt": np.array([[cycle.dt_s]], dtype=np.float64),
+        "cyc_distance_m": np.array([[cycle.distance_m]], dtype=np.float64),
+        "cyc_duration_s": np.array([[cycle.duration_s]], dtype=np.float64),
+        "cyc_grade_unit": grade_unit,
+    }
+    if cycle.wheel_power_kw is not None:
+        mat_payload["cyc_wheel_power_kw"] = cycle.wheel_power_kw.reshape(-1, 1).astype(np.float64)
+    if cycle.est_range_mi is not None:
+        mat_payload["cyc_est_range_mi"] = cycle.est_range_mi.reshape(-1, 1).astype(np.float64)
+    if cycle.energy_pct is not None:
+        mat_payload["cyc_energy_pct"] = cycle.energy_pct.reshape(-1, 1).astype(np.float64)
+    savemat(out_path, mat_payload, do_compression=True)
     return out_path
+
+
+def stitch_continuous_cycle(
+    generated: GeneratedSchedule,
+    soak_dt_s: float = 60.0,
+) -> DriveCycle:
+    """Stitch all trips and parked/charging/refueling soaks into one variable-step continuous DriveCycle.
+
+    Preserves full driving resolution (`dt_s`, e.g. 0.05 s) during trips and uses coarse
+    `soak_dt_s` (default 60 s) steps during parked/overnight charging/refueling windows,
+    with crisp 1 s boundary edges so `plugged_in`, `charger_kw`, and `refueling` transitions
+    are razor-sharp while keeping 7-day files compact (~2-6 MB).
+    """
+    t0_wall = generated.manifest.start_time
+    t_parts: list[np.ndarray] = []
+    v_parts: list[np.ndarray] = []
+    a_parts: list[np.ndarray] = []
+    g_parts: list[np.ndarray] = []
+    e_parts: list[np.ndarray] = []
+    amb_parts: list[np.ndarray] = []
+    plug_parts: list[np.ndarray] = []
+    chg_parts: list[np.ndarray] = []
+    ref_parts: list[np.ndarray] = []
+    wp_parts: list[np.ndarray] = []
+    rng_parts: list[np.ndarray] = []
+    en_parts: list[np.ndarray] = []
+
+    last_t = -1.0
+    last_elev = 200.0
+    last_range = 0.0
+    last_energy_pct = 100.0
+
+    # Prime initial elevation / range from the first trip if a soak precedes it
+    for ev in generated.manifest.events:
+        if isinstance(ev, TripEventRecord) and ev.trip_id in generated.cycles:
+            c0 = generated.cycles[ev.trip_id]
+            if c0.elevation_m is not None and len(c0.elevation_m):
+                last_elev = float(c0.elevation_m[0])
+            if c0.est_range_mi is not None and len(c0.est_range_mi):
+                last_range = float(c0.est_range_mi[0])
+            if c0.energy_pct is not None and len(c0.energy_pct):
+                last_energy_pct = float(c0.energy_pct[0])
+            break
+
+    def _append_block(
+        t_b: np.ndarray,
+        v_b: np.ndarray,
+        a_b: np.ndarray,
+        g_b: np.ndarray,
+        e_b: np.ndarray,
+        amb_b: np.ndarray,
+        plug_b: np.ndarray,
+        chg_b: np.ndarray,
+        ref_b: np.ndarray,
+        wp_b: np.ndarray,
+        rng_b: np.ndarray,
+        en_b: np.ndarray,
+    ) -> None:
+        nonlocal last_t
+        if len(t_b) == 0:
+            return
+        mask = t_b > last_t + 1e-6
+        if not np.any(mask):
+            return
+        t_parts.append(t_b[mask])
+        v_parts.append(v_b[mask])
+        a_parts.append(a_b[mask])
+        g_parts.append(g_b[mask])
+        e_parts.append(e_b[mask])
+        amb_parts.append(amb_b[mask])
+        plug_parts.append(plug_b[mask])
+        chg_parts.append(chg_b[mask])
+        ref_parts.append(ref_b[mask])
+        wp_parts.append(wp_b[mask])
+        rng_parts.append(rng_b[mask])
+        en_parts.append(en_b[mask])
+        last_t = float(t_b[mask][-1])
+
+    for ev in generated.manifest.events:
+        ev_offset_s = (ev.start_time - t0_wall).total_seconds()
+        if isinstance(ev, TripEventRecord):
+            cyc = generated.cycles[ev.trip_id]
+            n = len(cyc.time_s)
+            t_b = ev_offset_s + cyc.time_s
+            e_b = cyc.elevation_m if cyc.elevation_m is not None else np.full(n, last_elev, dtype=float)
+            plug_b = cyc.plugged_in if cyc.plugged_in is not None else np.zeros(n, dtype=float)
+            chg_b = cyc.charger_kw if cyc.charger_kw is not None else np.zeros(n, dtype=float)
+            ref_b = cyc.refueling if cyc.refueling is not None else np.zeros(n, dtype=float)
+            wp_b = cyc.wheel_power_kw if cyc.wheel_power_kw is not None else np.zeros(n, dtype=float)
+            rng_b = cyc.est_range_mi if cyc.est_range_mi is not None else np.full(n, last_range, dtype=float)
+            en_b = cyc.energy_pct if cyc.energy_pct is not None else np.full(n, last_energy_pct, dtype=float)
+            _append_block(t_b, cyc.vel_mps, cyc.accel_mps2, cyc.grade_pct, e_b, cyc.ambient_temp_c, plug_b, chg_b, ref_b, wp_b, rng_b, en_b)
+            if n > 0:
+                last_elev = float(e_b[-1])
+                last_range = float(rng_b[-1])
+                last_energy_pct = float(en_b[-1])
+        elif isinstance(ev, SoakEventRecord):
+            dur = max(1.0, float(ev.duration_s))
+            step = max(1.0, float(soak_dt_s))
+            # Build strictly increasing timestamps with crisp 1 s boundary edges for clean step transitions
+            pts: list[float] = [0.0]
+            if dur > 2.0:
+                pts.append(1.0)
+            cur = step
+            while cur < dur - 1.0:
+                if cur > pts[-1] + 1e-6:
+                    pts.append(cur)
+                cur += step
+            if dur > 2.0 and (dur - 1.0) > pts[-1] + 1e-6:
+                pts.append(dur - 1.0)
+            if dur > pts[-1] + 1e-6:
+                pts.append(dur)
+            rel_t = np.asarray(pts, dtype=float)
+            t_b = ev_offset_s + rel_t
+            n = len(rel_t)
+            frac = rel_t / max(dur, 1.0)
+
+            gt = ev.ground_truth
+            soak_elev = float(gt.get("elevation_m", last_elev))
+            e_b = np.full(n, soak_elev, dtype=float)
+            amb_b = ev.ambient_temp_start_c + frac * (ev.ambient_temp_end_c - ev.ambient_temp_start_c)
+            plug_b = np.full(n, 1.0 if ev.plugged_in else 0.0, dtype=float)
+            ref_b = np.full(n, 1.0 if ev.refueled else 0.0, dtype=float)
+
+            # Ramp charger power cleanly: drops to 0 kW once target SOC is reached during long overnight soak
+            charge_active_s = float(gt.get("charge_active_s", dur if ev.plugged_in else 0.0))
+            if ev.plugged_in and ev.charger_kw > 0.0:
+                chg_b = np.where(rel_t <= charge_active_s + 1e-6, float(ev.charger_kw), 0.0)
+                chg_frac = np.clip(rel_t / max(charge_active_s, 1.0), 0.0, 1.0)
+            else:
+                chg_b = np.zeros(n, dtype=float)
+                chg_frac = frac
+
+            start_en = float(gt.get("energy_pct_start", last_energy_pct))
+            end_en = float(gt.get("energy_pct_end", start_en))
+            start_rng = float(gt.get("range_mi_start", last_range))
+            end_rng = float(gt.get("range_mi_end", start_rng))
+            ramp = chg_frac if ev.plugged_in else frac
+            en_b = start_en + ramp * (end_en - start_en)
+            rng_b = start_rng + ramp * (end_rng - start_rng)
+
+            z = np.zeros(n, dtype=float)
+            _append_block(t_b, z, z, z, e_b, amb_b, plug_b, chg_b, ref_b, z, rng_b, en_b)
+            last_elev = soak_elev
+            last_energy_pct = end_en
+            last_range = end_rng
+
+    if not t_parts:
+        raise ValueError("Cannot stitch an empty schedule with zero events")
+
+    return DriveCycle(
+        trip_id="full_cycle",
+        time_s=np.concatenate(t_parts),
+        vel_mps=np.concatenate(v_parts),
+        accel_mps2=np.concatenate(a_parts),
+        grade_pct=np.concatenate(g_parts),
+        ambient_temp_c=np.concatenate(amb_parts),
+        dt_s=generated.manifest.dt_s,
+        elevation_m=np.concatenate(e_parts),
+        plugged_in=np.concatenate(plug_parts),
+        charger_kw=np.concatenate(chg_parts),
+        refueling=np.concatenate(ref_parts),
+        wheel_power_kw=np.concatenate(wp_parts),
+        est_range_mi=np.concatenate(rng_parts),
+        energy_pct=np.concatenate(en_parts),
+        metadata={
+            "variable_step": True,
+            "drive_dt_s": generated.manifest.dt_s,
+            "soak_dt_s": soak_dt_s,
+            "region": generated.manifest.region,
+            "days": generated.manifest.days,
+        },
+    )
 
 
 def export_schedule(
     generated: GeneratedSchedule,
     out_dir: Path | str,
     formats: tuple[str, ...] = ("npz", "mat"),
+    export_stitched: bool = True,
+    soak_dt_s: float = 60.0,
 ) -> Path:
-    """Write all trip cycles and schedule.json manifest to out_dir."""
+    """Write per-trip cycles, variable-step stitched full_cycle, and schedule.json manifest to out_dir."""
     root = Path(out_dir)
     trips_dir = root / "trips"
     trips_dir.mkdir(parents=True, exist_ok=True)
@@ -122,6 +350,18 @@ def export_schedule(
             p = export_cycle_geo_json(cycle, trips_dir / f"{event.trip_id}_geo.json")
             files["geo"] = str(p.relative_to(root))
         event.cycle_files = files
+
+    if export_stitched and generated.manifest.events:
+        stitched = stitch_continuous_cycle(generated, soak_dt_s=soak_dt_s)
+        stitched_files: dict[str, str] = {}
+        if "npz" in formats:
+            sp = export_cycle_npz(stitched, root / "full_cycle.npz", grade_unit=grade_unit)
+            stitched_files["npz"] = str(sp.relative_to(root))
+        if "mat" in formats:
+            sp = export_cycle_mat(stitched, root / "full_cycle.mat", grade_unit=grade_unit)
+            stitched_files["mat"] = str(sp.relative_to(root))
+        generated.manifest.ground_truth["stitched_cycle_files"] = stitched_files
+        generated.manifest.ground_truth["soak_dt_s"] = soak_dt_s
 
     manifest_path = root / "schedule.json"
     manifest_path.write_text(generated.manifest.model_dump_json(indent=2))

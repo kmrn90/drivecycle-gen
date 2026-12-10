@@ -1,6 +1,12 @@
 """Map-based synthetic drive cycle and multi-day commute generator."""
 
-from drivecycle_gen.export import export_cycle_geo_json, export_cycle_mat, export_cycle_npz, export_schedule
+from drivecycle_gen.export import (
+    export_cycle_geo_json,
+    export_cycle_mat,
+    export_cycle_npz,
+    export_schedule,
+    stitch_continuous_cycle,
+)
 from drivecycle_gen.kinematics import (
     DRIVING_STYLES,
     TRAFFIC_PROFILES,
@@ -14,6 +20,7 @@ from drivecycle_gen.models import (
     DriveCycle,
     DrivingStyle,
     GeoPoint,
+    PlugInCadence,
     RegionSpec,
     Route,
     RouteSegment,
@@ -23,6 +30,9 @@ from drivecycle_gen.models import (
     StationRecord,
     TrafficProfile,
     TripEventRecord,
+    VehicleSegment,
+    VehicleSpec,
+    VehicleType,
     WeatherCondition,
 )
 from drivecycle_gen.personas import PERSONAS, PersonaSpec, get_persona
@@ -36,6 +46,15 @@ from drivecycle_gen.traffic import (
     idm_follow_accel,
     seasonal_corridor_surge,
     time_of_day_weights,
+)
+from drivecycle_gen.vehicle import (
+    EPA_VEHICLE_SEGMENTS,
+    EPASegmentStats,
+    apply_vehicle_energy_to_cycle,
+    build_vehicle_spec,
+    estimate_cycle_energy,
+    hvac_aux_power_kw,
+    propulsion_efficiency_vs_speed,
 )
 from drivecycle_gen.weather import (
     DENVER_MONTHLY_NORMALS_C,
@@ -56,6 +75,8 @@ __all__ = [
     "DENVER_MONTHLY_NORMALS_C",
     "DETROIT_MONTHLY_NORMALS_C",
     "DRIVING_STYLES",
+    "EPA_VEHICLE_SEGMENTS",
+    "EPASegmentStats",
     "GREAT_LAKES_CORRIDOR",
     "METRO_DETROIT_NORTH",
     "PERSONAS",
@@ -74,6 +95,7 @@ __all__ = [
     "OSMnxRouteProvider",
     "OpenMeteoTemperatureProvider",
     "PersonaSpec",
+    "PlugInCadence",
     "RegionSpec",
     "Route",
     "RouteProvider",
@@ -85,11 +107,17 @@ __all__ = [
     "StationRecord",
     "TrafficProfile",
     "TripEventRecord",
+    "VehicleSegment",
+    "VehicleSpec",
+    "VehicleType",
     "VirtualLeadVehicle",
     "WeatherCondition",
+    "apply_vehicle_energy_to_cycle",
     "build_map_viewer_html",
+    "build_vehicle_spec",
     "cold_soak_accel_factor",
     "compute_route_congestion",
+    "estimate_cycle_energy",
     "export_cycle_geo_json",
     "export_cycle_mat",
     "export_cycle_npz",
@@ -102,10 +130,13 @@ __all__ = [
     "get_persona",
     "get_region",
     "get_temperature_model",
+    "hvac_aux_power_kw",
     "idm_follow_accel",
+    "propulsion_efficiency_vs_speed",
     "resolve_weather_condition",
     "sample_driver_style",
     "seasonal_corridor_surge",
+    "stitch_continuous_cycle",
     "synthesize_drive_cycle",
     "time_of_day_weights",
     "write_map_viewer",

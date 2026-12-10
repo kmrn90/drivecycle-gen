@@ -14,6 +14,7 @@ from drivecycle_gen.models import ScheduleManifest, TripEventRecord
 from drivecycle_gen.regions import get_region
 from drivecycle_gen.routing import OSMnxRouteProvider
 from drivecycle_gen.scheduler import GeneratedSchedule, generate_fleet, generate_road_trip
+from drivecycle_gen.vehicle import build_vehicle_spec
 from drivecycle_gen.weather import get_temperature_model
 from drivecycle_gen.web import _config_payload, serialize_schedule_for_ui
 
@@ -31,6 +32,8 @@ def _run_trip_demo(
     weather: str,
     traffic: str | None,
     load_factor: float,
+    vehicle_segment: str = "midsize_suv",
+    vehicle_type: str = "bev",
     cache_dir: str,
 ) -> dict:
     region = get_region(region_name)
@@ -38,6 +41,7 @@ def _run_trip_demo(
     dest = region.anchors[dest_id]
     dt = datetime.fromisoformat(dt_str)
     rng = np.random.default_rng(42)
+    vspec = build_vehicle_spec(segment=vehicle_segment, vehicle_type=vehicle_type)  # type: ignore[arg-type]
     elev = OpenTopoDataProvider(cache_dir=cache_dir) if region_name != "metro_detroit_north" else MetroDetroitTerrainProvider()
     prov = OSMnxRouteProvider(cache_dir=cache_dir, elevation_provider=elev)
     temp_model = get_temperature_model(
@@ -61,6 +65,7 @@ def _run_trip_demo(
         bottlenecks=region.bottlenecks,
         grade_load_factor=load_factor,
         weather_condition=condition,
+        vehicle=vspec,
     )
     m = cyc.summary_metrics()
     from datetime import timedelta
@@ -94,7 +99,8 @@ def _run_trip_demo(
     )
     cmd = (
         f"drivecycle-gen trip --region {region_name} --from {origin_id} --to {dest_id} "
-        f"--datetime {dt_str} --style {style} --weather {weather} --condition {condition} --load-factor {load_factor:.1f}"
+        f"--datetime {dt_str} --style {style} --segment {vehicle_segment} --vehicle-type {vehicle_type} "
+        f"--weather {weather} --condition {condition} --load-factor {load_factor:.1f}"
         + (f" --traffic {traffic}" if traffic else "")
     )
     payload = serialize_schedule_for_ui(GeneratedSchedule(manifest=manifest, cycles={preset_id: cyc}), title=title, cli_command=cmd)
@@ -110,6 +116,8 @@ def _run_trip_demo(
         "condition": condition,
         "traffic": traffic or "auto",
         "load_factor": load_factor,
+        "vehicle_segment": vehicle_segment,
+        "vehicle_type": vehicle_type,
     }
     return payload
 
@@ -132,10 +140,18 @@ def _run_roadtrip_demo(
     stop_min: float,
     auto_stops_km: float | None,
     snap_stops: bool,
+    vehicle_segment: str = "midsize_suv",
+    vehicle_type: str = "bev",
+    ev_range_mi: float | None = None,
     cache_dir: str,
 ) -> dict:
     region = get_region(region_name)
     waypoints = [region.anchors[origin_id], *(region.anchors[s] for s in stop_ids), region.anchors[dest_id]]
+    vspec = build_vehicle_spec(
+        segment=vehicle_segment,  # type: ignore[arg-type]
+        vehicle_type=vehicle_type,  # type: ignore[arg-type]
+        ev_range_mi=ev_range_mi,
+    )
     elev = OpenTopoDataProvider(cache_dir=cache_dir) if region_name != "metro_detroit_north" else MetroDetroitTerrainProvider()
     prov = OSMnxRouteProvider(cache_dir=cache_dir, elevation_provider=elev)
     sched = generate_road_trip(
@@ -150,9 +166,10 @@ def _run_roadtrip_demo(
         plug_at_stops=plug,
         refuel_at_stops=refuel,
         grade_load_factor=load_factor,
+        vehicle=vspec,
         auto_stop_interval_km=auto_stops_km,
         snap_stops=snap_stops,
-        use_overpass=True,
+        use_overpass=False,
         dt_s=0.2,
         seed=42,
         cache_dir=cache_dir,
@@ -162,8 +179,8 @@ def _run_roadtrip_demo(
         + (f"--stops {','.join(stop_ids)} " if stop_ids else "")
         + (f"--auto-stops-km {auto_stops_km:.0f} " if auto_stops_km else "")
         + ("--snap-stops " if snap_stops and stop_ids else "")
-        + ("--no-plug " if not plug else "")
-        + ("--refuel-stops " if refuel else "")
+        + f"--segment {vehicle_segment} --vehicle-type {vehicle_type} "
+        + (f"--ev-range-mi {ev_range_mi:.0f} " if ev_range_mi else "")
         + f"--stop-min {stop_min:.0f} --datetime {dt_str} --style {style} --weather {weather} "
         f"--condition {condition} --load-factor {load_factor:.1f}"
     )
@@ -184,6 +201,9 @@ def _run_roadtrip_demo(
         "stop_min": stop_min,
         "auto_stops_km": auto_stops_km or 0,
         "snap_stops": snap_stops,
+        "vehicle_segment": vehicle_segment,
+        "vehicle_type": vehicle_type,
+        "ev_range_mi": ev_range_mi,
     }
     return payload
 
@@ -212,6 +232,8 @@ def main() -> None:
             stop_min=5.0,
             auto_stops_km=None,
             snap_stops=False,
+            vehicle_segment="midsize_suv",
+            vehicle_type="hybrid",
             cache_dir=cache_dir,
         ),
         _run_roadtrip_demo(
@@ -231,6 +253,8 @@ def main() -> None:
             stop_min=5.0,
             auto_stops_km=None,
             snap_stops=False,
+            vehicle_segment="light_duty_truck",
+            vehicle_type="ice",
             cache_dir=cache_dir,
         ),
         _run_roadtrip_demo(
@@ -250,11 +274,13 @@ def main() -> None:
             stop_min=5.0,
             auto_stops_km=None,
             snap_stops=False,
+            vehicle_segment="light_duty_truck",
+            vehicle_type="ice",
             cache_dir=cache_dir,
         ),
         _run_roadtrip_demo(
             preset_id="denver_vail_stations",
-            title="Denver → Vail · Auto-Snapped Station Stop",
+            title="Denver → Vail · BEV Station Stop",
             region_name="colorado_i70_corridor",
             origin_id="denver_downtown",
             dest_id="vail_village",
@@ -265,15 +291,18 @@ def main() -> None:
             weather="climatology",
             load_factor=1.0,
             plug=True,
-            refuel=True,
+            refuel=False,
             stop_min=20.0,
             auto_stops_km=95.0,
             snap_stops=True,
+            vehicle_segment="midsize_suv",
+            vehicle_type="bev",
+            ev_range_mi=260.0,
             cache_dir=cache_dir,
         ),
         _run_roadtrip_demo(
             preset_id="detroit_chicago_stations",
-            title="Detroit → Chicago I-94 · Auto-Snapped Stations",
+            title="Detroit → Chicago I-94 · BEV Range-Planned DC Fast",
             region_name="great_lakes_corridor",
             origin_id="downtown_detroit",
             dest_id="chicago_loop",
@@ -284,10 +313,13 @@ def main() -> None:
             weather="climatology",
             load_factor=1.0,
             plug=True,
-            refuel=True,
+            refuel=False,
             stop_min=22.0,
-            auto_stops_km=185.0,
+            auto_stops_km=None,
             snap_stops=True,
+            vehicle_segment="midsize_suv",
+            vehicle_type="bev",
+            ev_range_mi=250.0,
             cache_dir=cache_dir,
         ),
         _run_trip_demo(
@@ -302,6 +334,8 @@ def main() -> None:
             weather="climatology",
             traffic="rush_hour",
             load_factor=1.0,
+            vehicle_segment="compact_suv",
+            vehicle_type="bev",
             cache_dir=cache_dir,
         ),
     ]

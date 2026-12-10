@@ -356,6 +356,44 @@
             <input id="loadRange" type="range" min="1.0" max="2.0" step="0.1" value="1.0" />
           </div>
 
+          <div class="field">
+            <label>EPA Vehicle Segment</label>
+            <select id="vehSegSel">
+              <option value="compact_car">Compact Car (3,375 lb)</option>
+              <option value="midsize_car">Midsize Car (4,000 lb)</option>
+              <option value="large_car">Large Car (5,000 lb)</option>
+              <option value="compact_suv">Compact SUV (3,875 lb)</option>
+              <option value="midsize_suv" selected>Midsize SUV (4,750 lb)</option>
+              <option value="three_row_suv">3-Row SUV (5,000 lb)</option>
+              <option value="minivan">Minivan (5,125 lb)</option>
+              <option value="large_suv">Large SUV (6,000 lb)</option>
+              <option value="light_duty_truck">Light-Duty Truck (5,500 lb)</option>
+            </select>
+          </div>
+          <div class="field">
+            <label>Vehicle Type</label>
+            <select id="vehTypeSel">
+              <option value="bev" selected>BEV (80-86% · Regen)</option>
+              <option value="phev">PHEV (EV + Hybrid)</option>
+              <option value="hybrid">Hybrid (32-36% · 0.5kWh Cap)</option>
+              <option value="ice">Conventional ICE (22-29%)</option>
+            </select>
+          </div>
+          <div class="field">
+            <label>EV Range (mi, optional)</label>
+            <input id="evRangeInput" type="number" min="20" max="600" step="10" placeholder="Auto (EPA)" />
+          </div>
+          <div class="field">
+            <label>Plug-In Cadence</label>
+            <select id="cadenceSel">
+              <option value="every_day" selected>Every Day</option>
+              <option value="every_other_day">Every Other Day</option>
+              <option value="every_3_days">Every 3 Days</option>
+              <option value="workplace">Workplace Only</option>
+              <option value="never">Never</option>
+            </select>
+          </div>
+
           <!-- Road-trip station snapping controls -->
           <div class="field rt-only hidden">
             <label>Stop Mode</label>
@@ -589,6 +627,10 @@ function loadPreset(pid) {
   if (pa.auto_stops_km !== undefined) $('autoKmInput').value = String(pa.auto_stops_km);
   if (pa.stop_min !== undefined) $('dwellInput').value = String(pa.stop_min);
   $('snapCheck').checked = pa.snap_stops !== false;
+  if (pa.vehicle_segment) $('vehSegSel').value = pa.vehicle_segment;
+  if (pa.vehicle_type) $('vehTypeSel').value = pa.vehicle_type;
+  $('evRangeInput').value = pa.ev_range_mi ? String(pa.ev_range_mi) : '';
+  if (pa.plug_in_cadence) $('cadenceSel').value = pa.plug_in_cadence;
 
   basePayload = structuredClone(pr);
   currentPayload = structuredClone(pr);
@@ -613,19 +655,25 @@ function buildCliCommand() {
   const weather = $('weatherSel').value;
   const load = parseFloat($('loadRange').value).toFixed(1);
   const seed = $('seedInput').value || '42';
+  const vSeg = $('vehSegSel').value;
+  const vType = $('vehTypeSel').value;
+  const evRng = $('evRangeInput').value.trim();
+  const cad = $('cadenceSel').value;
+  const vehFlags = ` --segment ${vSeg} --vehicle-type ${vType}` + (evRng ? ` --ev-range-mi ${evRng}` : '');
 
   if (activeMode === 'fleet') {
-    return `drivecycle-gen fleet --region ${region} --drivers ${$('fleetDrivers').value} --days ${$('fleetDays').value} --start-date ${$('fleetStartDate').value} --weather ${weather} --condition ${cond} --seed ${seed}`;
+    return `drivecycle-gen fleet --region ${region} --drivers ${$('fleetDrivers').value} --days ${$('fleetDays').value} --start-date ${$('fleetStartDate').value}${vehFlags} --plug-in ${cad} --weather ${weather} --condition ${cond} --seed ${seed}`;
   }
   if (activeMode === 'road-trip') {
     const sm = $('stopModeSel').value;
     const akm = parseFloat($('autoKmInput').value || '0');
     return `drivecycle-gen road-trip --region ${region} --from ${orig} --to ${dest}`
       + (akm > 0 ? ` --auto-stops-km ${akm}` : '')
+      + vehFlags
       + (sm === 'refuel' ? ' --no-plug --refuel-stops' : (sm === 'both' ? ' --refuel-stops' : ''))
       + ` --stop-min ${$('dwellInput').value} --datetime ${dt} --style ${style} --weather ${weather} --condition ${cond} --load-factor ${load} --seed ${seed}`;
   }
-  return `drivecycle-gen trip --region ${region} --from ${orig} --to ${dest} --datetime ${dt} --style ${style} --weather ${weather} --condition ${cond} --load-factor ${load}`
+  return `drivecycle-gen trip --region ${region} --from ${orig} --to ${dest} --datetime ${dt} --style ${style}${vehFlags} --weather ${weather} --condition ${cond} --load-factor ${load}`
     + (traffic !== 'auto' ? ` --traffic ${traffic}` : '') + ` --seed ${seed}`;
 }
 
@@ -720,11 +768,40 @@ function resynthesizeClientDemo() {
   out.summary.driving_style = tgtStyle;
   out.summary.grade_load_factor = tgtLoad;
   out.summary.a_rms_mps2 = Math.round(out.summary.a_rms_mps2 * (tc.acc / bc.acc) * styleRatio * 1000) / 1000;
+
+  // Quick EPA road-load energy re-estimation for static Pages interactivity
+  const vSeg = $('vehSegSel').value;
+  const vType = $('vehTypeSel').value;
+  const segCfg = (appConfig && appConfig.vehicle_segments && appConfig.vehicle_segments[vSeg]) || { etw_lbs: 4750, a_lbf: 37.2, b_lbf_mph: 0.21, c_lbf_mph2: 0.0242 };
+  const towEx = Math.max(0, tgtLoad - 1.0);
+  const vMphAvg = meanSpd * 0.621371;
+  const fLbf = segCfg.a_lbf * (1 + 0.7 * towEx) + segCfg.b_lbf_mph * (1 + 0.4 * towEx) * vMphAvg + segCfg.c_lbf_mph2 * (1 + 0.85 * towEx) * vMphAvg * vMphAvg;
+  const wheelWhMi = (fLbf * 4.44822 * 1609.344 / 3600.0) * 1.12;
+  const distMi = out.summary.distance_km * 0.621371;
+  const avgT = out.summary.amb_temp_mean_c;
+  const hvacKw = 0.35 + Math.max(0, (avgT - 23) / 17) * 2.1 + (vType === 'bev' ? Math.max(0, (12 - avgT) / 24) * 3.5 : 0.15);
+  const hvacWhMi = (hvacKw * 1000) / Math.max(15, vMphAvg);
+  out.summary.vehicle_segment = vSeg;
+  out.summary.vehicle_type = vType;
+  if (vType === 'bev') {
+    const whMi = Math.round((wheelWhMi / 0.84) + hvacWhMi);
+    out.summary.wh_per_mi = whMi;
+    out.summary.trip_ev_kwh = Math.round((whMi * distMi / 1000) * 10) / 10;
+    out.summary.mpg = 0;
+    out.summary.trip_fuel_gal = 0;
+  } else {
+    const eff = vType === 'ice' ? (vMphAvg > 45 ? 0.27 : 0.20) : 0.34;
+    const fuelWhMi = (wheelWhMi / eff) + (hvacWhMi / eff);
+    out.summary.mpg = Math.round((33700 / Math.max(400, fuelWhMi)) * 10) / 10;
+    out.summary.trip_fuel_gal = Math.round((distMi / Math.max(5, out.summary.mpg)) * 100) / 100;
+    out.summary.wh_per_mi = 0;
+    out.summary.trip_ev_kwh = 0;
+  }
   out.cli_command = buildCliCommand();
 
   currentPayload = out;
   renderRoutePayload(currentPayload);
-  setStatus(`Re-synthesized live: ${tgtStyle} · ${tgtCond} (μ=${tc.mu.toFixed(2)}) · ${out.summary.amb_temp_mean_c.toFixed(1)}°C · ${tgtLoad.toFixed(1)}x load.`);
+  setStatus(`Re-synthesized live: ${vSeg.replace(/_/g, ' ')} (${vType.toUpperCase()}) · ${tgtStyle} · ${tgtCond} (μ=${tc.mu.toFixed(2)}) · ${out.summary.amb_temp_mean_c.toFixed(1)}°C · ${tgtLoad.toFixed(1)}x load.`);
 }
 
 async function runSimulation() {
@@ -755,6 +832,10 @@ async function runSimulation() {
         weather: $('weatherSel').value,
         condition: $('condSel').value,
         load_factor: parseFloat($('loadRange').value),
+        vehicle_segment: $('vehSegSel').value,
+        vehicle_type: $('vehTypeSel').value,
+        ev_range_mi: $('evRangeInput').value.trim() ? parseFloat($('evRangeInput').value) : null,
+        plug_in_cadence: $('cadenceSel').value,
         seed: parseInt($('seedInput').value || '42', 10),
       };
     } else if (activeMode === 'road-trip') {
@@ -768,6 +849,10 @@ async function runSimulation() {
         weather: $('weatherSel').value,
         condition: $('condSel').value,
         load_factor: parseFloat($('loadRange').value),
+        vehicle_segment: $('vehSegSel').value,
+        vehicle_type: $('vehTypeSel').value,
+        ev_range_mi: $('evRangeInput').value.trim() ? parseFloat($('evRangeInput').value) : null,
+        plug_in_cadence: $('cadenceSel').value,
         stop_mode: $('stopModeSel').value,
         auto_stops_km: parseFloat($('autoKmInput').value || '0'),
         stop_min: parseFloat($('dwellInput').value || '20'),
@@ -784,6 +869,10 @@ async function runSimulation() {
         start_date: $('fleetStartDate').value,
         weather: $('weatherSel').value,
         condition: $('condSel').value,
+        vehicle_segment: $('vehSegSel').value,
+        vehicle_type: $('vehTypeSel').value,
+        ev_range_mi: $('evRangeInput').value.trim() ? parseFloat($('evRangeInput').value) : null,
+        plug_in_cadence: $('cadenceSel').value,
         seed: parseInt($('seedInput').value || '42', 10),
       };
     }
@@ -825,13 +914,19 @@ function renderKPIs(items) {
 
 function renderRoutePayload(payload) {
   const s = payload.summary;
+  const energyKpi = (s.wh_per_mi && s.wh_per_mi > 0)
+    ? ['Est. Energy (EPA)', `${Math.round(s.wh_per_mi)} Wh/mi`, `${(s.trip_ev_kwh || 0).toFixed(1)} kWh · Regen ${(s.trip_regen_kwh || 0).toFixed(1)} kWh`]
+    : (s.mpg && s.mpg > 0
+      ? ['Est. Economy (EPA)', `${s.mpg.toFixed(1)} MPG`, `${(s.trip_fuel_gal || 0).toFixed(2)} gal · ${(s.vehicle_type || 'ice').toUpperCase()}`]
+      : ['Vehicle Model', `${(s.vehicle_segment || 'midsize_suv').replace(/_/g, ' ')}`, `${(s.vehicle_type || 'bev').toUpperCase()}`]);
+
   renderKPIs([
     ['Distance', `${s.distance_km.toFixed(1)} km`, `${payload.legs.length} leg(s)`],
     ['Drive / Stop Time', `${s.drive_min.toFixed(1)} min`, s.stop_min > 0 ? `+ ${s.stop_min.toFixed(1)} min stop` : 'Non-stop'],
     ['Avg / Max Speed', `${s.mean_speed_kph.toFixed(1)} kph`, `Peak ${s.max_speed_kph.toFixed(1)} kph`],
     ['Elevation & Grade', `+${Math.round(s.elevation_gain_m)} m`, `[${s.grade_min_pct.toFixed(1)}%, +${s.grade_max_pct.toFixed(1)}%]`],
     ['Surface & Temp', `${s.weather_condition} (μ=${Number(s.road_friction_mu).toFixed(2)})`, `${s.amb_temp_mean_c.toFixed(1)}°C${s.cold_soak_active ? ' · Cold Soak' : ''}`],
-    ['Dynamics & Traffic', `${s.a_rms_mps2.toFixed(2)} m/s² RMS`, `${s.stop_count} stops · IDM ${Math.round(s.idm_active_share * 100)}%`],
+    energyKpi,
   ]);
 
   $('cliCode').textContent = payload.cli_command || buildCliCommand();
