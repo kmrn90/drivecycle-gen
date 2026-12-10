@@ -51,15 +51,15 @@ DRIVING_STYLES: dict[str, DrivingStyle] = {
         freeway_offset_mps=round(2.5 * MPH_TO_MPS, 3),    # +2.5 mph (~72.5 mph in 70)
         arterial_offset_mps=round(2.0 * MPH_TO_MPS, 3),   # +2.0 mph
         local_offset_mps=round(1.0 * MPH_TO_MPS, 3),      # +1.0 mph
-        max_accel_mps2=2.3,
-        nominal_accel_mps2=1.5,
-        max_decel_mps2=2.8,
-        nominal_decel_mps2=1.6,
-        max_jerk_mps3=1.75,
-        max_lat_accel_mps2=2.1,
-        cruise_noise_std_mps=0.25,
-        idm_headway_s=1.80,
-        idm_min_gap_m=2.8,
+        max_accel_mps2=2.1,
+        nominal_accel_mps2=1.25,
+        max_decel_mps2=2.6,
+        nominal_decel_mps2=1.30,
+        max_jerk_mps3=1.20,
+        max_lat_accel_mps2=2.0,
+        cruise_noise_std_mps=0.15,
+        idm_headway_s=2.15,
+        idm_min_gap_m=3.2,
         passing_burst_prob_per_km=0.03,
         passing_burst_delta_mps=round(5.0 * MPH_TO_MPS, 3),
         signal_stop_prob=0.45,
@@ -193,10 +193,10 @@ def sample_driver_style(
     art_mph = float(np.interp(z, zk, [0.0, 2.0, 6.5, 11.5, 14.0])) + float(rng.normal(0.0, 0.5))
     loc_mph = float(np.interp(z, zk, [-1.0, 1.0, 4.0, 7.5, 10.0])) + float(rng.normal(0.0, 0.4))
 
-    nom_acc = interp([1.3, 1.5, 2.2, 3.2, 3.6])
-    max_acc = max(nom_acc + 0.6, interp([2.1, 2.3, 3.25, 4.5, 5.0]))
-    nom_dec = interp([1.4, 1.6, 2.25, 3.05, 3.4])
-    max_dec = max(nom_dec + 0.8, interp([2.6, 2.8, 3.6, 4.8, 5.2]))
+    nom_acc = interp([1.1, 1.25, 2.2, 3.2, 3.6])
+    max_acc = max(nom_acc + 0.6, interp([1.9, 2.1, 3.25, 4.5, 5.0]))
+    nom_dec = interp([1.15, 1.30, 2.25, 3.05, 3.4])
+    max_dec = max(nom_dec + 0.8, interp([2.4, 2.6, 3.6, 4.8, 5.2]))
 
     return DrivingStyle(
         name=f"{assigned_tier}_z{z:+.2f}",
@@ -209,11 +209,11 @@ def sample_driver_style(
         max_accel_mps2=round(min(5.2, max_acc), 3),
         nominal_decel_mps2=round(nom_dec, 3),
         max_decel_mps2=round(min(5.5, max_dec), 3),
-        max_jerk_mps3=round(interp([1.5, 1.75, 2.8, 4.4, 5.0]), 3),
-        max_lat_accel_mps2=round(interp([1.9, 2.1, 2.65, 3.3, 3.6]), 3),
-        cruise_noise_std_mps=round(interp([0.20, 0.25, 0.45, 0.85, 1.0]), 3),
-        idm_headway_s=round(max(0.60, interp([2.05, 1.80, 1.30, 0.80, 0.65])), 3),
-        idm_min_gap_m=round(max(1.30, interp([3.1, 2.8, 2.2, 1.6, 1.4])), 2),
+        max_jerk_mps3=round(interp([1.05, 1.20, 2.8, 4.4, 5.0]), 3),
+        max_lat_accel_mps2=round(interp([1.85, 2.0, 2.65, 3.3, 3.6]), 3),
+        cruise_noise_std_mps=round(interp([0.12, 0.15, 0.45, 0.85, 1.0]), 3),
+        idm_headway_s=round(max(0.60, interp([2.35, 2.15, 1.30, 0.80, 0.65])), 3),
+        idm_min_gap_m=round(max(1.30, interp([3.4, 3.2, 2.2, 1.6, 1.4])), 2),
         passing_burst_prob_per_km=round(interp([0.01, 0.03, 0.10, 0.25, 0.35], jitter_frac=0.08), 4),
         passing_burst_delta_mps=round(interp([4.0, 5.0, 8.0, 12.5, 15.0]) * MPH_TO_MPS, 3),
         signal_stop_prob=round(float(np.interp(z, zk, [0.46, 0.45, 0.45, 0.42, 0.40])), 3),
@@ -607,6 +607,8 @@ def synthesize_drive_cycle(
     aggr_surge_timer = 0.0
     aggr_surge_cooldown = 12.0
 
+    calm_w = float(np.clip((0.85 - eff_style.aggressiveness_z) / 2.0, 0.0, 1.0))
+    calm_deep = float(np.clip((calm_w - 0.55) / 0.45, 0.0, 1.0))
     ou_decay = math.exp(-dt_sim / max(eff_style.cruise_noise_tau_s, 1.0))
     ou_scale = eff_style.cruise_noise_std_mps * w_cond.highway_speed_factor * math.sqrt(max(0.0, 1.0 - ou_decay * ou_decay))
 
@@ -642,7 +644,7 @@ def synthesize_drive_cycle(
         eta = ou_decay * eta + ou_scale * float(rng.standard_normal())
 
         v_lim_here = float(np.interp(s, s_grid, v_env))
-        lookahead_s = min(total_len, s + max(6.0, v * 1.1))
+        lookahead_s = min(total_len, s + max(6.0, v * (1.1 + 1.1 * calm_w)))
         if next_stop_s > s + 1.0:
             lookahead_s = min(lookahead_s, next_stop_s - 0.5)
         v_lim_ahead = float(np.interp(lookahead_s, s_grid, v_env))
@@ -693,8 +695,9 @@ def synthesize_drive_cycle(
             a_des = min(eff_style.max_accel_mps2 * cold_fac, max(0.0, a_free))
             jerk_cap = eff_style.max_jerk_mps3
         else:
-            a_des = max(-eff_style.max_decel_mps2, min(0.0, -(v - v_target) / 1.4))
-            jerk_cap = eff_style.max_jerk_mps3
+            tau_slow = 1.4 + 1.5 * calm_w
+            a_des = max(-eff_style.max_decel_mps2, min(0.0, -(v - v_target) / tau_slow))
+            jerk_cap = eff_style.max_jerk_mps3 * (1.0 - 0.25 * calm_deep)
 
         # Blend multi-anticipative IDM car-following constraint when following a virtual lead vehicle
         if has_lead:
@@ -729,6 +732,8 @@ def synthesize_drive_cycle(
                 a_des = a_follow
                 if a_follow < -eff_style.nominal_decel_mps2:
                     jerk_cap = eff_style.max_jerk_mps3 * 1.35
+                elif calm_deep > 0.0:
+                    jerk_cap = eff_style.max_jerk_mps3 * (1.0 - 0.35 * calm_deep)
 
         da_max = jerk_cap * dt_sim
         a = float(np.clip(a_des, a - da_max, a + da_max))

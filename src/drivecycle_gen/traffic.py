@@ -337,8 +337,10 @@ class VirtualLeadVehicle:
         self.s = max(self.s + 0.5 * (self.v + v_next) * dt, ego_s + self.veh_length_m + 1.2)
         self.v = v_next
 
-        # Multi-vehicle smoothed stream velocity (what a calm lookahead driver perceives ~14 s ahead)
-        alpha_smooth = min(1.0, dt / 14.0)
+        # Multi-vehicle smoothed stream velocity (calm drivers look ~28 s / 5-6 cars ahead)
+        calm_w = float(np.clip((0.85 - ego_style.aggressiveness_z) / 2.0, 0.0, 1.0))
+        tau_smooth = 10.0 + 18.0 * calm_w
+        alpha_smooth = min(1.0, dt / tau_smooth)
         self.stream_mean_v = (1.0 - alpha_smooth) * self.stream_mean_v + alpha_smooth * self.v
 
         gap = max(1.0, self.s - ego_s - self.veh_length_m)
@@ -380,39 +382,42 @@ def idm_follow_accel(
 
     # Continuous calm-to-aggressive damping weight: 1.0 = very calm, 0.0 = very aggressive
     calm_w = float(np.clip((0.85 - style.aggressiveness_z) / 2.0, 0.0, 1.0))
+    calm_deep = float(np.clip((calm_w - 0.55) / 0.45, 0.0, 1.0))
 
-    # Multi-anticipation: calm drivers blend lead speed with smoothed multi-car stream speed
-    # when gap is safely above emergency clearance; aggressive drivers react to immediate bumper
+    # Multi-anticipation: calm drivers blend lead speed strongly with smoothed multi-car stream speed
+    # and absorb upstream ripples inside their large headway buffer; aggressive drivers track bumper-to-bumper
     v_lead_eff = v_lead
     v_des_eff = v_target
     if v_stream_smooth is not None:
-        safe_gap_ref = style.idm_min_gap_m + max(4.0, v * 0.95)
-        gap_margin = float(np.clip((gap_m - safe_gap_ref) / max(12.0, safe_gap_ref), 0.0, 1.0))
+        safe_gap_ref = style.idm_min_gap_m + max(4.0, v * 0.85)
+        gap_margin = float(np.clip((gap_m - safe_gap_ref) / max(10.0, safe_gap_ref), 0.0, 1.0))
         if calm_w > 0.25:
-            # Calm drivers absorb transient lead surges/dips into their headway buffer
-            blend = calm_w * 0.72 * gap_margin
+            # Deeply calm drivers filter out short-term dips/surges strongly when safe gap exists
+            blend = min(0.92, calm_w * (0.72 + 0.20 * calm_deep) * (0.25 * calm_deep + (1.0 - 0.25 * calm_deep) * gap_margin))
             v_lead_eff = (1.0 - blend) * v_lead + blend * v_stream_smooth
-            # Don't chase brief lead-car openings far above the steady platoon flow
-            platoon_cap = v_stream_smooth + (1.2 + 2.8 * (1.0 - calm_w))
-            v_des_eff = min(v_target, max(platoon_cap, v_lead + 0.8))
+            # Calm drivers hold near the steady platoon flow instead of lunging into transient openings
+            platoon_margin = (0.4 + 2.8 * (1.0 - calm_w))
+            v_des_eff = min(v_target, max(v_stream_smooth + platoon_margin, v_lead_eff + 0.4))
         elif aggressive_surge_mps > 0.0 and gap_m > style.idm_min_gap_m + v * style.idm_headway_s * 1.15:
             # Aggressive drivers accelerate impatiently into brief openings before braking late
             v_des_eff = min(v_target + aggressive_surge_mps, v_target * 1.15)
 
     dv = v - v_lead_eff
-    # Calm drivers apply softer closing-rate gain when gap is ample; aggressive drivers react sharper
-    dv_gain = 0.72 + 0.45 * (1.0 - calm_w)
+    # Calm drivers use softer acceleration & closing-rate gain in traffic (strong string stability)
+    a_nom_eff = a_nom * (1.0 - 0.38 * calm_deep)
+    b_nom_eff = b_nom * (1.0 - 0.22 * calm_deep)
+    dv_gain = 0.55 + 0.62 * (1.0 - calm_w)
     s_star = style.idm_min_gap_m + max(
         0.0,
-        v * style.idm_headway_s + (v * dv * dv_gain) / (2.0 * math.sqrt(a_nom * b_nom)),
+        v * style.idm_headway_s + (v * dv * dv_gain) / (2.0 * math.sqrt(a_nom_eff * b_nom_eff)),
     )
     free_term = (v / max(v_des_eff, 0.5)) ** 4
     interact_term = (s_star / max(gap_m, 0.8)) ** 2
-    a_idm = a_nom * (1.0 - free_term - interact_term)
+    a_idm = a_nom_eff * (1.0 - free_term - interact_term)
 
     # Physical braking required to avoid closing past jam gap (always uses true immediate v_lead)
     dv_true = max(0.0, v - v_lead)
     net_clear = max(0.6, gap_m - style.idm_min_gap_m)
     a_kin = -(dv_true ** 2) / (2.0 * net_clear)
-    a_floor = -min(style.max_decel_mps2, max(b_nom * (0.95 + 0.25 * (1.0 - calm_w)), abs(a_kin) * 1.30))
+    a_floor = -min(style.max_decel_mps2, max(b_nom_eff * (0.88 + 0.32 * (1.0 - calm_w)), abs(a_kin) * 1.30))
     return float(np.clip(a_idm, a_floor, style.max_accel_mps2))
