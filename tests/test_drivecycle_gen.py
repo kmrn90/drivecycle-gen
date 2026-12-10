@@ -1253,3 +1253,89 @@ def test_energy_equivalent_range_and_park_stop_carryover(tmp_path):
     assert float(leg2.fuel_range_rem_mi[0]) <= float(leg1.fuel_range_rem_mi[-1]) + 0.1
     assert float(np.max(np.diff(leg2.fuel_range_rem_mi))) <= 1e-6
     assert float(leg2.fuel_range_rem_mi[-1]) <= float(leg1.fuel_range_rem_mi[-1]) + 0.05
+
+
+def test_async_simulation_job_progress_and_cancellation(tmp_path):
+    """Background studio jobs report monotonic 0-100% progress and cancel cleanly on user abort or rapid re-run."""
+    import time
+    import pytest
+    from drivecycle_gen.progress import ProgressReporter, SimulationCancelled, activate_progress
+    from drivecycle_gen.web import _StudioState
+
+    # 1. ProgressReporter subrange mapping + cooperative cancellation inside synthesize_drive_cycle
+    G = _build_synthetic_detroit_graph()
+    prov = OSMnxRouteProvider(graph=G, cache_dir=tmp_path / "cache")
+    route = prov.route(
+        METRO_DETROIT_NORTH.anchors["royal_oak_home"],
+        METRO_DETROIT_NORTH.anchors["auburn_hills_office"],
+        METRO_DETROIT_NORTH,
+    )
+    seen_pcts: list[float] = []
+    rep = ProgressReporter(on_update=lambda p, _s: seen_pcts.append(p))
+    with activate_progress(rep.subrange(10.0, 90.0)):
+        cyc = synthesize_drive_cycle(
+            route,
+            trip_id="prog_test",
+            start_time=datetime(2026, 4, 6, 8, 0),
+            dt_out_s=0.5,
+            rng=np.random.default_rng(7),
+        )
+    assert cyc.duration_s > 0.0
+    assert len(seen_pcts) >= 2
+    assert seen_pcts[0] >= 10.0 and seen_pcts[-1] <= 90.0 + 1e-6
+    assert all(b >= a - 1e-9 for a, b in zip(seen_pcts, seen_pcts[1:]))
+
+    # Pre-cancelled reporter aborts immediately with SimulationCancelled
+    rep_cancel = ProgressReporter()
+    rep_cancel.cancel()
+    with pytest.raises(SimulationCancelled):
+        with activate_progress(rep_cancel):
+            synthesize_drive_cycle(
+                route,
+                trip_id="cancel_test",
+                start_time=datetime(2026, 4, 6, 8, 0),
+                dt_out_s=0.5,
+                rng=np.random.default_rng(7),
+            )
+
+    # 2. _StudioState async job lifecycle: rapid re-run cancels previous job and completes latest cleanly
+    state = _StudioState(cache_dir=str(tmp_path / "cache"))
+    state._providers["analytic"] = prov
+    state._providers["dem"] = prov
+
+    params = {
+        "region": "metro_detroit_north",
+        "origin": "royal_oak_home",
+        "destination": "auburn_hills_office",
+        "datetime": "2026-04-06T08:00",
+        "style": "moderate",
+        "traffic": "rush_hour",
+        "condition": "dry",
+        "weather": "climatology",
+        "vehicle_segment": "compact_suv",
+        "vehicle_type": "bev",
+        "seed": 42,
+    }
+    snap1 = state.start_job("trip", params, cancel_previous=True)
+    snap2 = state.start_job("trip", {**params, "style": "calm"}, cancel_previous=True)
+    assert snap1["job_id"] != snap2["job_id"]
+
+    # Wait for job 2 to finish (up to 10s)
+    final2 = snap2
+    deadline = time.monotonic() + 10.0
+    while time.monotonic() < deadline:
+        final2 = state.get_job(snap2["job_id"])
+        assert final2 is not None
+        if final2["status"] in ("done", "error", "cancelled"):
+            break
+        time.sleep(0.05)
+
+    assert final2["status"] == "done", f"Job 2 failed: {final2}"
+    assert final2["progress"] == 100.0
+    assert "result" in final2 and final2["result"]["summary"]["distance_km"] > 0.0
+
+    # Explicit cancel_job on a fresh job marks it cancelled immediately
+    snap3 = state.start_job("trip", params, cancel_previous=True)
+    cancelled = state.cancel_job(snap3["job_id"])
+    assert cancelled is not None
+    assert cancelled["status"] == "cancelled"

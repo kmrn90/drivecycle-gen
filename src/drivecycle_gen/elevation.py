@@ -13,6 +13,8 @@ import numpy as np
 import requests
 from scipy.signal import savgol_filter
 
+from drivecycle_gen.progress import check_active_cancelled, sleep_or_cancel
+
 
 class ElevationProvider(ABC):
     """Interface for querying elevation (meters) along a sequence of (lat, lon) points."""
@@ -100,17 +102,19 @@ class OpenTopoDataProvider(ElevationProvider):
 
         batch_size = 95
         for ds in datasets_to_try:
+            check_active_cancelled()
             url = f"{self.base_url}/{ds}"
             queried_all: list[float] = []
             try:
                 for b_start in range(0, len(query_coords), batch_size):
+                    check_active_cancelled()
                     if b_start > 0:
-                        time.sleep(1.05)
+                        sleep_or_cancel(1.05)
                     chunk = query_coords[b_start : b_start + batch_size]
                     locations = "|".join(f"{lat:.5f},{lon:.5f}" for lat, lon in chunk)
-                    resp = requests.post(url, json={"locations": locations}, timeout=self.timeout_s)
+                    resp = requests.post(url, json={"locations": locations}, timeout=(5.0, self.timeout_s))
                     if resp.status_code == 405:
-                        resp = requests.get(url, params={"locations": locations}, timeout=self.timeout_s)
+                        resp = requests.get(url, params={"locations": locations}, timeout=(5.0, self.timeout_s))
                     resp.raise_for_status()
                     payload = resp.json()
                     raw = [r.get("elevation") for r in payload.get("results", [])]

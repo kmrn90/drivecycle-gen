@@ -28,6 +28,7 @@ from drivecycle_gen.models import (
     WeatherCondition,
 )
 from drivecycle_gen.personas import PERSONAS, PersonaSpec, get_persona
+from drivecycle_gen.progress import activate_progress, get_active_progress
 from drivecycle_gen.routing import RouteProvider
 from drivecycle_gen.stations import StationFinder, StationKind
 from drivecycle_gen.vehicle import (
@@ -1037,7 +1038,15 @@ def generate_road_trip(
     miles_since_refuel = 0.0
     visited_waypoint_ids: list[str] = [norm_wps[0].point.id]
 
+    prog = get_active_progress()
+    n_macros = max(1, len(macro_legs))
+
     for m_idx, (m_start, m_vias, m_end_stop) in enumerate(macro_legs):
+        macro_lo = 5.0 + 90.0 * (m_idx / n_macros)
+        macro_hi = 5.0 + 90.0 * ((m_idx + 1) / n_macros)
+        if prog is not None:
+            prog.report(macro_lo, f"Planning route segment {m_idx + 1}/{n_macros}…", force=True)
+
         is_final_macro = m_idx == len(macro_legs) - 1
 
         # Optionally snap manual intermediate stops (when mode is auto/charge/refuel)
@@ -1064,24 +1073,28 @@ def generate_road_trip(
                 station_by_wp_id[gp.id] = st
                 auto_mids.append(WaypointStop(point=gp, dwell_min=None, mode="auto"))
         elif auto_vehicle_stops:
-            planned_mids, planned_stations = _plan_vehicle_road_trip_stops(
-                leg_points=macro_chain,
-                region=region,
-                route_provider=route_provider,
-                vehicle=vspec,
-                style_obj=style_obj,
-                start_time=cur_time,
-                temp_model=temp_model,
-                grade_load_factor=grade_load_factor,
-                weather_condition=weather_condition,
-                finder=finder,
-                rng=rng,
-                init_ev_frac=cur_ev_frac,
-                init_miles_since_refuel=miles_since_refuel,
-                daily_drive_s=daily_drive_s,
-                max_daily_drive_s=max_daily_drive_s,
-                id_offset=leg_idx,
-            )
+            plan_rep = prog.subrange(macro_lo, macro_lo + 0.25 * (macro_hi - macro_lo)) if prog is not None else None
+            if plan_rep is not None:
+                plan_rep.report(10.0, f"Checking range & station stops ({m_idx + 1}/{n_macros})…", force=True)
+            with activate_progress(plan_rep):
+                planned_mids, planned_stations = _plan_vehicle_road_trip_stops(
+                    leg_points=macro_chain,
+                    region=region,
+                    route_provider=route_provider,
+                    vehicle=vspec,
+                    style_obj=style_obj,
+                    start_time=cur_time,
+                    temp_model=temp_model,
+                    grade_load_factor=grade_load_factor,
+                    weather_condition=weather_condition,
+                    finder=finder,
+                    rng=rng,
+                    init_ev_frac=cur_ev_frac,
+                    init_miles_since_refuel=miles_since_refuel,
+                    daily_drive_s=daily_drive_s,
+                    max_daily_drive_s=max_daily_drive_s,
+                    id_offset=leg_idx,
+                )
             station_by_wp_id.update(planned_stations)
             auto_mids = planned_mids
 
@@ -1098,26 +1111,34 @@ def generate_road_trip(
                 prev_pt = auto_ws.point
             sub_legs.append(([prev_pt, resolved_end_stop.point], resolved_end_stop, is_final_macro, "manual"))
 
-        for sub_pts, stop_spec, is_trip_end, stop_origin in sub_legs:
+        sub_start = macro_lo + (0.25 * (macro_hi - macro_lo) if auto_vehicle_stops else 0.08 * (macro_hi - macro_lo))
+        n_subs = max(1, len(sub_legs))
+        for s_idx, (sub_pts, stop_spec, is_trip_end, stop_origin) in enumerate(sub_legs):
             leg_idx += 1
+            sub_lo = sub_start + (macro_hi - sub_start) * (s_idx / n_subs)
+            sub_hi = sub_start + (macro_hi - sub_start) * ((s_idx + 1) / n_subs)
+            if prog is not None:
+                prog.report(sub_lo, f"Routing & synthesizing leg {leg_idx}…", force=True)
             route = route_provider.route_through(sub_pts, region, rng=rng)
             trip_id = f"rt_leg{leg_idx:02d}"
-            cycle = synthesize_drive_cycle(
-                route=route,
-                trip_id=trip_id,
-                start_time=cur_time,
-                style=style_obj,
-                traffic=None,
-                temp_model=temp_model,
-                dt_out_s=dt_s,
-                rng=rng,
-                bottlenecks=region.bottlenecks,
-                grade_load_factor=grade_load_factor,
-                weather_condition=weather_condition,
-                vehicle=vspec,
-                init_ev_frac=cur_ev_frac,
-                init_fuel_frac=cur_fuel_frac,
-            )
+            leg_rep = prog.subrange(sub_lo + 0.15 * (sub_hi - sub_lo), sub_hi) if prog is not None else None
+            with activate_progress(leg_rep):
+                cycle = synthesize_drive_cycle(
+                    route=route,
+                    trip_id=trip_id,
+                    start_time=cur_time,
+                    style=style_obj,
+                    traffic=None,
+                    temp_model=temp_model,
+                    dt_out_s=dt_s,
+                    rng=rng,
+                    bottlenecks=region.bottlenecks,
+                    grade_load_factor=grade_load_factor,
+                    weather_condition=weather_condition,
+                    vehicle=vspec,
+                    init_ev_frac=cur_ev_frac,
+                    init_fuel_frac=cur_fuel_frac,
+                )
             violations = cycle.validate()
             if violations:
                 raise RuntimeError(f"Generated road-trip leg {trip_id} failed validation: {violations}")
@@ -1394,7 +1415,12 @@ def generate_fleet(
     total_plug_stops = 0
     total_refuel_stops = 0
 
+    prog_fleet = get_active_progress()
     for idx in range(1, n_drivers + 1):
+        drv_lo = 5.0 + 90.0 * ((idx - 1) / max(1, n_drivers))
+        drv_hi = 5.0 + 90.0 * (idx / max(1, n_drivers))
+        if prog_fleet is not None:
+            prog_fleet.report(drv_lo, f"Simulating fleet driver {idx}/{n_drivers} ({days}d)…", force=True)
         driver_id = f"driver_{idx:03d}"
         persona_name = str(pool[int(rng.integers(0, len(pool)))])
         style_obj = sample_driver_style(rng)
@@ -1417,22 +1443,24 @@ def generate_fleet(
             else None
         )
 
-        sched = generate_schedule(
-            region=region,
-            route_provider=route_provider,
-            persona=persona_name,
-            days=days,
-            start_date=start_date,
-            weather=weather,
-            weather_condition=weather_condition,
-            driving_style_override=style_obj,
-            grade_load_factor=driver_load,
-            vehicle=driver_vehicle,
-            dt_s=dt_s,
-            grade_unit=grade_unit,
-            seed=driver_seed,
-            cache_dir=cache_dir,
-        )
+        drv_rep = prog_fleet.subrange(drv_lo, drv_hi) if prog_fleet is not None else None
+        with activate_progress(drv_rep):
+            sched = generate_schedule(
+                region=region,
+                route_provider=route_provider,
+                persona=persona_name,
+                days=days,
+                start_date=start_date,
+                weather=weather,
+                weather_condition=weather_condition,
+                driving_style_override=style_obj,
+                grade_load_factor=driver_load,
+                vehicle=driver_vehicle,
+                dt_s=dt_s,
+                grade_unit=grade_unit,
+                seed=driver_seed,
+                cache_dir=cache_dir,
+            )
         schedules[driver_id] = sched
 
         trips = [e for e in sched.manifest.events if isinstance(e, TripEventRecord)]

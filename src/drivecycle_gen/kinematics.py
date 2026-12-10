@@ -19,6 +19,7 @@ from typing import Literal
 import numpy as np
 
 from drivecycle_gen.models import BottleneckZone, DriveCycle, DrivingStyle, Route, TrafficProfile, VehicleSpec, WeatherCondition
+from drivecycle_gen.progress import get_active_progress
 from drivecycle_gen.regions import REGIONS
 from drivecycle_gen.traffic import (
     VirtualLeadVehicle,
@@ -612,7 +613,15 @@ def synthesize_drive_cycle(
     ou_decay = math.exp(-dt_sim / max(eff_style.cruise_noise_tau_s, 1.0))
     ou_scale = eff_style.cruise_noise_std_mps * w_cond.highway_speed_factor * math.sqrt(max(0.0, 1.0 - ou_decay * ou_decay))
 
-    for _ in range(max_steps):
+    prog = get_active_progress()
+    if prog is not None:
+        prog.report(5.0, "Synthesizing longitudinal kinematics…")
+
+    for step_idx in range(max_steps):
+        if prog is not None and (step_idx & 255) == 0:
+            prog.check_cancelled()
+            if total_len > 1.0:
+                prog.report(5.0 + 80.0 * min(1.0, s / total_len))
         t_list.append(t)
         v_list.append(v)
         s_list.append(s)
@@ -871,6 +880,8 @@ def synthesize_drive_cycle(
         route_segments_summary=seg_summaries,
     )
     out = cycle.resample(dt_out_s)
+    if prog is not None:
+        prog.report(90.0, "Integrating vehicle road-load & range…")
     if vehicle is not None:
         from drivecycle_gen.vehicle import apply_vehicle_energy_to_cycle
 
@@ -881,4 +892,6 @@ def synthesize_drive_cycle(
             init_fuel_frac=init_fuel_frac,
             grade_load_factor=grade_load_factor,
         )
+    if prog is not None:
+        prog.report(100.0)
     return out

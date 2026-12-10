@@ -8,6 +8,7 @@ import json
 import math
 import os
 import re
+import threading
 from abc import ABC, abstractmethod
 from pathlib import Path
 from typing import Any
@@ -22,6 +23,9 @@ from drivecycle_gen.elevation import (
     compute_smoothed_grades,
 )
 from drivecycle_gen.models import GeoPoint, RegionSpec, Route, RouteSegment, RoutingCostConfig
+from drivecycle_gen.progress import check_active_cancelled
+
+_OSMNX_LOCK = threading.Lock()
 
 MPH_TO_MPS = 0.44704
 KPH_TO_MPS = 1.0 / 3.6
@@ -295,30 +299,33 @@ class OSMnxRouteProvider(RouteProvider):
         """Execute an OSMnx download function, failing over across public Overpass mirrors."""
         import osmnx as ox
 
-        last_exc: Exception | None = None
-        orig_url = ox.settings.overpass_url
-        orig_timeout = ox.settings.requests_timeout
-        orig_area = ox.settings.max_query_area_size
-        orig_rl = ox.settings.overpass_rate_limit
-        try:
-            ox.settings.requests_timeout = 30
-            ox.settings.overpass_rate_limit = False
-            if single_tile:
-                ox.settings.max_query_area_size = 500_000_000_000
-            for mirror in self.OVERPASS_MIRRORS:
-                ox.settings.overpass_url = mirror
-                try:
-                    return fn(ox)
-                except Exception as exc:
-                    last_exc = exc
-                    continue
-        finally:
-            ox.settings.overpass_url = orig_url
-            ox.settings.requests_timeout = orig_timeout
-            ox.settings.max_query_area_size = orig_area
-            ox.settings.overpass_rate_limit = orig_rl
-        assert last_exc is not None
-        raise last_exc
+        with _OSMNX_LOCK:
+            check_active_cancelled()
+            last_exc: Exception | None = None
+            orig_url = ox.settings.overpass_url
+            orig_timeout = ox.settings.requests_timeout
+            orig_area = ox.settings.max_query_area_size
+            orig_rl = ox.settings.overpass_rate_limit
+            try:
+                ox.settings.requests_timeout = 20
+                ox.settings.overpass_rate_limit = False
+                if single_tile:
+                    ox.settings.max_query_area_size = 500_000_000_000
+                for mirror in self.OVERPASS_MIRRORS:
+                    check_active_cancelled()
+                    ox.settings.overpass_url = mirror
+                    try:
+                        return fn(ox)
+                    except Exception as exc:
+                        last_exc = exc
+                        continue
+            finally:
+                ox.settings.overpass_url = orig_url
+                ox.settings.requests_timeout = orig_timeout
+                ox.settings.max_query_area_size = orig_area
+                ox.settings.overpass_rate_limit = orig_rl
+            assert last_exc is not None
+            raise last_exc
 
     def _download_corridor_graph(self, region: RegionSpec) -> nx.MultiDiGraph:
         """Build a compact interstate corridor graph in a single Overpass query."""
@@ -807,6 +814,7 @@ class OSRMRouteProvider(RouteProvider):
         self._route_cache: dict[tuple[str, ...], Route] = {}
 
     def _fetch_osrm_json(self, waypoints: list[GeoPoint]) -> dict[str, Any]:
+        check_active_cancelled()
         coord_str = ";".join(f"{p.lon:.5f},{p.lat:.5f}" for p in waypoints)
         key = hashlib.sha256(f"{self.base_url}|{coord_str}".encode()).hexdigest()[:20]
         cache_file = self.cache_dir / f"osrm_{key}.json"
@@ -820,7 +828,7 @@ class OSRMRouteProvider(RouteProvider):
             "steps": "true",
             "annotations": "false",
         }
-        resp = requests.get(url, params=params, timeout=self.timeout_s)
+        resp = requests.get(url, params=params, timeout=(6.0, self.timeout_s))
         resp.raise_for_status()
         payload = resp.json()
         if payload.get("code") != "Ok" or not payload.get("routes"):

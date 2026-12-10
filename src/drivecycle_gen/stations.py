@@ -565,9 +565,12 @@ class StationFinder:
 
         ql = f"[out:json][timeout:8];({''.join(filters)});out center 30;"
         elements: list[dict] = []
+        from drivecycle_gen.progress import check_active_cancelled
+
         for url in OVERPASS_URLS:
+            check_active_cancelled()
             try:
-                resp = requests.post(url, data={"data": ql}, timeout=self.timeout_s)
+                resp = requests.post(url, data={"data": ql}, timeout=(4.0, self.timeout_s))
                 resp.raise_for_status()
                 elements = resp.json().get("elements", [])
                 break

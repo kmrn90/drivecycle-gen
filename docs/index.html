@@ -183,6 +183,64 @@
       border-color: var(--accent-strong);
       color: #ffffff;
     }
+    button.danger {
+      background: transparent;
+      border-color: var(--danger);
+      color: var(--danger);
+      font-weight: 600;
+    }
+    button.danger:hover {
+      background: rgba(220, 38, 38, 0.08);
+      border-color: var(--danger);
+      color: var(--danger);
+    }
+    html.dark button.danger:hover {
+      background: rgba(248, 113, 113, 0.14);
+    }
+    .sim-progress {
+      display: flex;
+      flex-direction: column;
+      gap: 5px;
+      padding: 8px 10px;
+      border-radius: 8px;
+      background: var(--card);
+      border: 1px solid var(--border);
+    }
+    .sim-progress-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      font-size: 11px;
+    }
+    .sim-stage {
+      color: var(--fg);
+      font-weight: 600;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+    .sim-pct-wrap {
+      color: var(--accent);
+      font-weight: 700;
+      font-variant-numeric: tabular-nums;
+      white-space: nowrap;
+      flex-shrink: 0;
+    }
+    .sim-progress-track {
+      height: 6px;
+      width: 100%;
+      border-radius: 999px;
+      background: var(--border);
+      overflow: hidden;
+    }
+    .sim-progress-fill {
+      height: 100%;
+      width: 0%;
+      border-radius: 999px;
+      background: var(--accent);
+      transition: width 120ms ease-out;
+    }
     select, input[type="text"], input[type="number"], input[type="datetime-local"], input[type="date"] {
       width: 100%;
       padding: 6px 8px;
@@ -756,8 +814,18 @@
 
         <div style="display:flex;gap:8px;margin-top:2px;">
           <button id="runBtn" class="primary" type="button" style="flex:1;">Run Simulation</button>
+          <button id="cancelBtn" class="danger hidden" type="button" title="Cancel in-progress simulation">Cancel</button>
           <button id="csvBtn" type="button" title="Download drive cycle CSV">CSV</button>
           <button id="jsonBtn" type="button" title="Download JSON payload">JSON</button>
+        </div>
+        <div id="simProgressBox" class="sim-progress hidden" aria-live="polite">
+          <div class="sim-progress-head">
+            <span id="simStageText" class="sim-stage">Starting simulation…</span>
+            <span class="sim-pct-wrap"><span id="simPctText">0%</span> · <span id="simElapsedText">0.0s</span></span>
+          </div>
+          <div class="sim-progress-track">
+            <div id="simProgressFill" class="sim-progress-fill" style="width:0%"></div>
+          </div>
         </div>
         <div id="statusMsg" class="status-msg"></div>
       </div>
@@ -909,6 +977,11 @@ let pickingTarget = null; // null | 'origin' | 'dest' | { stopIdx }
 // Units state
 let unitSystem = 'imperial';
 let speedUnitOverride = 'auto';
+
+// Active live simulation job state (0-100% progress + cancellation)
+let simRunSeq = 0;
+let activeSimJob = null; // { id, seq, abortCtrl, startedAt, timerId }
+let simHideTimer = null;
 
 // Synchronized plot state
 let xAxisMode = 'dist';
@@ -1169,6 +1242,7 @@ function markPinsChanged(msg, panToPt = null) {
       fitPinsBounds();
     }
   }
+  noteInputChangedWhileRunning();
   setStatus(msg || 'Route pins updated. Click Run Simulation to route & synthesize drive cycle.');
 }
 
@@ -1691,6 +1765,7 @@ function loadPreset(pid) {
   if (!demoBundle) return;
   const pr = demoBundle.presets.find(p => p.preset_id === pid);
   if (!pr) return;
+  if (activeSimJob) cancelActiveSimulation(null);
   activePresetId = pid;
   const pa = pr.params || {};
   activeMode = pa.mode || 'trip';
@@ -1932,6 +2007,85 @@ function resynthesizeClientDemo() {
   setStatus(`Re-synthesized live (static demo): ${vSeg.replace(/_/g, ' ')} (${vType.toUpperCase()}) · ${tgtStyle} · ${tgtCond}. Run \`drivecycle-gen ui\` locally for custom map routes.`);
 }
 
+function setSimProgressUI(visible, pct = 0, stage = '', elapsedS = 0) {
+  const box = $('simProgressBox');
+  if (!box) return;
+  if (simHideTimer) { clearTimeout(simHideTimer); simHideTimer = null; }
+  box.classList.toggle('hidden', !visible);
+  if (visible) {
+    const clamped = Math.max(0, Math.min(100, Number(pct) || 0));
+    $('simProgressFill').style.width = clamped.toFixed(1) + '%';
+    $('simPctText').textContent = Math.round(clamped) + '%';
+    if (stage) $('simStageText').textContent = stage;
+    $('simElapsedText').textContent = (Number(elapsedS) || 0).toFixed(1) + 's';
+  }
+}
+
+function noteInputChangedWhileRunning() {
+  if (!activeSimJob) return;
+  const btn = $('runBtn');
+  btn.disabled = false;
+  btn.textContent = 'Re-run Simulation';
+}
+
+function finishSimJobUI(keepBarMs = 0) {
+  if (activeSimJob && activeSimJob.timerId) {
+    clearInterval(activeSimJob.timerId);
+  }
+  activeSimJob = null;
+  const btn = $('runBtn');
+  btn.disabled = false;
+  btn.textContent = 'Run Simulation';
+  $('cancelBtn').classList.add('hidden');
+  if (keepBarMs > 0) {
+    if (simHideTimer) clearTimeout(simHideTimer);
+    simHideTimer = setTimeout(() => {
+      if (!activeSimJob) setSimProgressUI(false);
+    }, keepBarMs);
+  } else {
+    setSimProgressUI(false);
+  }
+}
+
+function cancelActiveSimulation(statusText = 'Simulation cancelled.') {
+  simRunSeq += 1;
+  const job = activeSimJob;
+  if (job) {
+    if (job.timerId) clearInterval(job.timerId);
+    if (job.abortCtrl) {
+      try { job.abortCtrl.abort(); } catch (_) {}
+    }
+    if (job.id && isLive) {
+      fetch(`/api/jobs/${encodeURIComponent(job.id)}/cancel`, {
+        method: 'POST',
+        keepalive: true,
+      }).catch(() => {});
+    }
+  }
+  activeSimJob = null;
+  const btn = $('runBtn');
+  btn.disabled = false;
+  btn.textContent = 'Run Simulation';
+  $('cancelBtn').classList.add('hidden');
+  setSimProgressUI(false);
+  if (statusText) setStatus(statusText);
+}
+
+function sleepAbortable(ms, signal) {
+  return new Promise((resolve, reject) => {
+    if (signal && signal.aborted) { reject(new DOMException('Aborted', 'AbortError')); return; }
+    const tid = setTimeout(() => {
+      if (signal) signal.removeEventListener('abort', onAbort);
+      resolve();
+    }, ms);
+    function onAbort() {
+      clearTimeout(tid);
+      reject(new DOMException('Aborted', 'AbortError'));
+    }
+    if (signal) signal.addEventListener('abort', onAbort, { once: true });
+  });
+}
+
 async function runSimulation() {
   const btn = $('runBtn');
   if (!isLive) {
@@ -1947,13 +2101,33 @@ async function runSimulation() {
     return;
   }
 
+  // Cancel any prior in-flight simulation cleanly before starting the new one
+  if (activeSimJob) {
+    cancelActiveSimulation(null);
+  }
+
+  const runSeq = ++simRunSeq;
+  const runMode = activeMode;
+  const abortCtrl = new AbortController();
+  const startedAt = performance.now();
+  const jobRec = { id: null, seq: runSeq, abortCtrl, startedAt, timerId: null };
+  activeSimJob = jobRec;
+
   btn.disabled = true;
+  btn.textContent = 'Running…';
+  $('cancelBtn').classList.remove('hidden');
+
   const hiDetail = $('highDetailOsmnx').checked;
-  setStatus(hiDetail
-    ? 'Running Python simulation (hybrid routing + on-demand local OSMnx graph + DEM + EPA vehicle energy)…'
-    : 'Running Python simulation (hybrid map routing + DEM elevation + weather friction + EPA vehicle energy)…');
+  setSimProgressUI(true, 0, hiDetail ? 'Starting (local OSMnx + DEM)…' : 'Starting simulation…', 0);
+  setStatus('Simulation running — you can modify inputs to re-run or click Cancel at any time.');
+
+  jobRec.timerId = setInterval(() => {
+    if (!activeSimJob || activeSimJob.seq !== runSeq) return;
+    const elapsed = (performance.now() - startedAt) / 1000;
+    $('simElapsedText').textContent = elapsed.toFixed(1) + 's';
+  }, 100);
+
   try {
-    let url = '/api/run/trip';
     let body = {};
     const stopsPayload = customStops.map(s => ({
       lat: s.lat,
@@ -1964,7 +2138,7 @@ async function runSimulation() {
       mode: s.mode,
     }));
 
-    if (activeMode === 'trip') {
+    if (runMode === 'trip') {
       body = {
         region: preferredRegion,
         origin: { lat: originPt.lat, lon: originPt.lon, name: originPt.name, anchor_id: originPt.anchor_id || undefined },
@@ -1983,8 +2157,7 @@ async function runSimulation() {
         plug_in_cadence: $('cadenceSel').value,
         seed: parseInt($('seedInput').value || '42', 10),
       };
-    } else if (activeMode === 'road-trip') {
-      url = '/api/run/road-trip';
+    } else if (runMode === 'road-trip') {
       body = {
         region: preferredRegion,
         origin: { lat: originPt.lat, lon: originPt.lon, name: originPt.name, anchor_id: originPt.anchor_id || undefined },
@@ -2008,7 +2181,6 @@ async function runSimulation() {
         seed: parseInt($('seedInput').value || '42', 10),
       };
     } else {
-      url = '/api/run/fleet';
       body = {
         region: $('regionSel').value,
         drivers: parseInt($('fleetDrivers').value || '6', 10),
@@ -2024,17 +2196,54 @@ async function runSimulation() {
       };
     }
 
-    const resp = await fetch(url, {
+    const startResp = await fetch('/api/jobs', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(body),
+      body: JSON.stringify({ kind: runMode, params: body, cancel_previous: true }),
+      signal: abortCtrl.signal,
     });
-    const data = await resp.json();
-    if (!resp.ok) throw new Error(data.error || 'Simulation failed');
+    const startSnap = await startResp.json();
+    if (!startResp.ok) throw new Error(startSnap.error || 'Failed to start simulation job');
+    if (runSeq !== simRunSeq) return;
 
-    if (activeMode === 'fleet') {
+    jobRec.id = startSnap.job_id;
+    setSimProgressUI(true, startSnap.progress || 2, startSnap.stage || 'Starting simulation…', (performance.now() - startedAt) / 1000);
+
+    // Poll job progress cleanly until done, cancelled, or error
+    let finalSnap = startSnap;
+    while (runSeq === simRunSeq) {
+      await sleepAbortable(140, abortCtrl.signal);
+      if (runSeq !== simRunSeq) return;
+      const pollResp = await fetch(`/api/jobs/${encodeURIComponent(jobRec.id)}`, {
+        cache: 'no-store',
+        signal: abortCtrl.signal,
+      });
+      finalSnap = await pollResp.json();
+      if (!pollResp.ok) throw new Error(finalSnap.error || 'Lost contact with simulation job');
+      if (runSeq !== simRunSeq) return;
+
+      const elapsed = (performance.now() - startedAt) / 1000;
+      setSimProgressUI(true, finalSnap.progress ?? 0, finalSnap.stage || 'Running…', elapsed);
+
+      if (finalSnap.status === 'done') break;
+      if (finalSnap.status === 'cancelled') {
+        finishSimJobUI(0);
+        setStatus('Simulation cancelled.');
+        return;
+      }
+      if (finalSnap.status === 'error') {
+        throw new Error(finalSnap.error || 'Simulation failed');
+      }
+    }
+    if (runSeq !== simRunSeq) return;
+
+    const data = finalSnap.result;
+    const totalElapsed = ((performance.now() - startedAt) / 1000).toFixed(1);
+    setSimProgressUI(true, 100, 'Complete', Number(totalElapsed));
+
+    if (runMode === 'fleet') {
       renderFleet(data);
-      setStatus('Live fleet simulation complete.');
+      setStatus(`Live fleet simulation complete in ${totalElapsed}s.`);
     } else {
       ensureProfileRangeFields(data);
       pinsDirty = false;
@@ -2044,12 +2253,14 @@ async function runSimulation() {
       resetZoom(false);
       renderRoutePayload(currentPayload, true);
       const rInfo = data.router_used ? ` via ${data.router_used}` : '';
-      setStatus(`Live simulation complete${rInfo}.`);
+      setStatus(`Live simulation complete${rInfo} (${totalElapsed}s).`);
     }
+    finishSimJobUI(900);
   } catch (err) {
-    setStatus('Error: ' + err.message);
-  } finally {
-    btn.disabled = false;
+    if (err && err.name === 'AbortError') return;
+    if (runSeq !== simRunSeq) return;
+    finishSimJobUI(0);
+    setStatus('Error: ' + (err ? err.message : String(err)));
   }
 }
 
@@ -2797,22 +3008,32 @@ $('addStopBtn').addEventListener('click', () => {
   markPinsChanged('Added stop — type a place name, drag the pin, or click the crosshair button to place it on the map.');
 });
 window.addEventListener('keydown', (ev) => {
-  if (ev.key === 'Escape' && pickingTarget !== null) setPickingTarget(null);
+  if (ev.key === 'Escape') {
+    if (pickingTarget !== null) setPickingTarget(null);
+    else if (activeSimJob) cancelActiveSimulation('Simulation cancelled (Esc).');
+  }
 });
 
 // ---------- Standard Event Bindings ----------
 document.querySelectorAll('.tab').forEach(btn => btn.addEventListener('click', () => {
+  if (activeSimJob) cancelActiveSimulation(null);
   activeMode = btn.dataset.mode;
   setPickingTarget(null);
   syncModeUI();
   $('cliCode').textContent = buildCliCommand();
   if (activeMode === 'fleet' && demoBundle && demoBundle.sample_fleet) renderFleet(demoBundle.sample_fleet);
 }));
-$('regionSel').addEventListener('change', () => { $('cliCode').textContent = buildCliCommand(); });
-$('loadRange').addEventListener('input', () => { updateLoadLabel(); $('cliCode').textContent = buildCliCommand(); });
-['dtInput', 'styleSel', 'trafficSel', 'condSel', 'weatherSel', 'stopModeSel', 'autoKmInput', 'dwellInput', 'maxDriveHrsInput', 'vehSegSel', 'vehTypeSel', 'evRangeInput', 'cadenceSel', 'fleetDrivers', 'fleetDays', 'fleetStartDate']
-  .forEach(id => $(id).addEventListener('change', () => { $('cliCode').textContent = buildCliCommand(); }));
+$('regionSel').addEventListener('change', () => { $('cliCode').textContent = buildCliCommand(); noteInputChangedWhileRunning(); });
+$('loadRange').addEventListener('input', () => { updateLoadLabel(); $('cliCode').textContent = buildCliCommand(); noteInputChangedWhileRunning(); });
+['dtInput', 'styleSel', 'trafficSel', 'condSel', 'weatherSel', 'stopModeSel', 'autoKmInput', 'dwellInput', 'maxDriveHrsInput', 'vehSegSel', 'vehTypeSel', 'evRangeInput', 'cadenceSel', 'fleetDrivers', 'fleetDays', 'fleetStartDate', 'seedInput', 'snapCheck', 'highDetailOsmnx']
+  .forEach(id => {
+    const el = $(id);
+    if (!el) return;
+    el.addEventListener('change', () => { $('cliCode').textContent = buildCliCommand(); noteInputChangedWhileRunning(); });
+    el.addEventListener('input', () => { noteInputChangedWhileRunning(); });
+  });
 $('runBtn').addEventListener('click', runSimulation);
+$('cancelBtn').addEventListener('click', () => cancelActiveSimulation('Simulation cancelled by user.'));
 
 $('unitSysSel').addEventListener('change', () => { unitSystem = $('unitSysSel').value; rerenderActiveForUnits(); });
 $('speedUnitSel').addEventListener('change', () => { speedUnitOverride = $('speedUnitSel').value; rerenderActiveForUnits(); });
