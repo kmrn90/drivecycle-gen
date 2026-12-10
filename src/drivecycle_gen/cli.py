@@ -548,10 +548,10 @@ def main(argv: list[str] | None = None) -> int:
             export_stitched=not args.no_stitched,
             soak_dt_s=args.soak_dt,
         )
-        energy_str = (
-            f" | {cycle.metadata.get('wh_per_mi', 0.0):.0f} Wh/mi (regen {cycle.metadata.get('trip_regen_kwh', 0.0):.2f} kWh)"
-            if vspec and vspec.vehicle_type == "bev"
-            else (f" | {cycle.metadata.get('mpg', 0.0):.1f} mpg" if vspec else "")
+        range_str = (
+            f" | end_range={cycle.metadata.get('end_range_mi', 0.0):.0f} mi"
+            if vspec
+            else ""
         )
         print(
             f"Generated {trip_id} ({orig_pt.id} -> {dest_pt.id}) | style={style_obj.name} | "
@@ -561,7 +561,7 @@ def main(argv: list[str] | None = None) -> int:
             f"IDM {cycle.metadata['idm_active_share']:.0%}) | {metrics['distance_km']:.1f} km | "
             f"{metrics['duration_s']/60:.1f} min | avg {metrics['mean_speed_kph']:.1f} kph | "
             f"max {metrics['max_speed_kph']:.1f} kph | stops {int(metrics['stop_count'])} | "
-            f"T={metrics['amb_temp_mean_c']:.1f} C{energy_str}"
+            f"T={metrics['amb_temp_mean_c']:.1f} C{range_str}"
         )
         print(f"Manifest written to {manifest_path}")
         if args.make_map:
