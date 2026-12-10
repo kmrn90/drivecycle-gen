@@ -6,6 +6,7 @@ import hashlib
 import heapq
 import json
 import math
+import os
 import re
 from abc import ABC, abstractmethod
 from pathlib import Path
@@ -660,6 +661,58 @@ class OSMnxRouteProvider(RouteProvider):
         return route
 
 
+def waypoints_span_km(waypoints: list[GeoPoint]) -> float:
+    """Maximum straight-line haversine span (km) across a sequence of waypoints."""
+    if len(waypoints) < 2:
+        return 0.0
+    lats = [p.lat for p in waypoints]
+    lons = [p.lon for p in waypoints]
+    return _haversine_m(min(lats), min(lons), max(lats), max(lons)) / 1000.0
+
+
+def build_dynamic_bbox_region(
+    waypoints: list[GeoPoint],
+    pad_deg: float = 0.035,
+    bottleneck_pool: list[Any] | None = None,
+) -> RegionSpec:
+    """Create a deterministic dynamic RegionSpec wrapping arbitrary map waypoints.
+
+    Used by Option B hybrid routing both for global OSRM routes and for on-demand
+    high-detail OSMnx local street-graph downloads (< 50 km span).
+    """
+    lats = [p.lat for p in waypoints]
+    lons = [p.lon for p in waypoints]
+    south = round(min(lats) - pad_deg, 3)
+    north = round(max(lats) + pad_deg, 3)
+    west = round(min(lons) - pad_deg * 1.25, 3)
+    east = round(max(lons) + pad_deg * 1.25, 3)
+    bbox_key = hashlib.sha256(f"{south:.3f},{north:.3f},{west:.3f},{east:.3f}".encode()).hexdigest()[:10]
+
+    # Collect any curated bottlenecks that intersect the route's bounding box
+    matched_bns = []
+    seen_ids: set[str] = set()
+    for bn in (bottleneck_pool or []):
+        if bn.id in seen_ids:
+            continue
+        if (south - 0.05) <= bn.lat <= (north + 0.05) and (west - 0.05) <= bn.lon <= (east + 0.05):
+            matched_bns.append(bn)
+            seen_ids.add(bn.id)
+
+    anchors = {p.id: p for p in waypoints}
+    return RegionSpec(
+        name=f"custom_bbox_{bbox_key}",
+        display_name="Custom Map Route",
+        north=north,
+        south=south,
+        east=east,
+        west=west,
+        default_season="detroit_spring",
+        reference_elevation_m=250.0,
+        bottlenecks=matched_bns,
+        anchors=anchors,
+    )
+
+
 def _infer_osrm_highway_type(classes: set[str], ref: str, maneuver_type: str, avg_speed_mps: float) -> str:
     """Infer OSM-equivalent road class from OSRM step classes, route ref, and free-flow speed."""
     ref_u = (ref or "").upper()
@@ -740,14 +793,15 @@ class OSRMRouteProvider(RouteProvider):
         self,
         cache_dir: Path | str = "cache",
         elevation_provider: ElevationProvider | None = None,
-        base_url: str = "https://router.project-osrm.org",
+        base_url: str | None = None,
         timeout_s: float = 25.0,
         cost_config: RoutingCostConfig | None = None,
     ) -> None:
         self.cache_dir = Path(cache_dir) / "osrm"
         self.cache_dir.mkdir(parents=True, exist_ok=True)
         self.elevation_provider = elevation_provider or MetroDetroitTerrainProvider()
-        self.base_url = base_url.rstrip("/")
+        resolved_url = base_url or os.environ.get("DRIVECYCLE_OSRM_URL") or "https://router.project-osrm.org"
+        self.base_url = resolved_url.rstrip("/")
         self.timeout_s = timeout_s
         self.cost_config = cost_config or RoutingCostConfig()
         self._route_cache: dict[tuple[str, ...], Route] = {}
@@ -952,3 +1006,55 @@ class OSRMRouteProvider(RouteProvider):
         if cache_key is not None:
             self._route_cache[cache_key] = route
         return route
+
+
+def waypoints_span_km(waypoints: list[GeoPoint]) -> float:
+    """Maximum straight-line haversine span (km) across a sequence of waypoints."""
+    if len(waypoints) < 2:
+        return 0.0
+    lats = [p.lat for p in waypoints]
+    lons = [p.lon for p in waypoints]
+    return _haversine_m(min(lats), min(lons), max(lats), max(lons)) / 1000.0
+
+
+def build_dynamic_bbox_region(
+    waypoints: list[GeoPoint],
+    pad_deg: float = 0.035,
+    bottleneck_pool: list[Any] | None = None,
+) -> RegionSpec:
+    """Create a deterministic dynamic RegionSpec wrapping arbitrary map waypoints.
+
+    Used by Option B hybrid routing both for global OSRM routes and for on-demand
+    high-detail OSMnx local street-graph downloads (< 50 km span).
+    """
+    lats = [p.lat for p in waypoints]
+    lons = [p.lon for p in waypoints]
+    south = round(min(lats) - pad_deg, 3)
+    north = round(max(lats) + pad_deg, 3)
+    west = round(min(lons) - pad_deg * 1.25, 3)
+    east = round(max(lons) + pad_deg * 1.25, 3)
+    bbox_key = hashlib.sha256(f"{south:.3f},{north:.3f},{west:.3f},{east:.3f}".encode()).hexdigest()[:10]
+
+    # Collect any curated bottlenecks that intersect the route's bounding box
+    matched_bns = []
+    seen_ids: set[str] = set()
+    for bn in (bottleneck_pool or []):
+        if bn.id in seen_ids:
+            continue
+        if (south - 0.05) <= bn.lat <= (north + 0.05) and (west - 0.05) <= bn.lon <= (east + 0.05):
+            matched_bns.append(bn)
+            seen_ids.add(bn.id)
+
+    anchors = {p.id: p for p in waypoints}
+    return RegionSpec(
+        name=f"custom_bbox_{bbox_key}",
+        display_name="Custom Map Route",
+        north=north,
+        south=south,
+        east=east,
+        west=west,
+        default_season="detroit_spring",
+        reference_elevation_m=250.0,
+        bottlenecks=matched_bns,
+        anchors=anchors,
+    )

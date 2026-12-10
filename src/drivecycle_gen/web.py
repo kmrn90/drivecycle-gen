@@ -22,11 +22,18 @@ import numpy as np
 
 from drivecycle_gen.cli import parse_location, parse_stop_spec
 from drivecycle_gen.elevation import MetroDetroitTerrainProvider, OpenTopoDataProvider
+from drivecycle_gen.geocoding import geocode_search, reverse_geocode
 from drivecycle_gen.kinematics import DRIVING_STYLES, TRAFFIC_PROFILES, get_driving_style, sample_driver_style, synthesize_drive_cycle
-from drivecycle_gen.models import DriveCycle, GeoPoint, SoakEventRecord, TripEventRecord, WaypointStop
+from drivecycle_gen.models import DriveCycle, GeoPoint, RegionSpec, SoakEventRecord, TripEventRecord, WaypointStop
 from drivecycle_gen.personas import PERSONAS
-from drivecycle_gen.regions import REGIONS, get_region
-from drivecycle_gen.routing import OSMnxRouteProvider, OSRMRouteProvider, RouteProvider
+from drivecycle_gen.regions import REGIONS, get_region, point_in_region
+from drivecycle_gen.routing import (
+    OSMnxRouteProvider,
+    OSRMRouteProvider,
+    RouteProvider,
+    build_dynamic_bbox_region,
+    waypoints_span_km,
+)
 from drivecycle_gen.scheduler import GeneratedSchedule, generate_fleet, generate_road_trip
 from drivecycle_gen.stations import CURATED_STATIONS, StationFinder
 from drivecycle_gen.vehicle import EPA_VEHICLE_SEGMENTS, build_vehicle_spec
@@ -388,6 +395,46 @@ class _StudioState:
                     self._providers[key] = OSMnxRouteProvider(cache_dir=self.cache_dir, elevation_provider=elev)
             return self._providers[key]
 
+    def resolve_hybrid_routing(
+        self,
+        waypoints: list[GeoPoint],
+        preferred_region: str | None = None,
+        router: str = "auto",
+        high_detail_osmnx: bool = False,
+    ) -> tuple[RouteProvider, RegionSpec, str]:
+        """Option B Hybrid Auto-Router:
+        1. Compact cached curated region (full street grid) or curated anchor corridor -> OSMnx.
+        2. Optional on-demand local OSMnx street-graph bbox download when `high_detail_osmnx=True` and span <= 55 km.
+        3. Arbitrary global points / intercity / cross-country -> cached OSRM + DEM elevation + matching bottlenecks.
+        """
+        all_bns = [bn for reg in REGIONS.values() for bn in reg.bottlenecks]
+
+        if router != "osrm":
+            # Compact full-street curated region (e.g. Metro Detroit North) works for ANY clicked street inside bbox
+            det = REGIONS["metro_detroit_north"]
+            if all(point_in_region(p, det, margin_deg=0.01) for p in waypoints):
+                return self.get_provider(det.name, router="osmnx"), det, "OSMnx · Metro Detroit Local Graph"
+
+            # Curated corridor regions when routing between known anchors
+            cand_names = [preferred_region] if preferred_region in ("colorado_i70_corridor", "great_lakes_corridor") else []
+            for nm in ("colorado_i70_corridor", "great_lakes_corridor"):
+                if nm not in cand_names:
+                    cand_names.append(nm)
+            for nm in cand_names:
+                reg = REGIONS[nm]
+                if all(p.id in reg.anchors for p in waypoints):
+                    return self.get_provider(reg.name, router="osmnx"), reg, f"OSMnx · {reg.display_name}"
+
+            # Optional on-demand high-detail local OSMnx street graph (< 55 km anywhere on Earth)
+            span_km = waypoints_span_km(waypoints)
+            if (high_detail_osmnx or router == "osmnx") and span_km <= 55.0:
+                dyn_reg = build_dynamic_bbox_region(waypoints, pad_deg=0.025, bottleneck_pool=all_bns)
+                return self.get_provider("custom_dem", router="osmnx"), dyn_reg, f"OSMnx · Local Street Graph ({span_km:.1f} km bbox)"
+
+        # Fast global road routing via cached OSRM + OpenTopoData DEM
+        dyn_reg = build_dynamic_bbox_region(waypoints, pad_deg=0.05, bottleneck_pool=all_bns)
+        return self.get_provider("us_cross_country", router="osrm"), dyn_reg, "OSRM · Global Road Routing"
+
 
 def _make_handler(state: _StudioState) -> type[BaseHTTPRequestHandler]:
     class StudioHandler(BaseHTTPRequestHandler):
@@ -430,6 +477,22 @@ def _make_handler(state: _StudioState) -> type[BaseHTTPRequestHandler]:
             if parsed.path == "/api/config":
                 self._send_json(_config_payload())
                 return
+            if parsed.path == "/api/geocode":
+                qs = parse_qs(parsed.query)
+                q = str(qs.get("q", [""])[0]).strip()
+                lim = min(10, max(1, int(qs.get("limit", ["6"])[0])))
+                b_lat = float(qs["lat"][0]) if qs.get("lat") and qs["lat"][0] else None
+                b_lon = float(qs["lon"][0]) if qs.get("lon") and qs["lon"][0] else None
+                res = geocode_search(q, cache_dir=state.cache_dir, limit=lim, bias_lat=b_lat, bias_lon=b_lon)
+                self._send_json({"results": res})
+                return
+            if parsed.path == "/api/reverse":
+                qs = parse_qs(parsed.query)
+                lat = float(qs.get("lat", ["42.3316"])[0])
+                lon = float(qs.get("lon", ["-83.0466"])[0])
+                place = reverse_geocode(lat, lon, cache_dir=state.cache_dir)
+                self._send_json({"place": place})
+                return
             if parsed.path == "/api/stations":
                 qs = parse_qs(parsed.query)
                 lat = float(qs.get("lat", ["39.63"])[0])
@@ -463,13 +526,41 @@ def _make_handler(state: _StudioState) -> type[BaseHTTPRequestHandler]:
             except Exception as exc:
                 self._send_json({"error": str(exc)}, status=400)
 
-        def _parse_ui_stops(self, raw_stops: Any, region: Any) -> list[WaypointStop]:
+        def _parse_ui_point(self, raw: Any, region: RegionSpec, role: str) -> GeoPoint:
+            if isinstance(raw, dict):
+                anc_id = str(raw.get("anchor_id") or raw.get("id") or "").strip()
+                if anc_id:
+                    for reg in (region, *REGIONS.values()):
+                        if anc_id in reg.anchors:
+                            return reg.anchors[anc_id]
+                if raw.get("lat") is not None and raw.get("lon") is not None:
+                    lat = float(raw["lat"])
+                    lon = float(raw["lon"])
+                    name = str(raw.get("name") or raw.get("label") or f"{lat:.4f}, {lon:.4f}").strip()
+                    return GeoPoint(
+                        id=f"{lat:.5f},{lon:.5f}",
+                        name=name,
+                        lat=lat,
+                        lon=lon,
+                        location_type="other",
+                        charger_kw=0.0,
+                    )
+                if raw.get("location"):
+                    return parse_location(str(raw["location"]), region, role)
+                raise ValueError(f"Invalid {role} point specification: {raw!r}")
+            spec = str(raw).strip()
+            for reg in (region, *REGIONS.values()):
+                if spec in reg.anchors:
+                    return reg.anchors[spec]
+            return parse_location(spec, region, role)
+
+        def _parse_ui_stops(self, raw_stops: Any, region: RegionSpec) -> list[WaypointStop]:
             out: list[WaypointStop] = []
             for idx, item in enumerate(raw_stops or []):
                 if isinstance(item, str) and item.strip():
                     out.append(parse_stop_spec(item.strip(), region, role=f"stop{idx + 1}"))
-                elif isinstance(item, dict) and item.get("location"):
-                    pt = parse_location(str(item["location"]), region, f"stop{idx + 1}")
+                elif isinstance(item, dict) and (item.get("location") or (item.get("lat") is not None and item.get("lon") is not None)):
+                    pt = self._parse_ui_point(item, region, f"stop{idx + 1}")
                     mode = str(item.get("mode", "auto"))
                     dwell = float(item["dwell_min"]) if item.get("dwell_min") not in (None, "") else None
                     if mode == "pass_through" or (dwell is not None and dwell <= 0.0):
@@ -478,10 +569,12 @@ def _make_handler(state: _StudioState) -> type[BaseHTTPRequestHandler]:
             return out
 
         def _handle_run_trip(self, body: dict[str, Any]) -> None:
-            region = get_region(str(body.get("region", "metro_detroit_north")))
-            orig = parse_location(str(body["origin"]), region, "from")
-            dest = parse_location(str(body["destination"]), region, "to")
-            ui_stops = self._parse_ui_stops(body.get("stops"), region)
+            pref_reg_name = str(body.get("region") or "us_cross_country")
+            pref_reg = REGIONS.get(pref_reg_name, REGIONS["us_cross_country"])
+            orig = self._parse_ui_point(body["origin"], pref_reg, "from")
+            dest = self._parse_ui_point(body["destination"], pref_reg, "to")
+            ui_stops = self._parse_ui_stops(body.get("stops"), pref_reg)
+            all_pts = [orig, *(s.point for s in ui_stops), dest]
             dt = datetime.fromisoformat(str(body.get("datetime", "2026-04-06T07:45")))
             style_name = str(body.get("style", "moderate"))
             traffic_val = body.get("traffic")
@@ -495,6 +588,7 @@ def _make_handler(state: _StudioState) -> type[BaseHTTPRequestHandler]:
             v_type = str(body.get("vehicle_type", "bev"))
             ev_rng = float(body["ev_range_mi"]) if body.get("ev_range_mi") not in (None, "", 0, "0") else None
             cadence = str(body.get("plug_in_cadence", "every_day"))
+            high_detail = bool(body.get("high_detail_osmnx", False))
             vspec = build_vehicle_spec(
                 segment=v_seg,  # type: ignore[arg-type]
                 vehicle_type=v_type,  # type: ignore[arg-type]
@@ -503,7 +597,14 @@ def _make_handler(state: _StudioState) -> type[BaseHTTPRequestHandler]:
             )
 
             rng = np.random.default_rng(seed)
-            provider = state.get_provider(region.name, router=str(body.get("router", "auto")))
+            provider, region, router_used = state.resolve_hybrid_routing(
+                all_pts,
+                preferred_region=pref_reg_name,
+                router=str(body.get("router", "auto")),
+                high_detail_osmnx=high_detail,
+            )
+            cli_reg = region.name if region.name in REGIONS else "us_cross_country"
+            cli_router_flag = " --router osrm" if provider.provider_name == "osrm" and cli_reg != "us_cross_country" else ""
             stop_cli_tokens = [
                 f"{s.point.id}:{int(s.dwell_min) if s.dwell_min is not None else 5}m:{s.mode}"
                 for s in ui_stops
@@ -519,33 +620,62 @@ def _make_handler(state: _StudioState) -> type[BaseHTTPRequestHandler]:
                     )
                     for s in ui_stops
                 ]
-                sched = generate_road_trip(
-                    waypoints=[orig, *trip_stops, dest],
-                    region=region,
-                    route_provider=provider,
-                    start_time=dt,
-                    style=style_name,
-                    weather=weather_mode,
-                    weather_condition=condition,
-                    stop_dwell_min=5.0,
-                    plug_at_stops=False,
-                    refuel_at_stops=False,
-                    grade_load_factor=load_factor,
-                    vehicle=vspec,
-                    auto_vehicle_stops=False,
-                    max_daily_drive_hours=0.0,
-                    use_overpass=False,
-                    dt_s=0.2,
-                    seed=seed,
-                    cache_dir=state.cache_dir,
-                )
+                try:
+                    sched = generate_road_trip(
+                        waypoints=[orig, *trip_stops, dest],
+                        region=region,
+                        route_provider=provider,
+                        start_time=dt,
+                        style=style_name,
+                        weather=weather_mode,
+                        weather_condition=condition,
+                        stop_dwell_min=5.0,
+                        plug_at_stops=False,
+                        refuel_at_stops=False,
+                        grade_load_factor=load_factor,
+                        vehicle=vspec,
+                        auto_vehicle_stops=False,
+                        max_daily_drive_hours=0.0,
+                        use_overpass=False,
+                        dt_s=0.5 if waypoints_span_km(all_pts) > 400.0 else 0.2,
+                        seed=seed,
+                        cache_dir=state.cache_dir,
+                    )
+                except Exception:
+                    if provider.provider_name == "osmnx" and region.name.startswith("custom_bbox_"):
+                        provider = state.get_provider("us_cross_country", router="osrm")
+                        router_used = "OSRM · Global Road Routing (OSMnx fallback)"
+                        sched = generate_road_trip(
+                            waypoints=[orig, *trip_stops, dest],
+                            region=region,
+                            route_provider=provider,
+                            start_time=dt,
+                            style=style_name,
+                            weather=weather_mode,
+                            weather_condition=condition,
+                            stop_dwell_min=5.0,
+                            plug_at_stops=False,
+                            refuel_at_stops=False,
+                            grade_load_factor=load_factor,
+                            vehicle=vspec,
+                            auto_vehicle_stops=False,
+                            max_daily_drive_hours=0.0,
+                            use_overpass=False,
+                            dt_s=0.2,
+                            seed=seed,
+                            cache_dir=state.cache_dir,
+                        )
+                    else:
+                        raise
                 cmd = (
-                    f"drivecycle-gen trip --region {region.name} --from {orig.id} --to {dest.id} "
+                    f"drivecycle-gen trip --region {cli_reg} --from {orig.id} --to {dest.id}{cli_router_flag} "
                     f"--stops \"{';'.join(stop_cli_tokens)}\" "
                     f"--datetime {dt.strftime('%Y-%m-%dT%H:%M')} --style {style_name} --weather {weather_mode} "
                     f"--condition {condition} --load-factor {load_factor:.1f} --segment {v_seg} --vehicle-type {v_type} --seed {seed}"
                 )
-                self._send_json(serialize_schedule_for_ui(sched, title=f"{orig.name} → {dest.name}", cli_command=cmd))
+                payload = serialize_schedule_for_ui(sched, title=f"{orig.name} → {dest.name}", cli_command=cmd)
+                payload["router_used"] = router_used
+                self._send_json(payload)
                 return
 
             style_obj = sample_driver_style(rng) if style_name == "sample" else get_driving_style(style_name)
@@ -557,7 +687,15 @@ def _make_handler(state: _StudioState) -> type[BaseHTTPRequestHandler]:
                 lon=0.5 * (orig.lon + dest.lon),
                 cache_dir=state.cache_dir,
             )
-            route = provider.route_through([orig, *(s.point for s in ui_stops), dest], region, rng=rng)
+            try:
+                route = provider.route_through(all_pts, region, rng=rng)
+            except Exception:
+                if provider.provider_name == "osmnx" and region.name.startswith("custom_bbox_"):
+                    provider = state.get_provider("us_cross_country", router="osrm")
+                    router_used = "OSRM · Global Road Routing (OSMnx fallback)"
+                    route = provider.route_through(all_pts, region, rng=rng)
+                else:
+                    raise
             cyc = synthesize_drive_cycle(
                 route=route,
                 trip_id="ui_trip",
@@ -565,7 +703,7 @@ def _make_handler(state: _StudioState) -> type[BaseHTTPRequestHandler]:
                 style=style_obj,
                 traffic=traffic_val,
                 temp_model=temp_model,
-                dt_out_s=0.2,
+                dt_out_s=0.5 if route.total_distance_m > 350_000 else 0.2,
                 rng=rng,
                 bottlenecks=region.bottlenecks,
                 grade_load_factor=load_factor,
@@ -596,7 +734,7 @@ def _make_handler(state: _StudioState) -> type[BaseHTTPRequestHandler]:
                 },
             )
             manifest = ScheduleManifest(
-                region=region.name,
+                region=cli_reg,
                 seed=seed,
                 days=1,
                 start_time=dt,
@@ -605,7 +743,7 @@ def _make_handler(state: _StudioState) -> type[BaseHTTPRequestHandler]:
                 ground_truth={"mode": "trip"},
             )
             cmd = (
-                f"drivecycle-gen trip --region {region.name} --from {orig.id} --to {dest.id} "
+                f"drivecycle-gen trip --region {cli_reg} --from {orig.id} --to {dest.id}{cli_router_flag} "
                 + (f"--stops \"{';'.join(stop_cli_tokens)}\" " if stop_cli_tokens else "")
                 + f"--datetime {dt.strftime('%Y-%m-%dT%H:%M')} --style {style_name} --weather {weather_mode} "
                 f"--condition {condition} --load-factor {load_factor:.1f} --segment {v_seg} --vehicle-type {v_type} --seed {seed}"
@@ -617,14 +755,17 @@ def _make_handler(state: _StudioState) -> type[BaseHTTPRequestHandler]:
                 title=f"{orig.name} → {dest.name}",
                 cli_command=cmd,
             )
+            payload["router_used"] = router_used
             self._send_json(payload)
 
         def _handle_run_road_trip(self, body: dict[str, Any]) -> None:
-            region = get_region(str(body.get("region", "colorado_i70_corridor")))
-            orig = parse_location(str(body["origin"]), region, "from")
-            dest = parse_location(str(body["destination"]), region, "to")
-            ui_stops = self._parse_ui_stops(body.get("stops"), region)
+            pref_reg_name = str(body.get("region") or "us_cross_country")
+            pref_reg = REGIONS.get(pref_reg_name, REGIONS["us_cross_country"])
+            orig = self._parse_ui_point(body["origin"], pref_reg, "from")
+            dest = self._parse_ui_point(body["destination"], pref_reg, "to")
+            ui_stops = self._parse_ui_stops(body.get("stops"), pref_reg)
             waypoints: list[GeoPoint | WaypointStop] = [orig, *ui_stops, dest]
+            all_pts = [orig, *(s.point for s in ui_stops), dest]
             dt = datetime.fromisoformat(str(body.get("datetime", "2026-07-11T08:30")))
             style_name = str(body.get("style", "moderate"))
             weather_mode = str(body.get("weather", "climatology"))
@@ -637,9 +778,10 @@ def _make_handler(state: _StudioState) -> type[BaseHTTPRequestHandler]:
             auto_km = body.get("auto_stops_km")
             auto_km_f = float(auto_km) if auto_km not in (None, "", 0, "0") else None
             max_hrs = body.get("max_drive_hours")
-            max_hrs_f = float(max_hrs) if max_hrs not in (None, "") else None
+            span_km = waypoints_span_km(all_pts)
+            max_hrs_f = float(max_hrs) if max_hrs not in (None, "") else (9.5 if span_km > 650.0 else None)
             snap_stops = bool(body.get("snap_stops", True))
-            use_overpass = bool(body.get("use_overpass", False if region.name == "us_cross_country" else True))
+            high_detail = bool(body.get("high_detail_osmnx", False))
             seed = int(body.get("seed", 42))
             v_seg = str(body.get("vehicle_segment", "midsize_suv"))
             v_type = str(body.get("vehicle_type", "bev"))
@@ -652,7 +794,13 @@ def _make_handler(state: _StudioState) -> type[BaseHTTPRequestHandler]:
                 plug_in_cadence=cadence,  # type: ignore[arg-type]
             )
 
-            provider = state.get_provider(region.name, router=str(body.get("router", "auto")))
+            provider, region, router_used = state.resolve_hybrid_routing(
+                all_pts,
+                preferred_region=pref_reg_name,
+                router=str(body.get("router", "auto")),
+                high_detail_osmnx=high_detail,
+            )
+            use_overpass = bool(body.get("use_overpass", span_km < 550.0))
             sched = generate_road_trip(
                 waypoints=waypoints,
                 region=region,
@@ -670,16 +818,17 @@ def _make_handler(state: _StudioState) -> type[BaseHTTPRequestHandler]:
                 max_daily_drive_hours=max_hrs_f,
                 snap_stops=snap_stops,
                 use_overpass=use_overpass,
-                dt_s=0.5 if region.name == "us_cross_country" else 0.2,
+                dt_s=0.5 if span_km > 400.0 else 0.2,
                 seed=seed,
                 cache_dir=state.cache_dir,
             )
+            cli_reg = region.name if region.name in REGIONS else "us_cross_country"
             stop_cli_tokens = [
                 f"{s.point.id}:{int(s.dwell_min)}m:{s.mode}" if s.dwell_min is not None else f"{s.point.id}:{s.mode}"
                 for s in ui_stops
             ]
             cmd = (
-                f"drivecycle-gen road-trip --region {region.name} --from {orig.id} --to {dest.id} "
+                f"drivecycle-gen road-trip --region {cli_reg} --from {orig.id} --to {dest.id} "
                 + (f"--stops \"{';'.join(stop_cli_tokens)}\" " if stop_cli_tokens else "")
                 + (f"--auto-stops-km {auto_km_f:.0f} " if auto_km_f else "")
                 + (f"--max-drive-hours {max_hrs_f:.1f} " if max_hrs_f else "")
@@ -695,6 +844,7 @@ def _make_handler(state: _StudioState) -> type[BaseHTTPRequestHandler]:
                 title=f"{orig.name} → {dest.name}",
                 cli_command=cmd,
             )
+            payload["router_used"] = router_used
             self._send_json(payload)
 
         def _handle_run_fleet(self, body: dict[str, Any]) -> None:

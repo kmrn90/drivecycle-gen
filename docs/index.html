@@ -127,6 +127,18 @@
       border-color: var(--accent);
       color: #ffffff;
     }
+    button.pick-btn {
+      padding: 4px 7px;
+      font-size: 12px;
+      line-height: 1.2;
+      flex-shrink: 0;
+    }
+    button.pick-btn.picking {
+      background: var(--accent-strong);
+      border-color: var(--accent);
+      color: #ffffff;
+      box-shadow: 0 0 0 2px rgba(56,189,248,0.35);
+    }
     select, input[type="text"], input[type="number"], input[type="datetime-local"], input[type="date"] {
       width: 100%;
       padding: 6px 8px;
@@ -134,7 +146,7 @@
     input[type="range"] { width: 100%; border: none; background: transparent; accent-color: var(--accent); }
     .layout {
       display: grid;
-      grid-template-columns: 330px minmax(0, 1fr);
+      grid-template-columns: 350px minmax(0, 1fr);
       gap: 14px;
       padding: 14px 18px;
       max-width: 1640px;
@@ -174,10 +186,10 @@
     .preset-strip {
       display: flex;
       flex-wrap: wrap;
-      gap: 6px;
+      gap: 5px;
     }
     .pill {
-      padding: 4px 9px;
+      padding: 3.5px 8.5px;
       font-size: 11px;
       border-radius: 999px;
       background: var(--card);
@@ -193,7 +205,7 @@
       grid-template-columns: 1fr 1fr;
       gap: 9px;
     }
-    .field { display: flex; flex-direction: column; gap: 4px; }
+    .field { display: flex; flex-direction: column; gap: 4px; position: relative; }
     .field.full { grid-column: 1 / -1; }
     .field label {
       font-size: 11px;
@@ -202,6 +214,109 @@
       display: flex;
       justify-content: space-between;
       align-items: center;
+      gap: 6px;
+    }
+    /* Google-Maps-style place search rows */
+    .place-row {
+      display: flex;
+      align-items: center;
+      gap: 5px;
+      position: relative;
+    }
+    .pin-tag {
+      width: 21px;
+      height: 21px;
+      border-radius: 999px;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      font-size: 11px;
+      font-weight: 800;
+      color: #ffffff;
+      flex-shrink: 0;
+      border: 1.5px solid rgba(255,255,255,0.8);
+    }
+    .pin-tag.a { background: #22c55e; }
+    .pin-tag.b { background: #ef4444; }
+    .pin-tag.s { background: #818cf8; }
+    .place-input-wrap {
+      position: relative;
+      flex: 1;
+      min-width: 0;
+    }
+    .ac-list {
+      position: absolute;
+      top: calc(100% + 3px);
+      left: 0;
+      right: 0;
+      z-index: 40;
+      background: var(--panel);
+      border: 1px solid var(--accent);
+      border-radius: 8px;
+      box-shadow: 0 10px 26px rgba(0,0,0,0.45);
+      max-height: 210px;
+      overflow-y: auto;
+    }
+    .ac-item {
+      padding: 6px 9px;
+      cursor: pointer;
+      border-bottom: 1px solid var(--border);
+      font-size: 12px;
+      display: flex;
+      flex-direction: column;
+      gap: 1px;
+    }
+    .ac-item:last-child { border-bottom: none; }
+    .ac-item:hover { background: var(--card); }
+    .ac-item .ac-main { font-weight: 600; color: var(--fg); }
+    .ac-item .ac-sub { font-size: 10.5px; color: var(--muted); }
+    .map-hint-bar {
+      font-size: 11px;
+      color: var(--muted);
+      background: var(--card);
+      border: 1px dashed var(--border);
+      border-radius: 6px;
+      padding: 4px 8px;
+    }
+    .map-hint-bar.picking {
+      border-color: var(--accent);
+      color: var(--accent);
+      font-weight: 600;
+    }
+    /* Draggable MapLibre HTML pins */
+    .dc-pin {
+      width: 26px;
+      height: 26px;
+      border-radius: 50% 50% 50% 0;
+      transform: rotate(-45deg);
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      border: 2px solid #ffffff;
+      box-shadow: 0 3px 10px rgba(0,0,0,0.45);
+      cursor: grab;
+    }
+    .dc-pin:active { cursor: grabbing; }
+    .dc-pin span {
+      transform: rotate(45deg);
+      color: #ffffff;
+      font-weight: 800;
+      font-size: 11px;
+      line-height: 1;
+      user-select: none;
+    }
+    .dc-pin.pin-a { background: #22c55e; }
+    .dc-pin.pin-b { background: #ef4444; }
+    .dc-pin.pin-s { background: #818cf8; }
+    .ctx-menu-actions {
+      display: flex;
+      gap: 5px;
+      margin-top: 6px;
+      flex-wrap: wrap;
+    }
+    .ctx-menu-actions button {
+      padding: 3px 7px;
+      font-size: 11px;
     }
     .check-row {
       display: flex;
@@ -233,7 +348,8 @@
       background: var(--canvas-bg);
     }
     canvas { display: block; width: 100%; }
-    #mapGl { width: 100%; height: 340px; }
+    #mapGl { width: 100%; height: 360px; }
+    #mapGl.pick-cursor .maplibregl-canvas { cursor: crosshair !important; }
     .maplibregl-popup-content {
       background: var(--panel) !important;
       color: var(--fg) !important;
@@ -241,7 +357,7 @@
       border-radius: 8px !important;
       padding: 8px 10px !important;
       font-size: 12px !important;
-      box-shadow: 0 6px 20px rgba(0,0,0,0.35) !important;
+      box-shadow: 0 6px 20px rgba(0,0,0,0.4) !important;
     }
     .maplibregl-popup-tip { border-top-color: var(--panel) !important; }
     .maplibregl-ctrl-attrib {
@@ -334,7 +450,12 @@
       color: var(--accent);
       overflow-x: auto;
       white-space: nowrap;
+      scrollbar-width: thin;
+      scrollbar-color: var(--border) transparent;
     }
+    .cli-bar code::-webkit-scrollbar { height: 5px; }
+    .cli-bar code::-webkit-scrollbar-track { background: transparent; }
+    .cli-bar code::-webkit-scrollbar-thumb { background: var(--border); border-radius: 3px; }
     table { width: 100%; border-collapse: collapse; font-size: 12px; }
     th, td { padding: 6px 8px; border-bottom: 1px solid var(--border); text-align: left; font-variant-numeric: tabular-nums; }
     th { color: var(--muted); font-weight: 600; font-size: 11px; text-transform: uppercase; }
@@ -388,26 +509,50 @@
         </div>
 
         <div class="field-grid">
-          <div class="field full">
-            <label>Region</label>
+          <!-- Fleet-only curated region selector -->
+          <div class="field full fleet-only hidden">
+            <label>Fleet Region</label>
             <select id="regionSel"></select>
           </div>
 
-          <div class="field route-only">
-            <label>Origin</label>
-            <select id="originSel"></select>
-          </div>
-          <div class="field route-only">
-            <label>Destination</label>
-            <select id="destSel"></select>
+          <!-- Google/Apple Maps-style Origin, Stops & Destination (Trip & Road-Trip) -->
+          <div class="field full route-only">
+            <label>
+              <span>Origin (Search place, address, or click map)</span>
+              <button id="swapOdBtn" type="button" class="mini" title="Swap Origin and Destination">⇅ Swap</button>
+            </label>
+            <div class="place-row">
+              <span class="pin-tag a">A</span>
+              <div class="place-input-wrap">
+                <input id="originInput" type="text" placeholder="Search address, city, or lat,lon…" autocomplete="off" />
+                <div id="originAc" class="ac-list hidden"></div>
+              </div>
+              <button id="pickOrigBtn" type="button" class="pick-btn" title="Click on map to place Origin A">📍</button>
+            </div>
           </div>
 
           <div class="field full route-only">
             <label>
-              <span>Intermediate Stops (0m = Pass-Through Via)</span>
-              <button id="addStopBtn" type="button" style="padding:2px 8px;font-size:11px;">+ Add Stop</button>
+              <span>Destination</span>
+              <button id="addStopBtn" type="button" class="mini">+ Add Stop</button>
             </label>
-            <div id="stopsList" style="display:flex;flex-direction:column;gap:5px;"></div>
+            <div class="place-row">
+              <span class="pin-tag b">B</span>
+              <div class="place-input-wrap">
+                <input id="destInput" type="text" placeholder="Search address, city, or lat,lon…" autocomplete="off" />
+                <div id="destAc" class="ac-list hidden"></div>
+              </div>
+              <button id="pickDestBtn" type="button" class="pick-btn" title="Click on map to place Destination B">📍</button>
+            </div>
+          </div>
+
+          <div id="stopsWrapField" class="field full route-only hidden">
+            <label><span>Intermediate Stops (0m = Pass-Through Via)</span></label>
+            <div id="stopsList" style="display:flex;flex-direction:column;gap:6px;"></div>
+          </div>
+
+          <div class="field full route-only">
+            <div id="mapHintBar" class="map-hint-bar">Tip: Click anywhere on the map to set A / Stop / B, or drag pins directly.</div>
           </div>
 
           <div class="field full route-only">
@@ -502,6 +647,13 @@
             </select>
           </div>
 
+          <div class="field full route-only">
+            <label class="check-row" title="For custom trips under 55 km outside cached Detroit, download a local OSMnx street graph for exact traffic lights &amp; stop signs (~15s first run, cached after)">
+              <input id="highDetailOsmnx" type="checkbox" />
+              High-detail local OSMnx street graph (&lt; 55 km custom trips)
+            </label>
+          </div>
+
           <!-- Road-trip station snapping controls -->
           <div class="field rt-only hidden">
             <label>Stop Mode</label>
@@ -521,7 +673,7 @@
           </div>
           <div class="field rt-only hidden">
             <label>Max Daily Drive (hrs)</label>
-            <input id="maxDriveHrsInput" type="number" min="0" max="16" step="0.5" placeholder="Auto (9.5 cross-US)" />
+            <input id="maxDriveHrsInput" type="number" min="0" max="16" step="0.5" placeholder="Auto (9.5 long trips)" />
           </div>
           <div class="field rt-only hidden">
             <label>Seed</label>
@@ -558,8 +710,8 @@
       </div>
 
       <div class="box" style="font-size:12px;color:var(--muted);">
-        <div style="font-weight:700;color:var(--fg);margin-bottom:4px;">Run Locally for Full OSMnx + USGS 3DEP + Overpass</div>
-        Run <code style="color:var(--accent)">drivecycle-gen ui</code> locally to unlock live routing, OSM Overpass station queries, and 20 Hz <code>.npz</code> / <code>.mat</code> exports. Basemap tiles powered by OpenFreeMap (OSM data, ODbL) via MapLibre GL JS (BSD-3-Clause).
+        <div style="font-weight:700;color:var(--fg);margin-bottom:4px;">Hybrid Map Routing (Option B)</div>
+        Search any address or click/drag pins anywhere on Earth. Cached local OSMnx graphs power Metro Detroit &amp; curated corridors; anywhere else routes instantly via cached OSRM + DEM elevation (with optional on-demand OSMnx street graphs under 55 km).
       </div>
     </aside>
 
@@ -571,9 +723,9 @@
       <!-- Route + Telemetry Panel (Trip & Road-Trip modes) -->
       <div id="routePanel" class="box" style="display:flex;flex-direction:column;gap:9px;">
         <!-- Interactive MapLibre Map (+ offline canvas fallback) -->
-        <div class="canvas-wrap" style="height:340px;">
+        <div class="canvas-wrap" style="height:360px;">
           <div id="mapGl"></div>
-          <canvas id="mapCanvas" class="hidden" style="height:340px;"></canvas>
+          <canvas id="mapCanvas" class="hidden" style="height:360px;"></canvas>
           <div id="mapBadge" class="overlay-tl">Loading…</div>
           <div class="overlay-tr">
             <button id="fitMapBtn" type="button" class="mini" style="background:var(--halo);" title="Re-center and fit full route">Fit Route</button>
@@ -683,6 +835,7 @@ let appConfig = null;
 let demoBundle = null;
 let activeMode = 'trip';
 let activePresetId = null;
+let preferredRegion = 'colorado_i70_corridor';
 let basePayload = null;
 let currentPayload = null;
 let currentFleet = null;
@@ -691,14 +844,23 @@ let playing = false;
 let rafId = null;
 let lastTs = 0;
 
+// Free-map waypoint state (works anywhere on Earth)
+// Each point: { lat, lon, name, anchor_id? }
+let originPt = { lat: 39.7392, lon: -104.9903, name: 'Denver, CO' };
+let destPt = { lat: 39.6303, lon: -106.0715, name: 'Silverthorne, CO' };
+// Each stop: { lat, lon, name, anchor_id?, dwell_min, mode }
+let customStops = [];
+let pinsDirty = false;
+let pickingTarget = null; // null | 'origin' | 'dest' | { stopIdx }
+
 // Units state
-let unitSystem = 'imperial'; // 'imperial' | 'si'
-let speedUnitOverride = 'auto'; // 'auto' | 'mph' | 'kph'
+let unitSystem = 'imperial';
+let speedUnitOverride = 'auto';
 
 // Synchronized plot state
-let xAxisMode = 'dist'; // 'dist' | 'time'
-let secPlotMode = 'range'; // 'range' | 'power'
-let zoomMinF = 0.0; // normalized [0..1] window on active X-axis
+let xAxisMode = 'dist';
+let secPlotMode = 'range';
+let zoomMinF = 0.0;
 let zoomMaxF = 1.0;
 
 // Drag-to-zoom state
@@ -712,6 +874,8 @@ let mapGl = null;
 let mapGlReady = false;
 let mapUseFallback = false;
 let mapPopup = null;
+let ctxPopup = null;
+let draggableMarkers = [];
 
 const $ = (id) => document.getElementById(id);
 
@@ -744,23 +908,356 @@ function fmtTimeVal(sec, totalSec) {
 
 function setStatus(msg) { $('statusMsg').textContent = msg; }
 
+function findAnchorById(aid, regHint = null) {
+  if (!appConfig || !aid) return null;
+  if (regHint && appConfig.regions[regHint]) {
+    const f = appConfig.regions[regHint].anchors.find(a => a.id === aid);
+    if (f) return f;
+  }
+  for (const r of Object.values(appConfig.regions)) {
+    const f = r.anchors.find(a => a.id === aid);
+    if (f) return f;
+  }
+  return null;
+}
+
+function ptSpecToken(pt) {
+  if (!pt) return '';
+  if (pt.anchor_id) return pt.anchor_id;
+  return `${Number(pt.lat).toFixed(5)},${Number(pt.lon).toFixed(5)}`;
+}
+
 function syncModeUI() {
   document.querySelectorAll('.tab').forEach(b => b.classList.toggle('active', b.dataset.mode === activeMode));
   document.querySelectorAll('.route-only').forEach(el => el.classList.toggle('hidden', activeMode === 'fleet'));
   document.querySelectorAll('.rt-only').forEach(el => el.classList.toggle('hidden', activeMode !== 'road-trip'));
   document.querySelectorAll('.fleet-only').forEach(el => el.classList.toggle('hidden', activeMode !== 'fleet'));
+  $('stopsWrapField').classList.toggle('hidden', activeMode === 'fleet' || customStops.length === 0);
   $('routePanel').classList.toggle('hidden', activeMode === 'fleet');
   $('fleetPanel').classList.toggle('hidden', activeMode !== 'fleet');
   if (activeMode === 'fleet') $('stopsBox').classList.add('hidden');
   else if (mapGl) setTimeout(() => mapGl.resize(), 40);
 }
 
-// ---------- MapLibre GL JS + OpenFreeMap Engine ----------
+// ---------- Geocoding & Reverse Geocoding ----------
+async function fetchGeocode(query) {
+  const q = query.trim();
+  if (q.length < 2) return [];
+  const c = (mapGl && mapGlReady) ? mapGl.getCenter() : null;
+  if (isLive) {
+    try {
+      const qs = new URLSearchParams({ q, limit: '6' });
+      if (c) { qs.set('lat', c.lat.toFixed(3)); qs.set('lon', c.lng.toFixed(3)); }
+      const r = await fetch('/api/geocode?' + qs.toString());
+      if (r.ok) {
+        const d = await r.json();
+        return d.results || [];
+      }
+    } catch (_) {}
+  }
+  // Static GitHub Pages fallback: direct Photon + local anchor matching
+  const out = [];
+  try {
+    const qs = new URLSearchParams({ q, limit: '5', lang: 'en' });
+    if (c) { qs.set('lat', c.lat.toFixed(3)); qs.set('lon', c.lng.toFixed(3)); }
+    const r = await fetch('https://photon.komoot.io/api?' + qs.toString());
+    if (r.ok) {
+      const d = await r.json();
+      for (const f of (d.features || [])) {
+        const [lon, lat] = f.geometry.coordinates;
+        const pr = f.properties || {};
+        const primary = pr.name || [pr.housenumber, pr.street].filter(Boolean).join(' ') || pr.city || `${lat.toFixed(4)}, ${lon.toFixed(4)}`;
+        const lbl = [primary, pr.city !== primary ? pr.city : '', pr.state].filter(Boolean).join(', ');
+        out.push({ label: lbl, short_name: primary + (pr.city && pr.city !== primary ? `, ${pr.city}` : ''), lat, lon, source: 'photon' });
+      }
+    }
+  } catch (_) {}
+  if (!out.length && appConfig) {
+    const ql = q.toLowerCase();
+    for (const r of Object.values(appConfig.regions)) {
+      for (const a of r.anchors) {
+        if (a.name.toLowerCase().includes(ql) || a.id.includes(ql)) {
+          out.push({ label: a.name, short_name: a.name.split('(')[0].trim(), lat: a.lat, lon: a.lon, anchor_id: a.id, source: 'anchor' });
+        }
+      }
+    }
+  }
+  return out.slice(0, 6);
+}
+
+async function fetchReverse(lat, lon) {
+  const fallback = { label: `${lat.toFixed(4)}, ${lon.toFixed(4)}`, short_name: `${lat.toFixed(4)}, ${lon.toFixed(4)}`, lat, lon };
+  if (isLive) {
+    try {
+      const r = await fetch(`/api/reverse?lat=${lat.toFixed(5)}&lon=${lon.toFixed(5)}`);
+      if (r.ok) {
+        const d = await r.json();
+        if (d.place) return d.place;
+      }
+    } catch (_) {}
+  }
+  try {
+    const r = await fetch(`https://photon.komoot.io/reverse?lat=${lat.toFixed(4)}&lon=${lon.toFixed(4)}&lang=en`);
+    if (r.ok) {
+      const d = await r.json();
+      const f = (d.features || [])[0];
+      if (f) {
+        const pr = f.properties || {};
+        const primary = pr.name || [pr.housenumber, pr.street].filter(Boolean).join(' ') || pr.city || fallback.label;
+        const short = [primary, pr.city && pr.city !== primary ? pr.city : pr.state].filter(Boolean).join(', ');
+        return { label: short || primary, short_name: short || primary, lat, lon };
+      }
+    }
+  } catch (_) {}
+  return fallback;
+}
+
+function attachAutocomplete(inputEl, listEl, onSelect) {
+  let timer = null;
+  let lastReqId = 0;
+
+  const close = () => { listEl.classList.add('hidden'); listEl.innerHTML = ''; };
+
+  inputEl.addEventListener('input', () => {
+    clearTimeout(timer);
+    const q = inputEl.value.trim();
+    if (q.length < 2) { close(); return; }
+    timer = setTimeout(async () => {
+      const myId = ++lastReqId;
+      const items = await fetchGeocode(q);
+      if (myId !== lastReqId) return;
+      if (!items.length) { close(); return; }
+      listEl.innerHTML = '';
+      for (const it of items) {
+        const div = document.createElement('div');
+        div.className = 'ac-item';
+        div.innerHTML = `<span class="ac-main">${it.short_name || it.label}</span><span class="ac-sub">${it.label} · (${Number(it.lat).toFixed(4)}, ${Number(it.lon).toFixed(4)})</span>`;
+        div.addEventListener('pointerdown', (ev) => {
+          ev.preventDefault();
+          close();
+          onSelect({
+            lat: Number(it.lat),
+            lon: Number(it.lon),
+            name: it.short_name || it.label,
+            anchor_id: it.anchor_id || undefined,
+          });
+        });
+        listEl.appendChild(div);
+      }
+      listEl.classList.remove('hidden');
+    }, 240);
+  });
+
+  inputEl.addEventListener('keydown', async (ev) => {
+    if (ev.key === 'Enter') {
+      ev.preventDefault();
+      const first = listEl.querySelector('.ac-item');
+      if (first && !listEl.classList.contains('hidden')) {
+        first.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true }));
+      } else if (inputEl.value.trim().length >= 2) {
+        const items = await fetchGeocode(inputEl.value.trim());
+        close();
+        if (items.length) {
+          const it = items[0];
+          onSelect({ lat: Number(it.lat), lon: Number(it.lon), name: it.short_name || it.label, anchor_id: it.anchor_id || undefined });
+        }
+      }
+    } else if (ev.key === 'Escape') {
+      close();
+    }
+  });
+
+  inputEl.addEventListener('blur', () => setTimeout(close, 160));
+}
+
+// ---------- Pick-on-Map Mode & Pin Synchronization ----------
+function setPickingTarget(target) {
+  pickingTarget = target;
+  $('pickOrigBtn').classList.toggle('picking', target === 'origin');
+  $('pickDestBtn').classList.toggle('picking', target === 'dest');
+  document.querySelectorAll('.stop-pick-btn').forEach((b, i) => {
+    b.classList.toggle('picking', target && typeof target === 'object' && target.stopIdx === i);
+  });
+  $('mapGl').classList.toggle('pick-cursor', target !== null);
+  const bar = $('mapHintBar');
+  if (target === 'origin') {
+    bar.textContent = 'Click anywhere on the map to place Origin (A)… (Esc to cancel)';
+    bar.classList.add('picking');
+  } else if (target === 'dest') {
+    bar.textContent = 'Click anywhere on the map to place Destination (B)… (Esc to cancel)';
+    bar.classList.add('picking');
+  } else if (target && typeof target === 'object') {
+    bar.textContent = `Click anywhere on the map to place Stop #${target.stopIdx + 1}… (Esc to cancel)`;
+    bar.classList.add('picking');
+  } else {
+    bar.textContent = 'Tip: Click anywhere on the map to set A / Stop / B, or drag pins directly.';
+    bar.classList.remove('picking');
+  }
+}
+
+function syncWaypointInputs() {
+  $('originInput').value = originPt ? originPt.name : '';
+  $('destInput').value = destPt ? destPt.name : '';
+  renderStopRows();
+  $('cliCode').textContent = buildCliCommand();
+}
+
+function markPinsChanged(msg, panToPt = null) {
+  pinsDirty = true;
+  activePresetId = null;
+  highlightPills();
+  syncWaypointInputs();
+  refreshDraggableMarkers();
+  updatePreviewLine();
+  if (panToPt && mapGl && mapGlReady && !mapUseFallback) {
+    // If new point is outside current map viewport, ease gently to fit all pins
+    const b = mapGl.getBounds();
+    if (!b.contains([panToPt.lon, panToPt.lat])) {
+      fitPinsBounds();
+    }
+  }
+  setStatus(msg || 'Route pins updated. Click Run Simulation to route & synthesize drive cycle.');
+}
+
+async function assignMapPin(target, lat, lon, knownName = null) {
+  const placeholder = knownName || `${lat.toFixed(4)}, ${lon.toFixed(4)}`;
+  const ptObj = { lat: Number(lat.toFixed(5)), lon: Number(lon.toFixed(5)), name: placeholder };
+  if (target === 'origin') {
+    originPt = ptObj;
+  } else if (target === 'dest') {
+    destPt = ptObj;
+  } else if (target === 'add_stop') {
+    customStops.push({ ...ptObj, dwell_min: activeMode === 'trip' ? 5 : 20, mode: activeMode === 'trip' ? 'park' : 'auto' });
+  } else if (target && typeof target === 'object' && customStops[target.stopIdx]) {
+    customStops[target.stopIdx] = { ...customStops[target.stopIdx], ...ptObj, anchor_id: undefined };
+  }
+  setPickingTarget(null);
+  markPinsChanged(`Pin placed (${placeholder}). Click Run Simulation to route.`);
+
+  if (!knownName) {
+    const rev = await fetchReverse(lat, lon);
+    const label = rev.short_name || rev.label;
+    if (target === 'origin' && originPt.lat === ptObj.lat && originPt.lon === ptObj.lon) {
+      originPt.name = label;
+    } else if (target === 'dest' && destPt.lat === ptObj.lat && destPt.lon === ptObj.lon) {
+      destPt.name = label;
+    } else if (target === 'add_stop') {
+      const st = customStops.find(s => s.lat === ptObj.lat && s.lon === ptObj.lon);
+      if (st) st.name = label;
+    } else if (target && typeof target === 'object' && customStops[target.stopIdx]) {
+      customStops[target.stopIdx].name = label;
+    }
+    syncWaypointInputs();
+    setStatus(`Pin set to ${label}. Click Run Simulation to route.`);
+  }
+}
+
+// ---------- MapLibre GL JS + OpenFreeMap + Draggable Markers ----------
 function activateCanvasFallback() {
   mapUseFallback = true;
   $('mapGl').classList.add('hidden');
   $('mapCanvas').classList.remove('hidden');
   drawMapFallback();
+}
+
+function makePinElement(label, cls) {
+  const el = document.createElement('div');
+  el.className = `dc-pin ${cls}`;
+  el.innerHTML = `<span>${label}</span>`;
+  return el;
+}
+
+function refreshDraggableMarkers() {
+  for (const m of draggableMarkers) m.remove();
+  draggableMarkers = [];
+  if (!mapGl || mapUseFallback) return;
+
+  const addDragMarker = (pt, label, cls, onDrop) => {
+    if (!pt || !isFinite(pt.lat) || !isFinite(pt.lon)) return;
+    const el = makePinElement(label, cls);
+    el.title = `${pt.name} (drag to move)`;
+    const mk = new maplibregl.Marker({ element: el, draggable: true, anchor: 'bottom' })
+      .setLngLat([pt.lon, pt.lat])
+      .addTo(mapGl);
+    mk.on('dragend', async () => {
+      const ll = mk.getLngLat();
+      await onDrop(ll.lat, ll.lng);
+    });
+    draggableMarkers.push(mk);
+  };
+
+  addDragMarker(originPt, 'A', 'pin-a', (lat, lon) => assignMapPin('origin', lat, lon));
+  customStops.forEach((st, idx) => {
+    addDragMarker(st, String(idx + 1), 'pin-s', (lat, lon) => assignMapPin({ stopIdx: idx }, lat, lon));
+  });
+  addDragMarker(destPt, 'B', 'pin-b', (lat, lon) => assignMapPin('dest', lat, lon));
+}
+
+function updatePreviewLine() {
+  if (!mapGl || !mapGlReady || mapUseFallback) return;
+  const src = mapGl.getSource('preview-src');
+  if (!src) return;
+  if (!pinsDirty || !originPt || !destPt) {
+    src.setData({ type: 'FeatureCollection', features: [] });
+    return;
+  }
+  const coords = [
+    [originPt.lon, originPt.lat],
+    ...customStops.map(s => [s.lon, s.lat]),
+    [destPt.lon, destPt.lat],
+  ];
+  src.setData({
+    type: 'FeatureCollection',
+    features: [{
+      type: 'Feature',
+      properties: {},
+      geometry: { type: 'LineString', coordinates: coords },
+    }],
+  });
+}
+
+function fitPinsBounds() {
+  if (!mapGl || !mapGlReady || mapUseFallback) return;
+  const pts = [originPt, ...customStops, destPt].filter(p => p && isFinite(p.lat) && isFinite(p.lon));
+  if (pts.length < 2) return;
+  let minLat = 90, maxLat = -90, minLon = 180, maxLon = -180;
+  for (const p of pts) {
+    minLat = Math.min(minLat, p.lat); maxLat = Math.max(maxLat, p.lat);
+    minLon = Math.min(minLon, p.lon); maxLon = Math.max(maxLon, p.lon);
+  }
+  if (maxLat - minLat < 0.004 && maxLon - minLon < 0.004) {
+    mapGl.flyTo({ center: [pts[0].lon, pts[0].lat], zoom: 12, duration: 400 });
+  } else {
+    mapGl.fitBounds([[minLon, minLat], [maxLon, maxLat]], { padding: 54, maxZoom: 13.5, duration: 450 });
+  }
+}
+
+function showMapContextMenu(lat, lon) {
+  if (!mapGl || !mapGlReady) return;
+  if (ctxPopup) ctxPopup.remove();
+  const wrap = document.createElement('div');
+  wrap.innerHTML = `<div style="font-weight:700;margin-bottom:2px;">Map Location</div><div style="font-size:11px;color:var(--muted);">${lat.toFixed(4)}, ${lon.toFixed(4)}</div>`;
+  const row = document.createElement('div');
+  row.className = 'ctx-menu-actions';
+
+  const mkBtn = (text, color, handler) => {
+    const b = document.createElement('button');
+    b.type = 'button';
+    b.textContent = text;
+    b.style.borderColor = color;
+    b.addEventListener('click', () => { ctxPopup.remove(); handler(); });
+    return b;
+  };
+  row.append(
+    mkBtn('Set Start (A)', '#22c55e', () => assignMapPin('origin', lat, lon)),
+    mkBtn('+ Add Stop', '#818cf8', () => assignMapPin('add_stop', lat, lon)),
+    mkBtn('Set Dest (B)', '#ef4444', () => assignMapPin('dest', lat, lon)),
+  );
+  wrap.appendChild(row);
+  ctxPopup = new maplibregl.Popup({ closeButton: true, offset: 8 })
+    .setLngLat([lon, lat])
+    .setDOMContent(wrap)
+    .addTo(mapGl);
 }
 
 function initMapGl() {
@@ -781,15 +1278,33 @@ function initMapGl() {
     mapPopup = new maplibregl.Popup({ closeButton: false, closeOnClick: false, offset: 12 });
 
     mapGl.on('error', (e) => {
-      // Only fall back to canvas if initial style fails completely (e.g., offline)
-      if (!mapGlReady && e && e.error && !mapUseFallback) {
-        activateCanvasFallback();
-      }
+      if (!mapGlReady && e && e.error && !mapUseFallback) activateCanvasFallback();
     });
     mapGl.on('style.load', () => {
       mapGlReady = true;
       ensureMapLayers();
       if (currentPayload) updateMapGlData(currentPayload, true);
+      refreshDraggableMarkers();
+      updatePreviewLine();
+    });
+
+    mapGl.on('click', (e) => {
+      if (activeMode === 'fleet') return;
+      const { lat, lng } = e.lngLat;
+      if (pickingTarget !== null) {
+        assignMapPin(pickingTarget, lat, lng);
+        return;
+      }
+      // Don't open context menu if user clicked directly on a charging/fuel station pin
+      const hits = mapGl.getLayer('stops-circle') ? mapGl.queryRenderedFeatures(e.point, { layers: ['stops-circle'] }) : [];
+      if (hits && hits.length) return;
+      showMapContextMenu(lat, lng);
+    });
+
+    mapGl.on('contextmenu', (e) => {
+      if (activeMode === 'fleet') return;
+      e.preventDefault();
+      showMapContextMenu(e.lngLat.lat, e.lngLat.lng);
     });
   } catch (_) {
     activateCanvasFallback();
@@ -799,6 +1314,21 @@ function initMapGl() {
 function ensureMapLayers() {
   if (!mapGl || !mapGlReady) return;
   const emptyFC = { type: 'FeatureCollection', features: [] };
+
+  if (!mapGl.getSource('preview-src')) {
+    mapGl.addSource('preview-src', { type: 'geojson', data: emptyFC });
+    mapGl.addLayer({
+      id: 'preview-line',
+      type: 'line',
+      source: 'preview-src',
+      paint: {
+        'line-color': '#38bdf8',
+        'line-width': 3,
+        'line-dasharray': [2.5, 2.5],
+        'line-opacity': 0.85,
+      },
+    });
+  }
 
   if (!mapGl.getSource('route-src')) {
     mapGl.addSource('route-src', { type: 'geojson', data: emptyFC });
@@ -832,29 +1362,19 @@ function ensureMapLayers() {
       id: 'stops-halo',
       type: 'circle',
       source: 'stops-src',
-      paint: {
-        'circle-radius': ['case', ['==', ['get', 'kind'], 'endpoint'], 9.5, 8.5],
-        'circle-color': ['get', 'color'],
-        'circle-opacity': 0.28,
-      },
+      paint: { 'circle-radius': 8.5, 'circle-color': ['get', 'color'], 'circle-opacity': 0.28 },
     });
     mapGl.addLayer({
       id: 'stops-circle',
       type: 'circle',
       source: 'stops-src',
-      paint: {
-        'circle-radius': ['case', ['==', ['get', 'kind'], 'endpoint'], 6.2, 5.4],
-        'circle-color': ['get', 'color'],
-        'circle-stroke-width': 2,
-        'circle-stroke-color': '#ffffff',
-      },
+      paint: { 'circle-radius': 5.4, 'circle-color': ['get', 'color'], 'circle-stroke-width': 2, 'circle-stroke-color': '#ffffff' },
     });
     mapGl.on('mouseenter', 'stops-circle', (e) => {
-      mapGl.getCanvas().style.cursor = 'pointer';
+      if (pickingTarget === null) mapGl.getCanvas().style.cursor = 'pointer';
       if (!e.features || !e.features.length) return;
       const f = e.features[0];
-      const coords = f.geometry.coordinates.slice();
-      mapPopup.setLngLat(coords).setHTML(f.properties.html).addTo(mapGl);
+      mapPopup.setLngLat(f.geometry.coordinates.slice()).setHTML(f.properties.html).addTo(mapGl);
     });
     mapGl.on('mouseleave', 'stops-circle', () => {
       mapGl.getCanvas().style.cursor = '';
@@ -868,22 +1388,13 @@ function ensureMapLayers() {
       id: 'vehicle-glow',
       type: 'circle',
       source: 'vehicle-src',
-      paint: {
-        'circle-radius': 13,
-        'circle-color': '#38bdf8',
-        'circle-opacity': 0.30,
-      },
+      paint: { 'circle-radius': 13, 'circle-color': '#38bdf8', 'circle-opacity': 0.30 },
     });
     mapGl.addLayer({
       id: 'vehicle-dot',
       type: 'circle',
       source: 'vehicle-src',
-      paint: {
-        'circle-radius': 6,
-        'circle-color': '#0284c7',
-        'circle-stroke-width': 2.5,
-        'circle-stroke-color': '#ffffff',
-      },
+      paint: { 'circle-radius': 6, 'circle-color': '#0284c7', 'circle-stroke-width': 2.5, 'circle-stroke-color': '#ffffff' },
     });
   }
 }
@@ -910,29 +1421,6 @@ function buildMapGeoJSON(payload) {
   }
 
   const stopFeatures = [];
-  const p = payload.prof;
-  if (p && p.lat && p.lat.length >= 2) {
-    stopFeatures.push({
-      type: 'Feature',
-      properties: {
-        kind: 'endpoint',
-        color: '#22c55e',
-        html: `<strong>Start</strong><br/>${payload.title.split('→')[0].trim()}`,
-      },
-      geometry: { type: 'Point', coordinates: [p.lon[0], p.lat[0]] },
-    });
-    const last = p.lat.length - 1;
-    stopFeatures.push({
-      type: 'Feature',
-      properties: {
-        kind: 'endpoint',
-        color: '#ef4444',
-        html: `<strong>Destination</strong><br/>${(payload.title.split('→')[1] || payload.title).trim()}<br/>Total: ${fmtDist(payload.summary.distance_km)}`,
-      },
-      geometry: { type: 'Point', coordinates: [p.lon[last], p.lat[last]] },
-    });
-  }
-
   for (const st of (payload.stops || [])) {
     const col = st.stop_type === 'hotel' ? '#818cf8' : (st.plugged_in ? '#22d3ee' : (st.refueled ? '#f59e0b' : '#c084fc'));
     const kwStr = st.plugged_in && st.charger_kw > 0 ? ` · ${Math.round(st.charger_kw)} kW` : '';
@@ -957,9 +1445,11 @@ function updateMapGlData(payload, fitBounds = false) {
   const { routeFC, stopsFC, bounds } = buildMapGeoJSON(payload);
   mapGl.getSource('route-src').setData(routeFC);
   mapGl.getSource('stops-src').setData(stopsFC);
+  updatePreviewLine();
+  refreshDraggableMarkers();
   updateMapVehicleMarker();
   if (fitBounds && bounds) {
-    mapGl.fitBounds(bounds, { padding: 48, maxZoom: 13.5, duration: 450 });
+    mapGl.fitBounds(bounds, { padding: 52, maxZoom: 13.5, duration: 450 });
   }
 }
 
@@ -982,7 +1472,7 @@ function updateMapVehicleMarker() {
   });
 }
 
-// ---------- Regions / Anchors / Stops / Presets ----------
+// ---------- Regions (Fleet) / Stops / Presets ----------
 function populateRegions() {
   const regSel = $('regionSel');
   regSel.innerHTML = '';
@@ -992,44 +1482,60 @@ function populateRegions() {
     opt.textContent = r.display_name;
     regSel.appendChild(opt);
   }
-  populateAnchors();
 }
 
-function populateAnchors(origVal, destVal) {
-  const reg = appConfig.regions[$('regionSel').value];
-  if (!reg) return;
-  const oSel = $('originSel'), dSel = $('destSel');
-  oSel.innerHTML = ''; dSel.innerHTML = '';
-  for (const a of reg.anchors) {
-    const o1 = document.createElement('option'); o1.value = a.id; o1.textContent = a.name; oSel.appendChild(o1);
-    const o2 = document.createElement('option'); o2.value = a.id; o2.textContent = a.name; dSel.appendChild(o2);
-  }
-  if (origVal && reg.anchors.some(a => a.id === origVal)) oSel.value = origVal;
-  if (destVal && reg.anchors.some(a => a.id === destVal)) dSel.value = destVal;
-  else if (reg.anchors.length > 1) dSel.selectedIndex = Math.min(1, reg.anchors.length - 1);
-  renderStopRows();
-}
-
-let customStops = [];
 function renderStopRows() {
   const wrap = $('stopsList');
-  if (!wrap || !appConfig) return;
-  const reg = appConfig.regions[$('regionSel').value];
-  const anchors = reg ? reg.anchors : [];
+  $('stopsWrapField').classList.toggle('hidden', activeMode === 'fleet' || customStops.length === 0);
+  if (!wrap) return;
   wrap.innerHTML = '';
   customStops.forEach((st, idx) => {
-    const row = document.createElement('div');
-    row.style.cssText = 'display:grid;grid-template-columns:1fr 56px 86px 26px;gap:4px;align-items:center;';
-    const locSel = document.createElement('select');
-    for (const a of anchors) {
-      const o = document.createElement('option');
-      o.value = a.id; o.textContent = a.name.split('(')[0].trim();
-      locSel.appendChild(o);
-    }
-    if (st.location && anchors.some(a => a.id === st.location)) locSel.value = st.location;
-    else if (anchors.length) st.location = locSel.value;
-    locSel.addEventListener('change', () => { st.location = locSel.value; $('cliCode').textContent = buildCliCommand(); });
+    const block = document.createElement('div');
+    block.style.cssText = 'display:flex;flex-direction:column;gap:4px;padding:6px;border:1px solid var(--border);border-radius:7px;background:var(--card);';
 
+    const top = document.createElement('div');
+    top.className = 'place-row';
+    const tag = document.createElement('span');
+    tag.className = 'pin-tag s';
+    tag.textContent = String(idx + 1);
+
+    const iw = document.createElement('div');
+    iw.className = 'place-input-wrap';
+    const inp = document.createElement('input');
+    inp.type = 'text';
+    inp.value = st.name || `${st.lat.toFixed(4)}, ${st.lon.toFixed(4)}`;
+    inp.placeholder = 'Search stop place or address…';
+    inp.autocomplete = 'off';
+    const ac = document.createElement('div');
+    ac.className = 'ac-list hidden';
+    iw.append(inp, ac);
+    attachAutocomplete(inp, ac, (sel) => {
+      customStops[idx] = { ...customStops[idx], ...sel };
+      markPinsChanged(`Stop #${idx + 1} set to ${sel.name}. Click Run Simulation to route.`, sel);
+    });
+
+    const pickB = document.createElement('button');
+    pickB.type = 'button';
+    pickB.className = 'pick-btn stop-pick-btn';
+    pickB.textContent = '📍';
+    pickB.title = `Click map to place Stop #${idx + 1}`;
+    pickB.addEventListener('click', () => {
+      const same = pickingTarget && typeof pickingTarget === 'object' && pickingTarget.stopIdx === idx;
+      setPickingTarget(same ? null : { stopIdx: idx });
+    });
+
+    const delBtn = document.createElement('button');
+    delBtn.type = 'button'; delBtn.textContent = '×'; delBtn.style.cssText = 'padding:4px 7px;font-size:12px;';
+    delBtn.addEventListener('click', () => {
+      customStops.splice(idx, 1);
+      setPickingTarget(null);
+      markPinsChanged('Stop removed. Click Run Simulation to route.');
+    });
+
+    top.append(tag, iw, pickB, delBtn);
+
+    const bot = document.createElement('div');
+    bot.style.cssText = 'display:grid;grid-template-columns:1fr 1fr;gap:5px;';
     const dwIn = document.createElement('input');
     dwIn.type = 'number'; dwIn.min = '0'; dwIn.max = '960'; dwIn.step = '5';
     dwIn.value = String(st.dwell_min ?? 10); dwIn.title = 'Dwell minutes (0 = pass-through via)';
@@ -1047,14 +1553,21 @@ function renderStopRows() {
       $('cliCode').textContent = buildCliCommand();
     });
 
-    const delBtn = document.createElement('button');
-    delBtn.type = 'button'; delBtn.textContent = '×'; delBtn.style.cssText = 'padding:4px;font-size:12px;';
-    delBtn.addEventListener('click', () => { customStops.splice(idx, 1); renderStopRows(); $('cliCode').textContent = buildCliCommand(); });
-
-    row.append(locSel, dwIn, mSel, delBtn);
-    wrap.appendChild(row);
+    bot.append(dwIn, mSel);
+    block.append(top, bot);
+    wrap.appendChild(block);
   });
 }
+
+const PRESET_SHORT_LABELS = {
+  ike_unladen: 'Ike Gauntlet (Unladen)',
+  ike_summer_tow: 'Ike Gauntlet (Heat Tow)',
+  ike_snow: 'Ike Gauntlet (Snow Tow)',
+  denver_vail_stations: 'Denver → Vail',
+  detroit_chicago_stations: 'Detroit → Chicago',
+  detroit_la_cross_country: 'Detroit → Denver → LA',
+  detroit_rush: 'Detroit Rush Hour',
+};
 
 function buildPresetPills() {
   const strip = $('presetStrip');
@@ -1065,10 +1578,7 @@ function buildPresetPills() {
     btn.type = 'button';
     btn.className = 'pill';
     btn.dataset.pid = pr.preset_id;
-    let lbl = pr.title.split('·')[0].trim();
-    if (pr.preset_id === 'ike_summer') lbl = 'Ike Gauntlet (Summer)';
-    else if (pr.preset_id === 'ike_snow') lbl = 'Ike Gauntlet (Snow)';
-    btn.textContent = lbl;
+    btn.textContent = PRESET_SHORT_LABELS[pr.preset_id] || pr.title.split('·')[0].trim();
     btn.addEventListener('click', () => loadPreset(pr.preset_id));
     strip.appendChild(btn);
   }
@@ -1092,7 +1602,6 @@ function highlightPills() {
 }
 
 function ensureProfileRangeFields(payload) {
-  // Backfill ev_range_mi / fuel_range_mi / energy_pct / plugged_in if older preset JSON lacks them
   const p = payload.prof;
   const s = payload.summary || {};
   const n = p.dist_km.length;
@@ -1123,11 +1632,36 @@ function loadPreset(pid) {
   activePresetId = pid;
   const pa = pr.params || {};
   activeMode = pa.mode || 'trip';
+  preferredRegion = pa.region || pr.region || 'us_cross_country';
+  if ($('regionSel').querySelector(`option[value="${preferredRegion}"]`)) {
+    $('regionSel').value = preferredRegion;
+  }
+
+  // Hydrate Origin, Destination, and Stops into free-map waypoint objects
+  const p = pr.prof;
+  const oa = findAnchorById(pa.origin, preferredRegion);
+  const da = findAnchorById(pa.destination, preferredRegion);
+  originPt = oa
+    ? { lat: oa.lat, lon: oa.lon, name: oa.name.split('(')[0].trim(), anchor_id: oa.id }
+    : { lat: p.lat[0], lon: p.lon[0], name: pr.title.split('→')[0].trim() };
+  destPt = da
+    ? { lat: da.lat, lon: da.lon, name: da.name.split('(')[0].trim(), anchor_id: da.id }
+    : { lat: p.lat[p.lat.length - 1], lon: p.lon[p.lon.length - 1], name: (pr.title.split('→')[1] || pr.title).trim() };
+
+  customStops = (pa.stops || []).map(s => {
+    const locId = typeof s === 'string' ? s : s.location;
+    const anc = findAnchorById(locId, preferredRegion);
+    const dwell = typeof s === 'object' && s.dwell_min !== undefined ? s.dwell_min : (pa.stop_min || 15);
+    const mode = typeof s === 'object' && s.mode ? s.mode : 'auto';
+    if (anc) return { lat: anc.lat, lon: anc.lon, name: anc.name.split('(')[0].trim(), anchor_id: anc.id, dwell_min: dwell, mode };
+    return { lat: 0.5 * (originPt.lat + destPt.lat), lon: 0.5 * (originPt.lon + destPt.lon), name: String(locId), dwell_min: dwell, mode };
+  });
+  pinsDirty = false;
+  setPickingTarget(null);
   syncModeUI();
   highlightPills();
-  $('regionSel').value = pa.region || pr.region;
-  customStops = (pa.stops || []).map(s => typeof s === 'string' ? { location: s, dwell_min: pa.stop_min || 15, mode: 'auto' } : structuredClone(s));
-  populateAnchors(pa.origin, pa.destination);
+  syncWaypointInputs();
+
   if (pa.datetime) $('dtInput').value = pa.datetime;
   if (pa.style) $('styleSel').value = pa.style;
   if (pa.condition) $('condSel').value = pa.condition;
@@ -1150,7 +1684,7 @@ function loadPreset(pid) {
   ptIdx = 0;
   resetZoom(false);
   renderRoutePayload(currentPayload, true);
-  setStatus(isLive ? 'Loaded preset. Adjust any settings and click Run Simulation for live Python routing.' : 'Loaded real OSM/DEM preset. Tweak style, friction, heat, traffic, vehicle, or towing load and click Run Simulation.');
+  setStatus(isLive ? 'Loaded preset. Search any address, click/drag pins anywhere on the map, and click Run Simulation.' : 'Loaded real OSM/DEM preset. Run `drivecycle-gen ui` locally for free-map arbitrary routing.');
 }
 
 function updateLoadLabel() {
@@ -1159,9 +1693,9 @@ function updateLoadLabel() {
 }
 
 function buildCliCommand() {
-  const region = $('regionSel').value;
-  const orig = $('originSel').value;
-  const dest = $('destSel').value;
+  const region = activeMode === 'fleet' ? $('regionSel').value : (preferredRegion || 'us_cross_country');
+  const orig = ptSpecToken(originPt);
+  const dest = ptSpecToken(destPt);
   const dt = $('dtInput').value || '2026-07-11T08:30';
   const style = $('styleSel').value;
   const traffic = $('trafficSel').value;
@@ -1175,7 +1709,7 @@ function buildCliCommand() {
   const cad = $('cadenceSel').value;
   const vehFlags = ` --segment ${vSeg} --vehicle-type ${vType}` + (evRng ? ` --ev-range-mi ${evRng}` : '');
   const stopSpec = customStops.length
-    ? ' --stops "' + customStops.map(s => `${s.location}:${Math.round(s.dwell_min ?? 10)}m:${s.mode || 'auto'}`).join(';') + '"'
+    ? ' --stops "' + customStops.map(s => `${ptSpecToken(s)}:${Math.round(s.dwell_min ?? 10)}m:${s.mode || 'auto'}`).join(';') + '"'
     : '';
   const maxHrs = ($('maxDriveHrsInput') && $('maxDriveHrsInput').value.trim()) ? ` --max-drive-hours ${$('maxDriveHrsInput').value.trim()}` : '';
 
@@ -1354,7 +1888,7 @@ function resynthesizeClientDemo() {
 
   currentPayload = out;
   renderRoutePayload(currentPayload, false);
-  setStatus(`Re-synthesized live: ${vSeg.replace(/_/g, ' ')} (${vType.toUpperCase()}) · ${tgtStyle} · ${tgtCond} (μ=${tc.mu.toFixed(2)}) · ${fmtTemp(out.summary.amb_temp_mean_c)} · ${tgtLoad.toFixed(1)}x load.`);
+  setStatus(`Re-synthesized live (static demo): ${vSeg.replace(/_/g, ' ')} (${vType.toUpperCase()}) · ${tgtStyle} · ${tgtCond}. Run \`drivecycle-gen ui\` locally for custom map routes.`);
 }
 
 async function runSimulation() {
@@ -1365,21 +1899,37 @@ async function runSimulation() {
       setStatus('Showing pre-computed 6-driver Colorado fleet. Run `drivecycle-gen ui` locally to generate custom fleets.');
       return;
     }
+    if (pinsDirty) {
+      setStatus('Custom pin routing requires the local Python server (`drivecycle-gen ui`). Re-synthesizing current preset physics instead.');
+    }
     resynthesizeClientDemo();
     return;
   }
 
   btn.disabled = true;
-  setStatus('Running Python simulation (routing + elevation + weather friction + EPA vehicle energy)…');
+  const hiDetail = $('highDetailOsmnx').checked;
+  setStatus(hiDetail
+    ? 'Running Python simulation (hybrid routing + on-demand local OSMnx graph + DEM + EPA vehicle energy)…'
+    : 'Running Python simulation (hybrid map routing + DEM elevation + weather friction + EPA vehicle energy)…');
   try {
     let url = '/api/run/trip';
     let body = {};
+    const stopsPayload = customStops.map(s => ({
+      lat: s.lat,
+      lon: s.lon,
+      name: s.name,
+      anchor_id: s.anchor_id || undefined,
+      dwell_min: s.dwell_min,
+      mode: s.mode,
+    }));
+
     if (activeMode === 'trip') {
       body = {
-        region: $('regionSel').value,
-        origin: $('originSel').value,
-        destination: $('destSel').value,
-        stops: customStops,
+        region: preferredRegion,
+        origin: { lat: originPt.lat, lon: originPt.lon, name: originPt.name, anchor_id: originPt.anchor_id || undefined },
+        destination: { lat: destPt.lat, lon: destPt.lon, name: destPt.name, anchor_id: destPt.anchor_id || undefined },
+        stops: stopsPayload,
+        high_detail_osmnx: hiDetail,
         datetime: $('dtInput').value,
         style: $('styleSel').value,
         traffic: $('trafficSel').value,
@@ -1395,10 +1945,11 @@ async function runSimulation() {
     } else if (activeMode === 'road-trip') {
       url = '/api/run/road-trip';
       body = {
-        region: $('regionSel').value,
-        origin: $('originSel').value,
-        destination: $('destSel').value,
-        stops: customStops,
+        region: preferredRegion,
+        origin: { lat: originPt.lat, lon: originPt.lon, name: originPt.name, anchor_id: originPt.anchor_id || undefined },
+        destination: { lat: destPt.lat, lon: destPt.lon, name: destPt.name, anchor_id: destPt.anchor_id || undefined },
+        stops: stopsPayload,
+        high_detail_osmnx: hiDetail,
         datetime: $('dtInput').value,
         style: $('styleSel').value,
         weather: $('weatherSel').value,
@@ -1413,7 +1964,6 @@ async function runSimulation() {
         max_drive_hours: $('maxDriveHrsInput').value.trim() ? parseFloat($('maxDriveHrsInput').value) : null,
         stop_min: parseFloat($('dwellInput').value || '20'),
         snap_stops: $('snapCheck').checked,
-        use_overpass: $('regionSel').value !== 'us_cross_country',
         seed: parseInt($('seedInput').value || '42', 10),
       };
     } else {
@@ -1443,15 +1993,18 @@ async function runSimulation() {
 
     if (activeMode === 'fleet') {
       renderFleet(data);
+      setStatus('Live fleet simulation complete.');
     } else {
       ensureProfileRangeFields(data);
+      pinsDirty = false;
       basePayload = structuredClone(data);
       currentPayload = data;
       ptIdx = 0;
       resetZoom(false);
       renderRoutePayload(currentPayload, true);
+      const rInfo = data.router_used ? ` via ${data.router_used}` : '';
+      setStatus(`Live simulation complete${rInfo}.`);
     }
-    setStatus('Live Python simulation complete.');
   } catch (err) {
     setStatus('Error: ' + err.message);
   } finally {
@@ -1507,7 +2060,8 @@ function renderRoutePayload(payload, fitMap = false) {
   ]);
 
   $('cliCode').textContent = payload.cli_command || buildCliCommand();
-  $('mapBadge').textContent = `${payload.title} · ${s.driving_style} · ${s.weather_condition} (μ=${Number(s.road_friction_mu).toFixed(2)})`;
+  const rTag = payload.router_used ? ` · ${payload.router_used.split('·')[0].trim()}` : '';
+  $('mapBadge').textContent = `${payload.title} · ${s.driving_style} · ${s.weather_condition}${rTag}`;
 
   if (payload.stops && payload.stops.length > 0) {
     $('stopsBox').classList.remove('hidden');
@@ -1586,8 +2140,8 @@ function cssVar(name) { return getComputedStyle(document.documentElement).getPro
 
 function drawMapFallback() {
   if (!currentPayload || !mapUseFallback) return;
-  const { ctx, w, h } = setupCanvas($('mapCanvas'), 340);
-  const fg = cssVar('--fg'), muted = cssVar('--muted'), grid = cssVar('--grid'), halo = cssVar('--halo');
+  const { ctx, w, h } = setupCanvas($('mapCanvas'), 360);
+  const grid = cssVar('--grid'), halo = cssVar('--halo');
   ctx.clearRect(0, 0, w, h);
 
   let minLat = 90, maxLat = -90, minLon = 180, maxLon = -180;
@@ -1633,12 +2187,6 @@ function drawMapFallback() {
     ctx.strokeStyle = TRAFFIC_COLORS[cIdx] || TRAFFIC_COLORS[0]; ctx.lineWidth = 3.6; ctx.stroke();
   }
 
-  for (const st of (currentPayload.stops || [])) {
-    const [sx, sy] = proj(st.lat, st.lon);
-    ctx.beginPath(); ctx.arc(sx, sy, 5, 0, Math.PI * 2); ctx.fillStyle = '#38bdf8'; ctx.fill();
-    ctx.lineWidth = 2; ctx.strokeStyle = '#ffffff'; ctx.stroke();
-  }
-
   const p = currentPayload.prof;
   if (p && p.lat && p.lat.length) {
     const [vx, vy] = proj(p.lat[ptIdx], p.lon[ptIdx]);
@@ -1649,9 +2197,7 @@ function drawMapFallback() {
 }
 
 // ---------- Synchronized Zoom & X-Axis Helpers ----------
-function getXArray(p) {
-  return xAxisMode === 'time' ? p.time_s : p.dist_km;
-}
+function getXArray(p) { return xAxisMode === 'time' ? p.time_s : p.dist_km; }
 function getXBounds(p) {
   const arr = getXArray(p);
   const fullMin = arr[0] || 0;
@@ -1661,8 +2207,7 @@ function getXBounds(p) {
   return { arr, fullMin, fullMax, x0, x1 };
 }
 function fmtXLabel(val, fullMax) {
-  if (xAxisMode === 'time') return fmtTimeVal(val, fullMax);
-  return fmtDist(val);
+  return xAxisMode === 'time' ? fmtTimeVal(val, fullMax) : fmtDist(val);
 }
 
 function updateZoomStatus() {
@@ -1695,9 +2240,7 @@ function setZoomWindow(minF, maxF, redraw = true) {
 function zoomByFactor(factor, centerFrac = null) {
   if (!currentPayload) return;
   const curSpan = zoomMaxF - zoomMinF;
-  const c = centerFrac !== null
-    ? zoomMinF + centerFrac * curSpan
-    : 0.5 * (zoomMinF + zoomMaxF);
+  const c = centerFrac !== null ? zoomMinF + centerFrac * curSpan : 0.5 * (zoomMinF + zoomMaxF);
   const newSpan = Math.min(1.0, Math.max(0.015, curSpan * factor));
   let a = c - newSpan * (centerFrac !== null ? centerFrac : 0.5);
   let b = a + newSpan;
@@ -1754,7 +2297,6 @@ function drawProfile() {
   const xSpan = Math.max(1e-4, x1 - x0);
   const xOf = x => padL + ((x - x0) / xSpan) * plotW;
 
-  // Compute elevation bounds over visible window
   let vMinE = Infinity, vMaxE = -Infinity, vMaxSpd = 10;
   for (let i = 0; i < n; i++) {
     if (xs[i] < x0 - xSpan * 0.05 || xs[i] > x1 + xSpan * 0.05) continue;
@@ -1777,7 +2319,6 @@ function drawProfile() {
   const yElev = eDisp => padT + plotH - ((eDisp - minE) / (maxE - minE)) * plotH;
   const ySpd = vDisp => padT + plotH - (Math.min(vDisp, maxV) / maxV) * plotH;
 
-  // Grid & axes
   ctx.strokeStyle = grid; ctx.lineWidth = 1; ctx.font = '11px system-ui, sans-serif';
   for (let i = 0; i <= 3; i++) {
     const f = i / 3, y = padT + plotH * (1 - f);
@@ -1787,11 +2328,9 @@ function drawProfile() {
     ctx.textAlign = 'left'; ctx.fillText(Math.round(maxV * f), w - padR + 6, y + 4);
   }
 
-  // Clipped data region
   ctx.save();
   ctx.beginPath(); ctx.rect(padL, padT, plotW, plotH); ctx.clip();
 
-  // Elevation fill & stroke
   ctx.beginPath(); ctx.moveTo(xOf(xs[0]), padT + plotH);
   for (let i = 0; i < n; i++) ctx.lineTo(xOf(xs[i]), yElev(convElevM(elevs[i])));
   ctx.lineTo(xOf(xs[n - 1]), padT + plotH); ctx.closePath();
@@ -1803,7 +2342,6 @@ function drawProfile() {
   for (let i = 0; i < n; i++) { const x = xOf(xs[i]), y = yElev(convElevM(elevs[i])); if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y); }
   ctx.strokeStyle = '#38bdf8'; ctx.lineWidth = 1.8; ctx.stroke();
 
-  // Posted speed limit (subtle dashed)
   if (sls.length === n) {
     ctx.save(); ctx.setLineDash([4, 4]); ctx.strokeStyle = 'rgba(148,163,184,0.45)'; ctx.lineWidth = 1.2;
     ctx.beginPath();
@@ -1816,12 +2354,10 @@ function drawProfile() {
     ctx.stroke(); ctx.restore();
   }
 
-  // Speed curve
   ctx.beginPath();
   for (let i = 0; i < n; i++) { const x = xOf(xs[i]), y = ySpd(convSpdKph(spds[i])); if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y); }
   ctx.strokeStyle = '#f59e0b'; ctx.lineWidth = 2.0; ctx.stroke();
 
-  // Stop vertical markers
   for (const st of (currentPayload.stops || [])) {
     const sxVal = xAxisMode === 'time' ? (st.start_time_s ?? 0) : st.dist_km;
     const sx = xOf(sxVal);
@@ -1831,7 +2367,6 @@ function drawProfile() {
     ctx.restore();
   }
 
-  // Cursor
   const cx = xOf(xs[ptIdx]);
   if (cx >= padL && cx <= padL + plotW) {
     ctx.strokeStyle = fg; ctx.lineWidth = 1.2;
@@ -1843,7 +2378,6 @@ function drawProfile() {
   drawDragSelection(ctx, canvas, padL, plotW, padT, plotH);
   ctx.restore();
 
-  // Header legend & X ticks
   ctx.font = '600 11.5px system-ui, sans-serif';
   ctx.textAlign = 'left'; ctx.fillStyle = '#38bdf8'; ctx.fillText(`DEM Elevation (${elevUnit()})`, padL + 4, 15);
   ctx.textAlign = 'right'; ctx.fillStyle = '#f59e0b'; ctx.fillText(`Speed (${speedUnit()})  ·  - - Limit`, w - padR - 4, 15);
@@ -1903,7 +2437,6 @@ function drawEnergyProfile() {
     ctx.strokeStyle = 'rgba(148,163,184,0.45)'; ctx.lineWidth = 1;
     ctx.beginPath(); ctx.moveTo(padL, yZero); ctx.lineTo(padL + plotW, yZero); ctx.stroke();
 
-    // Positive traction fill + negative regen fill
     for (let i = 1; i < n; i++) {
       const xa = xOf(xs[i - 1]), xb = xOf(xs[i]);
       if (xb < padL || xa > padL + plotW) continue;
@@ -1929,7 +2462,6 @@ function drawEnergyProfile() {
     ctx.textAlign = 'left'; ctx.fillStyle = '#fb923c'; ctx.fillText('Wheel Power: Traction (+kW)', padL + 4, 15);
     ctx.textAlign = 'right'; ctx.fillStyle = '#22c55e'; ctx.fillText('Braking / Regen (−kW)', w - padR - 4, 15);
   } else {
-    // Range & Energy % + Plug-In status
     const evR = p.ev_range_mi || [];
     const flR = p.fuel_range_mi || [];
     const totR = p.est_range_mi || [];
@@ -1962,7 +2494,6 @@ function drawEnergyProfile() {
 
     ctx.save(); ctx.beginPath(); ctx.rect(padL, padT, plotW, plotH); ctx.clip();
 
-    // Plug-in shaded windows (especially clear on Time axis)
     for (let i = 0; i < n; i++) {
       if (plug[i] === 1) {
         let j = i;
@@ -1979,20 +2510,17 @@ function drawEnergyProfile() {
       }
     }
 
-    // Energy / SOC % dashed reference curve (right Y axis)
     ctx.save(); ctx.setLineDash([4, 3]); ctx.strokeStyle = 'rgba(34,197,94,0.85)'; ctx.lineWidth = 1.6;
     ctx.beginPath();
     for (let i = 0; i < n; i++) { const x = xOf(xs[i]), y = yPct(enPct[i] || 0); if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y); }
     ctx.stroke(); ctx.restore();
 
-    // Fuel range curve (Hybrid / ICE / PHEV)
     if (showFuel) {
       ctx.beginPath();
       for (let i = 0; i < n; i++) { const x = xOf(xs[i]), y = yRng(convRangeMi(flR[i] || 0)); if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y); }
       ctx.strokeStyle = '#f59e0b'; ctx.lineWidth = 2.1; ctx.stroke();
     }
 
-    // EV range curve (BEV / PHEV)
     if (showEv) {
       ctx.beginPath(); ctx.moveTo(xOf(xs[0]), padT + plotH);
       for (let i = 0; i < n; i++) ctx.lineTo(xOf(xs[i]), yRng(convRangeMi(evR[i] || 0)));
@@ -2006,7 +2534,6 @@ function drawEnergyProfile() {
       ctx.strokeStyle = '#22d3ee'; ctx.lineWidth = 2.2; ctx.stroke();
     }
 
-    // Cursor
     const cx = xOf(xs[ptIdx]);
     if (cx >= padL && cx <= padL + plotW) {
       ctx.strokeStyle = fg; ctx.lineWidth = 1.2;
@@ -2019,7 +2546,6 @@ function drawEnergyProfile() {
     drawDragSelection(ctx, canvas, padL, plotW, padT, plotH);
     ctx.restore();
 
-    // Header legends
     ctx.font = '600 11.5px system-ui, sans-serif';
     ctx.textAlign = 'left';
     if (vtype === 'phev') {
@@ -2035,7 +2561,6 @@ function drawEnergyProfile() {
     ctx.fillText(pctLabel + (p.plugged_in && p.plugged_in.some(v => v === 1) ? '  ·  ■ Plugged In' : ''), w - padR - 4, 15);
   }
 
-  // Bottom X ticks
   ctx.font = '11px system-ui, sans-serif'; ctx.fillStyle = muted;
   for (let i = 0; i <= 4; i++) {
     const f = i / 4;
@@ -2160,7 +2685,6 @@ function bindPlotInteractions(canvas) {
     dragMoved = false;
     canvas.setPointerCapture(ev.pointerId);
   });
-
   canvas.addEventListener('pointermove', (ev) => {
     if (!currentPayload) return;
     if (dragCanvas === canvas) {
@@ -2172,7 +2696,6 @@ function bindPlotInteractions(canvas) {
       }
     }
   });
-
   canvas.addEventListener('pointerup', (ev) => {
     if (dragCanvas !== canvas) return;
     const info = canvas._plot;
@@ -2190,16 +2713,11 @@ function bindPlotInteractions(canvas) {
       scrubPlotAtClientX(canvas, ev.clientX);
     }
   });
-
   canvas.addEventListener('dblclick', () => resetZoom(true));
-
   canvas.addEventListener('wheel', (ev) => {
     if (!currentPayload || !canvas._plot) return;
     ev.preventDefault();
-    if (ev.shiftKey) {
-      panZoom(ev.deltaY > 0 ? 1 : -1);
-      return;
-    }
+    if (ev.shiftKey) { panZoom(ev.deltaY > 0 ? 1 : -1); return; }
     const rect = canvas.getBoundingClientRect();
     const info = canvas._plot;
     const frac = Math.min(1, Math.max(0, (ev.clientX - rect.left - info.padL) / info.plotW));
@@ -2210,38 +2728,58 @@ function bindPlotInteractions(canvas) {
 bindPlotInteractions($('profCanvas'));
 bindPlotInteractions($('energyCanvas'));
 
-// ---------- Event Bindings ----------
+// ---------- Place Search & Pin Controls ----------
+attachAutocomplete($('originInput'), $('originAc'), (sel) => {
+  originPt = sel;
+  markPinsChanged(`Origin set to ${sel.name}. Click Run Simulation to route.`, sel);
+});
+attachAutocomplete($('destInput'), $('destAc'), (sel) => {
+  destPt = sel;
+  markPinsChanged(`Destination set to ${sel.name}. Click Run Simulation to route.`, sel);
+});
+
+$('pickOrigBtn').addEventListener('click', () => setPickingTarget(pickingTarget === 'origin' ? null : 'origin'));
+$('pickDestBtn').addEventListener('click', () => setPickingTarget(pickingTarget === 'dest' ? null : 'dest'));
+$('swapOdBtn').addEventListener('click', () => {
+  const tmp = originPt;
+  originPt = destPt;
+  destPt = tmp;
+  customStops.reverse();
+  markPinsChanged('Swapped Origin and Destination. Click Run Simulation to route.');
+});
+$('addStopBtn').addEventListener('click', () => {
+  const midLat = 0.5 * (originPt.lat + destPt.lat);
+  const midLon = 0.5 * (originPt.lon + destPt.lon);
+  customStops.push({
+    lat: Number(midLat.toFixed(5)),
+    lon: Number(midLon.toFixed(5)),
+    name: `${midLat.toFixed(4)}, ${midLon.toFixed(4)}`,
+    dwell_min: activeMode === 'trip' ? 5 : 20,
+    mode: activeMode === 'trip' ? 'park' : 'auto',
+  });
+  markPinsChanged('Added stop — type a place name, drag the pin, or click 📍 to place it on the map.');
+});
+window.addEventListener('keydown', (ev) => {
+  if (ev.key === 'Escape' && pickingTarget !== null) setPickingTarget(null);
+});
+
+// ---------- Standard Event Bindings ----------
 document.querySelectorAll('.tab').forEach(btn => btn.addEventListener('click', () => {
   activeMode = btn.dataset.mode;
+  setPickingTarget(null);
   syncModeUI();
   $('cliCode').textContent = buildCliCommand();
   if (activeMode === 'fleet' && demoBundle && demoBundle.sample_fleet) renderFleet(demoBundle.sample_fleet);
 }));
-$('regionSel').addEventListener('change', () => { populateAnchors(); $('cliCode').textContent = buildCliCommand(); });
+$('regionSel').addEventListener('change', () => { $('cliCode').textContent = buildCliCommand(); });
 $('loadRange').addEventListener('input', () => { updateLoadLabel(); $('cliCode').textContent = buildCliCommand(); });
-$('addStopBtn').addEventListener('click', () => {
-  const reg = appConfig && appConfig.regions[$('regionSel').value];
-  const anchors = reg ? reg.anchors : [];
-  const nextLoc = anchors.length > 2 ? anchors[Math.min(customStops.length + 1, anchors.length - 1)].id : (anchors[0] ? anchors[0].id : '');
-  customStops.push({ location: nextLoc, dwell_min: activeMode === 'trip' ? 5 : 20, mode: activeMode === 'trip' ? 'park' : 'auto' });
-  renderStopRows();
-  $('cliCode').textContent = buildCliCommand();
-});
-['originSel', 'destSel', 'dtInput', 'styleSel', 'trafficSel', 'condSel', 'weatherSel', 'stopModeSel', 'autoKmInput', 'dwellInput', 'maxDriveHrsInput', 'vehSegSel', 'vehTypeSel', 'evRangeInput', 'cadenceSel', 'fleetDrivers', 'fleetDays', 'fleetStartDate']
+['dtInput', 'styleSel', 'trafficSel', 'condSel', 'weatherSel', 'stopModeSel', 'autoKmInput', 'dwellInput', 'maxDriveHrsInput', 'vehSegSel', 'vehTypeSel', 'evRangeInput', 'cadenceSel', 'fleetDrivers', 'fleetDays', 'fleetStartDate']
   .forEach(id => $(id).addEventListener('change', () => { $('cliCode').textContent = buildCliCommand(); }));
 $('runBtn').addEventListener('click', runSimulation);
 
-// Units toggles
-$('unitSysSel').addEventListener('change', () => {
-  unitSystem = $('unitSysSel').value;
-  rerenderActiveForUnits();
-});
-$('speedUnitSel').addEventListener('change', () => {
-  speedUnitOverride = $('speedUnitSel').value;
-  rerenderActiveForUnits();
-});
+$('unitSysSel').addEventListener('change', () => { unitSystem = $('unitSysSel').value; rerenderActiveForUnits(); });
+$('speedUnitSel').addEventListener('change', () => { speedUnitOverride = $('speedUnitSel').value; rerenderActiveForUnits(); });
 
-// Plot toolbar toggles
 $('xDistBtn').addEventListener('click', () => {
   xAxisMode = 'dist';
   $('xDistBtn').classList.add('active'); $('xTimeBtn').classList.remove('active');
@@ -2268,7 +2806,8 @@ $('panLeftBtn').addEventListener('click', () => panZoom(-1));
 $('panRightBtn').addEventListener('click', () => panZoom(1));
 $('zoomResetBtn').addEventListener('click', () => resetZoom(true));
 $('fitMapBtn').addEventListener('click', () => {
-  if (currentPayload && mapGl && mapGlReady && !mapUseFallback) updateMapGlData(currentPayload, true);
+  if (pinsDirty) fitPinsBounds();
+  else if (currentPayload && mapGl && mapGlReady && !mapUseFallback) updateMapGlData(currentPayload, true);
 });
 
 $('playBtn').addEventListener('click', () => {

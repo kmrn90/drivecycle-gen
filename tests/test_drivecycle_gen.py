@@ -1115,3 +1115,55 @@ def test_osrm_route_provider_parsing_and_tunnel_smoothing(tmp_path: Path) -> Non
     assert any(s.highway_type == "motorway_link" for s in route.segments)
     cyc = synthesize_drive_cycle(route, "osrm_test", datetime(2026, 7, 11, 10, 0), dt_out_s=0.5, rng=np.random.default_rng(1))
     assert cyc.validate() == []
+
+
+def test_hybrid_option_b_routing_and_geocoding(tmp_path: Path) -> None:
+    """Verify Option B hybrid router selection (Detroit OSMnx, curated anchors, on-demand bbox, global OSRM) and geocoder."""
+    from drivecycle_gen.geocoding import geocode_search
+    from drivecycle_gen.regions import COLORADO_I70_CORRIDOR
+    from drivecycle_gen.routing import build_dynamic_bbox_region, waypoints_span_km
+    from drivecycle_gen.web import _StudioState
+
+    st = _StudioState(cache_dir=str(tmp_path / "cache"))
+
+    # 1. Arbitrary clicked points inside Metro Detroit -> local full-street OSMnx graph
+    p_det1 = GeoPoint(id="42.45,-83.14", name="Ferndale St", lat=42.45, lon=-83.14)
+    p_det2 = GeoPoint(id="42.58,-83.15", name="Troy St", lat=42.58, lon=-83.15)
+    prov1, reg1, label1 = st.resolve_hybrid_routing([p_det1, p_det2])
+    assert prov1.provider_name == "osmnx"
+    assert reg1.name == "metro_detroit_north"
+    assert "OSMnx" in label1
+
+    # 2. Curated Colorado I-70 anchors -> curated OSMnx corridor graph
+    p_co1 = COLORADO_I70_CORRIDOR.anchors["denver_downtown"]
+    p_co2 = COLORADO_I70_CORRIDOR.anchors["golden_gateway"]
+    prov2, reg2, label2 = st.resolve_hybrid_routing([p_co1, p_co2])
+    assert prov2.provider_name == "osmnx"
+    assert reg2.name == "colorado_i70_corridor"
+
+    # 3. Arbitrary points in Austin, TX -> fast global OSRM by default
+    p_aus1 = GeoPoint(id="30.2672,-97.7431", name="Austin Downtown", lat=30.2672, lon=-97.7431)
+    p_aus2 = GeoPoint(id="30.4021,-97.7253", name="The Domain, Austin", lat=30.4021, lon=-97.7253)
+    assert 10.0 < waypoints_span_km([p_aus1, p_aus2]) < 25.0
+    prov3, reg3, label3 = st.resolve_hybrid_routing([p_aus1, p_aus2], high_detail_osmnx=False)
+    assert prov3.provider_name == "osrm"
+    assert reg3.name.startswith("custom_bbox_")
+    assert "OSRM" in label3
+
+    # 4. Same short Austin trip with high_detail_osmnx=True (< 55 km) -> on-demand OSMnx local street graph
+    prov4, reg4, label4 = st.resolve_hybrid_routing([p_aus1, p_aus2], high_detail_osmnx=True)
+    assert prov4.provider_name == "osmnx"
+    assert reg4.name.startswith("custom_bbox_")
+    assert "Local Street Graph" in label4
+
+    # 5. Dynamic bbox near Eisenhower Tunnel still captures curated bottleneck automatically
+    p_e1 = GeoPoint(id="e1", name="East", lat=39.70, lon=-105.70)
+    p_e2 = GeoPoint(id="e2", name="West", lat=39.63, lon=-106.07)
+    dyn = build_dynamic_bbox_region([p_e1, p_e2], bottleneck_pool=COLORADO_I70_CORRIDOR.bottlenecks)
+    assert len(dyn.bottlenecks) >= 1
+
+    # 6. Coordinate search parses directly offline without network calls
+    coord_hits = geocode_search("30.2672, -97.7431", cache_dir=tmp_path / "cache")
+    assert len(coord_hits) == 1
+    assert abs(coord_hits[0]["lat"] - 30.2672) < 1e-4
+    assert coord_hits[0]["source"] == "coords"
