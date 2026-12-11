@@ -12,7 +12,10 @@ Each generated trip produces aligned time-series arrays:
 | `vel` | `m/s` | Longitudinal vehicle velocity (`>= 0`) |
 | `accel` | `m/s^2` | Longitudinal acceleration, kinematically consistent with `dv/dt` |
 | `grade` | `%` (or fraction) | Smoothed road grade (`rise / run * 100` by default; configurable to fraction) |
+| `elevation` | `m` | Terrain / DEM elevation profile along route (with tunnel/bridge portal interpolation) |
 | `ambient_temp` | `degC` | Ambient air temperature along the trip |
+| `plugged_in` / `charger_kw` / `refueling` | `0/1` / `kW` / `0/1` | Charging/refueling state signals across trips and parked soaks |
+| `wheel_power_kw` / `ev_range_rem_mi` / `fuel_range_rem_mi` / `energy_pct` | `kW` / `mi` / `mi` / `%` | EPA MY2026 road-load wheel power and energy-equivalent remaining range/SOC |
 
 * **Sampling rates:** Generated with fixed-step integration and deterministic resampling to any target step size (default `0.05 s` / `20 Hz`).
 * **Export formats:**
@@ -22,16 +25,16 @@ Each generated trip produces aligned time-series arrays:
   * `schedule.json` manifest describing the chronological sequence of trips and parked/soak windows.
 
 ## 3. Map & Routing Layer
-* **Routing Engine (`OSMnxRouteProvider`):**
-  * Backed by locally cached OpenStreetMap road networks (`.graphml`) with stochastic intersection signal delays and directional turn penalties.
+* **Hybrid Routing Layer (`OSMnxRouteProvider` + `OSRMRouteProvider`):**
+  * Local `OSMnx` road networks (`.graphml`) with stochastic intersection signal delays and directional turn penalties for metro grids and regional corridors, paired with cached `OSRM` global routing for arbitrary intercity and cross-country routes.
   * Automatically uses full `drive` street networks for compact metro regions and compact **Corridor Graphs** (highway backbone + local anchor streets) for multi-state and mountain interstate corridors.
-  * Elevation fetched and cached locally via `OpenTopoDataProvider` (USGS 3DEP 10 m DEM) with OSM tunnel/bridge portal interpolation and AASHTO road-class grade caps.
+  * Elevation fetched and cached locally via `OpenTopoDataProvider` (USGS 3DEP 10 m DEM with SRTM/ASTER fallbacks), OSM tunnel/bridge portal interpolation, and AASHTO road-class grade caps.
 * **Initial Region:** Metro Detroit through Royal Oak, Troy, and Auburn Hills (flat urban/suburban arterial + I-75 / I-696 / M-59 / Woodward corridors).
 * **Route features extracted:** Segment length, curved road geometry, road class (`highway` tag), posted speed limit (`maxspeed` with road-class fallbacks), traffic signals / stop signs / intersections, turn deflection angles (for cornering speed reduction), and distance-indexed elevation/grade.
 * **Offline caching:** Road graphs, vector basemaps, and elevation profiles are cached on disk so repeated generations run offline and deterministically.
 
 ## 4. Longitudinal Driver Kinematics & Traffic Model
-* **Driving styles (`gentle`, `mixed`, `aggressive`):** Parameterize cruise speed behavior relative to speed limits, target/max acceleration and braking rates, jerk limits, cornering lateral-acceleration comfort limits, and cruise speed fluctuations.
+* **Driving styles (`calm`, `moderate`, `aggressive`, plus continuous `sample`):** Parameterize road-class speed offsets vs. posted speed limits, target/max acceleration and braking rates, jerk limits, cornering lateral-acceleration comfort limits, multi-anticipative IDM headway/damping, and cruise speed fluctuations.
 * **Time-of-day traffic & stop modeling:**
   * Rush-hour speed compression and stochastic stop-and-go highway slowdowns.
   * Intersection stop probabilities (traffic signals, stop signs, turns) with realistic dwell times.
