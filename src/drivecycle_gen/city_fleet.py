@@ -394,40 +394,35 @@ def build_city_fleet_region(
             charger_kw=150.0,
         )
 
-    # Create one residential Home anchor per driver, paired with archetype-appropriate Work & nearest Stores
-    arch_defaults = {k: float(v["default_pct"]) for k, v in FLEET_ARCHETYPES.items()}
-    driver_anchors: list[dict[str, Any]] = []
-    home_pois_out: list[dict[str, Any]] = []
-
-    for idx in range(n_drivers):
+    # Create residential home routing hubs (capped at 16 for fast OSRM cache reuse at 50-200 driver scale)
+    # while still giving every driver a unique residential coordinate for the fleet Home Heatmap.
+    n_home_hubs = min(n_drivers, 16)
+    home_hub_ids: list[str] = []
+    for h_i in range(n_home_hubs):
         check_active_cancelled()
-        arch = sample_weighted_key(archetype_mix, arch_defaults, rng)
-        hid = f"home_{idx + 1:02d}"
-
-        if neighborhoods and idx < len(neighborhoods):
-            nb = neighborhoods[idx]
-            hlat, hlon = _offset_latlon(float(nb["lat"]), float(nb["lon"]), float(rng.uniform(0.3, 1.3)), float(rng.uniform(0.0, 2.0 * math.pi)))
+        hid = f"home_{h_i + 1:02d}"
+        if neighborhoods and h_i < len(neighborhoods):
+            nb = neighborhoods[h_i]
+            hlat, hlon = _offset_latlon(float(nb["lat"]), float(nb["lon"]), float(rng.uniform(0.3, 1.2)), float(rng.uniform(0.0, 2.0 * math.pi)))
             hname = f"Home ({nb['name']})"
         elif neighborhoods:
-            nb = neighborhoods[idx % len(neighborhoods)]
+            nb = neighborhoods[h_i % len(neighborhoods)]
             hlat, hlon = _offset_latlon(float(nb["lat"]), float(nb["lon"]), float(rng.uniform(0.8, 2.2)), float(rng.uniform(0.0, 2.0 * math.pi)))
-            hname = f"Home ({nb['name']} #{idx + 1})"
+            hname = f"Home ({nb['name']} #{h_i + 1})"
         else:
-            ang = (idx / max(1, n_drivers)) * 2.0 * math.pi + float(rng.uniform(-0.3, 0.3))
-            dist_frac = rng.uniform(0.55, 0.92) if arch == "long_commuter" else rng.uniform(0.22, 0.78)
+            ang = (h_i / max(1, n_home_hubs)) * 2.0 * math.pi + float(rng.uniform(-0.25, 0.25))
+            dist_frac = rng.uniform(0.25, 0.85)
             hlat, hlon = _offset_latlon(center_lat, center_lon, rad_km * float(dist_frac), ang)
-            hname = f"Home ({short_city} {dir_labels[idx % len(dir_labels)]})"
-            if use_overpass:
+            hname = f"Home ({short_city} {dir_labels[h_i % len(dir_labels)]})"
+            if use_overpass and h_i < 8:
                 try:
-                    rev = reverse_geocode(hlat, hlon, cache_dir=cache_dir, timeout_s=3.0)
+                    rev = reverse_geocode(hlat, hlon, cache_dir=cache_dir, timeout_s=2.5)
                     if rev and rev.get("short_name"):
                         hname = f"Home ({rev['short_name']})"
                 except Exception:
                     pass
-
         if use_overpass:
             hlat, hlon = _snap_to_road_osrm(hlat, hlon)
-
         anchors[hid] = GeoPoint(
             id=hid,
             name=hname,
@@ -436,7 +431,30 @@ def build_city_fleet_region(
             location_type="home",
             charger_kw=7.2,
         )
-        home_pois_out.append({"id": hid, "name": hname, "lat": hlat, "lon": hlon, "kind": "home", "driver_id": f"driver_{idx + 1:03d}"})
+        home_hub_ids.append(hid)
+
+    arch_defaults = {k: float(v["default_pct"]) for k, v in FLEET_ARCHETYPES.items()}
+    driver_anchors: list[dict[str, Any]] = []
+    home_pois_out: list[dict[str, Any]] = []
+
+    for idx in range(n_drivers):
+        check_active_cancelled()
+        arch = sample_weighted_key(archetype_mix, arch_defaults, rng)
+        hid = home_hub_ids[idx % n_home_hubs]
+        hub_pt = anchors[hid]
+        if idx < n_home_hubs:
+            disp_lat, disp_lon = hub_pt.lat, hub_pt.lon
+        else:
+            disp_lat, disp_lon = _offset_latlon(hub_pt.lat, hub_pt.lon, float(rng.uniform(0.3, 1.8)), float(rng.uniform(0.0, 2.0 * math.pi)))
+        home_pois_out.append({
+            "id": f"drv_home_{idx + 1:03d}",
+            "name": hub_pt.name,
+            "lat": disp_lat,
+            "lon": disp_lon,
+            "kind": "home",
+            "driver_id": f"driver_{idx + 1:03d}",
+        })
+        hlat, hlon = hub_pt.lat, hub_pt.lon
 
         # Sort workplaces by distance from this driver's home
         w_by_dist = sorted(

@@ -26,6 +26,7 @@ import numpy as np
 from drivecycle_gen.city_fleet import build_city_fleet_region
 from drivecycle_gen.cli import parse_location, parse_stop_spec
 from drivecycle_gen.elevation import MetroDetroitTerrainProvider, OpenTopoDataProvider
+from drivecycle_gen.fleet_stats import compute_fleet_analytics
 from drivecycle_gen.geocoding import geocode_search, reverse_geocode
 from drivecycle_gen.kinematics import DRIVING_STYLES, TRAFFIC_PROFILES, get_driving_style, sample_driver_style, synthesize_drive_cycle
 from drivecycle_gen.models import DriveCycle, GeoPoint, RegionSpec, ScheduleManifest, SoakEventRecord, TripEventRecord, WaypointStop
@@ -348,8 +349,14 @@ def serialize_fleet_for_ui(
     poi_summary: dict[str, Any] | None = None,
     cli_command: str = "",
     router_used: str = "",
+    fleet_id: str | None = None,
+    inline_max_drivers: int = 12,
 ) -> dict[str, Any]:
-    """Serialize a GeneratedFleet with map POIs and per-driver drill-down telemetry for Studio UI."""
+    """Serialize a GeneratedFleet with fleet analytics, volume corridors, POIs, and driver drill-down."""
+    analytics = compute_fleet_analytics(fleet, region)
+    poi_visits: dict[str, int] = analytics.pop("poi_visits", {})
+    corridors: list[list[Any]] = analytics.pop("corridors", [])
+
     if poi_summary is None:
         lats = [a.lat for a in region.anchors.values()] or [42.45]
         lons = [a.lon for a in region.anchors.values()] or [-83.15]
@@ -358,7 +365,7 @@ def serialize_fleet_for_ui(
         stores: list[dict[str, Any]] = []
         excursions: list[dict[str, Any]] = []
         for a in region.anchors.values():
-            rec = {"id": a.id, "name": a.name, "lat": a.lat, "lon": a.lon}
+            rec = {"id": a.id, "name": a.name, "lat": a.lat, "lon": a.lon, "visits": int(poi_visits.get(a.id, 0))}
             if a.location_type == "home":
                 homes.append({**rec, "kind": "home"})
             elif a.location_type == "work":
@@ -378,10 +385,20 @@ def serialize_fleet_for_ui(
             "stores": stores,
             "excursions": excursions,
         }
+    else:
+        for bucket in ("workplaces", "stores", "excursions"):
+            for item in poi_summary.get(bucket) or []:
+                item["visits"] = int(poi_visits.get(str(item.get("id", "")), 0))
+
+    poi_summary["corridors"] = corridors
+    poi_summary["max_corridor_count"] = analytics.get("max_corridor_count", 1)
 
     driver_payloads: dict[str, dict[str, Any]] = {}
     drv_meta_by_id = {str(d["driver_id"]): d for d in fleet.fleet_manifest.get("drivers", [])}  # type: ignore[union-attr]
-    for drv_id, sched in fleet.schedules.items():
+    n_drv = len(fleet.schedules)
+    ids_to_inline = list(fleet.schedules.keys()) if n_drv <= inline_max_drivers else list(fleet.schedules.keys())[:1]
+    for drv_id in ids_to_inline:
+        sched = fleet.schedules[drv_id]
         dm = drv_meta_by_id.get(drv_id, {})
         title = f"{drv_id} ({dm.get('archetype', dm.get('persona', ''))}) · {dm.get('home_name', '')} → {dm.get('work_name', '')}"
         dp = serialize_schedule_for_ui(
@@ -396,9 +413,11 @@ def serialize_fleet_for_ui(
 
     return {
         "mode": "fleet",
+        "fleet_id": fleet_id,
         "cli_command": cli_command,
         "router_used": router_used,
         "fleet": fleet.fleet_manifest,
+        "analytics": analytics,
         "fleet_map": poi_summary,
         "driver_payloads": driver_payloads,
     }
@@ -474,6 +493,8 @@ class _StudioState:
         self._providers: dict[str, RouteProvider] = {}
         self._jobs: dict[str, _StudioJob] = {}
         self._active_job_id: str | None = None
+        self._fleets: dict[str, tuple[GeneratedFleet, str, str]] = {}
+        self._fleet_order: list[str] = []
 
     def get_provider(self, region_name: str = "metro_detroit_north", router: str = "auto") -> RouteProvider:
         use_osrm = router == "osrm" or (router == "auto" and region_name == "us_cross_country")
@@ -882,7 +903,7 @@ class _StudioState:
     def run_fleet(self, body: dict[str, Any], progress: ProgressReporter | None = None) -> dict[str, Any]:
         if progress is not None:
             progress.report(2.0, "Preparing fleet configuration…", force=True)
-        n_drivers = min(20, max(1, int(body.get("drivers", 6))))
+        n_drivers = min(200, max(1, int(body.get("drivers", 6))))
         days = min(14, max(1, int(body.get("days", 5))))
         start_dt = datetime.fromisoformat(str(body.get("start_date", "2026-04-06")))
         weather_mode = str(body.get("weather", "climatology"))
@@ -937,7 +958,8 @@ class _StudioState:
             flt_start = 6.0
             cli_region_str = region.name
 
-        flt_rep = progress.subrange(flt_start, 92.0) if progress is not None else None
+        flt_dt = 1.0 if n_drivers > 25 else (0.5 if (location_mode == "city" or n_drivers > 10) else 0.25)
+        flt_rep = progress.subrange(flt_start, 88.0) if progress is not None else None
         with activate_progress(flt_rep):
             fleet = generate_fleet(
                 region=region,
@@ -952,12 +974,12 @@ class _StudioState:
                 weather_condition=condition,
                 towing_share=towing_share,
                 vehicle=vspec,
-                dt_s=0.5 if location_mode == "city" else 0.25,
+                dt_s=flt_dt,
                 seed=seed,
                 cache_dir=self.cache_dir,
             )
         if progress is not None:
-            progress.report(94.0, "Serializing fleet map & driver telemetry…", force=True)
+            progress.report(90.0, "Aggregating fleet stats & corridor volume map…", force=True)
         cmd = (
             f"drivecycle-gen fleet --region {cli_region_str} "
             f"--drivers {n_drivers} --days {days} --start-date {start_dt.strftime('%Y-%m-%d')} "
@@ -965,16 +987,49 @@ class _StudioState:
             + (f"--towing-share {towing_share:.2f} " if towing_share > 0.0 else "")
             + f"--weather {weather_mode} --condition {condition} --seed {seed}"
         )
+        fleet_id = uuid.uuid4().hex[:10]
+        with self._jobs_lock:
+            self._fleets[fleet_id] = (fleet, cmd, router_used)
+            self._fleet_order.append(fleet_id)
+            while len(self._fleet_order) > 3:
+                old_fid = self._fleet_order.pop(0)
+                self._fleets.pop(old_fid, None)
         out = serialize_fleet_for_ui(
             fleet,
             region,
             poi_summary=poi_summary,
             cli_command=cmd,
             router_used=router_used,
+            fleet_id=fleet_id,
+            inline_max_drivers=12,
         )
         if progress is not None:
             progress.report(100.0, "Complete", force=True)
         return out
+
+    def get_fleet_driver_payload(self, fleet_id: str, driver_id: str) -> dict[str, Any] | None:
+        with self._jobs_lock:
+            entry = self._fleets.get(fleet_id)
+        if entry is None:
+            return None
+        fleet, cmd, router_used = entry
+        sched = fleet.schedules.get(driver_id)
+        if sched is None:
+            return None
+        drv_meta = next(
+            (d for d in (fleet.fleet_manifest.get("drivers") or []) if str(d.get("driver_id")) == driver_id),  # type: ignore[union-attr]
+            {},
+        )
+        title = f"{driver_id} ({drv_meta.get('archetype', drv_meta.get('persona', ''))}) · {drv_meta.get('home_name', '')} → {drv_meta.get('work_name', '')}"
+        dp = serialize_schedule_for_ui(
+            sched,
+            title=title,
+            cli_command=cmd,
+            max_points=320,
+            dedupe_map_legs=True,
+        )
+        dp["router_used"] = router_used
+        return dp
 
     def _job_snapshot(self, job: _StudioJob, include_result: bool = True) -> dict[str, Any]:
         end_ts = job.finished_at if job.finished_at is not None else time.monotonic()
@@ -1122,6 +1177,15 @@ def _make_handler(state: _StudioState) -> type[BaseHTTPRequestHandler]:
                     self._send_json({"error": f"Unknown job {job_id}"}, status=404)
                 else:
                     self._send_json(snap)
+                return
+            if parsed.path.startswith("/api/fleet/") and "/driver/" in parsed.path:
+                tail = parsed.path[len("/api/fleet/") :]
+                fid, did = tail.split("/driver/", 1)
+                dp = state.get_fleet_driver_payload(fid.strip("/"), did.strip("/"))
+                if dp is None:
+                    self._send_json({"error": f"Unknown fleet/driver {fid}/{did}"}, status=404)
+                else:
+                    self._send_json(dp)
                 return
             if parsed.path == "/api/geocode":
                 qs = parse_qs(parsed.query)

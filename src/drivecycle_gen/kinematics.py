@@ -588,8 +588,8 @@ def synthesize_drive_cycle(
         if v_env[k] > v_max_here:
             v_env[k] = v_max_here
 
-    # 5. Forward time-stepping integration with virtual lead-vehicle IDM car-following (dt_sim = 0.2 s)
-    dt_sim = 0.2
+    # 5. Forward time-stepping integration with virtual lead-vehicle IDM car-following
+    dt_sim = 0.25 if dt_out_s >= 0.5 else 0.2
     max_steps = int(max(4800.0, total_len / 1.0 + sum(d for _, d in stops) + 1200.0) / dt_sim)
 
     t_list: list[float] = []

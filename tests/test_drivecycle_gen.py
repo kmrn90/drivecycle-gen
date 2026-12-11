@@ -1418,7 +1418,7 @@ def test_custom_fleet_mixes_and_any_city_poi_builder(tmp_path):
     assert all(d["archetype"] in ("standard_commuter", "remote_errand") for d in drivers)
     assert all(d["home_name"] and d["work_name"] for d in drivers)
 
-    # 3. Verify serialize_fleet_for_ui produces fleet_map POIs and per-driver drill-down payloads
+    # 3. Verify serialize_fleet_for_ui produces analytics, volume corridors, POIs, and driver drill-down payloads
     ui_payload = serialize_fleet_for_ui(fleet, city_reg, poi_summary=poi_sum, cli_command="test")
     assert ui_payload["mode"] == "fleet"
     assert len(ui_payload["driver_payloads"]) == 4
@@ -1426,3 +1426,10 @@ def test_custom_fleet_mixes_and_any_city_poi_builder(tmp_path):
     assert len(first_dp["prof"]["time_s"]) > 10
     assert len(first_dp["prof"]["ev_range_mi"]) == len(first_dp["prof"]["time_s"])
     assert ui_payload["fleet_map"]["radius_km"] == 22.0
+    assert len(ui_payload["fleet_map"]["corridors"]) > 0
+    an = ui_payload["analytics"]
+    assert len(an["speed_hist"]["all_pct"]) == 20
+    assert an["speed_hist"]["p85_kph"] >= an["speed_hist"]["p50_kph"] > 0.0
+    assert len(an["accel_hist"]["pct"]) == 20 and an["accel_hist"]["rms_mps2"] > 0.0
+    assert len(an["diurnal"]["hours"]) == 48
+    assert an["daily_distance"]["p95_km"] >= an["daily_distance"]["p50_km"] >= 0.0

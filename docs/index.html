@@ -293,6 +293,23 @@
     tr.drv-row:hover { background: var(--hover); }
     tr.drv-row.selected { background: var(--accent-soft); }
     tr.drv-row.selected td:first-child { box-shadow: inset 3px 0 0 var(--accent); }
+    .fleet-filter-bar {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      flex-wrap: wrap;
+    }
+    .fleet-filter-bar input[type="text"] { width: 170px; padding: 4px 8px; font-size: 11.5px; }
+    .fleet-filter-bar select { width: auto; padding: 4px 7px; font-size: 11.5px; }
+    .vol-bar {
+      display: inline-block;
+      width: 34px;
+      height: 6px;
+      border-radius: 3px;
+      background: linear-gradient(90deg, #93c5fd, #3b82f6, #1d4ed8);
+      vertical-align: middle;
+      margin-right: 4px;
+    }
     select, input[type="text"], input[type="number"], input[type="datetime-local"], input[type="date"] {
       width: 100%;
       padding: 6px 8px;
@@ -873,8 +890,8 @@
 
           <!-- Fleet controls -->
           <div class="field fleet-only hidden">
-            <label>Drivers</label>
-            <input id="fleetDrivers" type="number" min="2" max="20" value="6" />
+            <label>Drivers (2-200)</label>
+            <input id="fleetDrivers" type="number" min="2" max="200" value="6" />
           </div>
           <div class="field fleet-only hidden">
             <label>Days</label>
@@ -941,35 +958,76 @@
       <!-- KPI Cards -->
       <div id="kpiGrid" class="kpi-grid"></div>
 
-      <!-- Fleet Breakdown Panel (shown above Map + Driver Drill-Down in Fleet mode) -->
+      <!-- Fleet Analytics Panel (Speed/Accel, 24-Hr Driving & Charging, Daily Distance) -->
+      <div id="fleetStatsPanel" class="box hidden" style="display:flex;flex-direction:column;gap:8px;">
+        <div class="plot-toolbar" style="padding:4px 8px;">
+          <div class="plot-toolbar-group">
+            <span style="font-size:11px;font-weight:700;color:var(--muted);">FLEET STATS</span>
+            <button id="fsTabSpeed" type="button" class="mini active" data-fstab="speed">Speed &amp; Accel</button>
+            <button id="fsTabDiurnal" type="button" class="mini" data-fstab="diurnal">24-Hr Driving &amp; Charging</button>
+            <button id="fsTabDaily" type="button" class="mini" data-fstab="daily">Daily Distance</button>
+          </div>
+          <span id="fleetStatsSummary" style="font-size:11px;color:var(--muted);font-variant-numeric:tabular-nums;"></span>
+        </div>
+        <div class="canvas-wrap">
+          <canvas id="fleetChartTop" style="height:170px;cursor:crosshair;"></canvas>
+        </div>
+        <div class="canvas-wrap">
+          <canvas id="fleetChartBot" style="height:138px;cursor:crosshair;"></canvas>
+        </div>
+      </div>
+
+      <!-- Fleet Breakdown Panel (Filterable Driver Table) -->
       <div id="fleetPanel" class="box hidden" style="display:flex;flex-direction:column;gap:8px;">
         <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;">
-          <div id="fleetPanelTitle" style="font-weight:700;font-size:13px;">Fleet Summary (25% Calm / 55% Moderate / 20% Aggressive)</div>
+          <div id="fleetPanelTitle" style="font-weight:700;font-size:13px;">Fleet Drivers</div>
           <span id="fleetPoiBadge" style="font-size:11px;color:var(--muted);">Click any driver row to inspect routes &amp; multi-day cycle</span>
+        </div>
+        <div class="fleet-filter-bar">
+          <input id="fleetSearchInput" type="text" placeholder="Filter driver, home, office…" />
+          <select id="fleetTierFilter" aria-label="Filter by tier">
+            <option value="all">All Tiers</option>
+            <option value="calm">Calm</option>
+            <option value="moderate">Moderate</option>
+            <option value="aggressive">Aggressive</option>
+          </select>
+          <select id="fleetArchFilter" aria-label="Filter by routine">
+            <option value="all">All Routines</option>
+          </select>
+          <select id="fleetSortSel" aria-label="Sort drivers">
+            <option value="id">Sort: Driver ID</option>
+            <option value="dist_desc">Sort: Distance ↓</option>
+            <option value="trips_desc">Sort: Trips ↓</option>
+            <option value="spd_desc">Sort: Max Speed ↓</option>
+            <option value="chg_desc">Sort: Charge Stops ↓</option>
+          </select>
+          <span id="fleetFilterCount" style="font-size:11px;color:var(--muted);margin-left:auto;font-variant-numeric:tabular-nums;"></span>
         </div>
         <div id="fleetTableWrap" style="overflow-x:auto;max-height:240px;overflow-y:auto;"></div>
       </div>
 
-      <!-- Route + Telemetry Panel (Trip, Road-Trip & Fleet Driver Drill-Down) -->
+      <!-- Route + Telemetry Panel (Trip, Road-Trip & Fleet Map / Driver Drill-Down) -->
       <div id="routePanel" class="box" style="display:flex;flex-direction:column;gap:9px;">
         <!-- Interactive MapLibre Map (+ offline canvas fallback) -->
         <div class="canvas-wrap" style="height:360px;">
           <div id="mapGl"></div>
           <canvas id="mapCanvas" class="hidden" style="height:360px;"></canvas>
           <div id="mapBadge" class="overlay-tl">Loading…</div>
-          <div class="overlay-tr">
+          <div class="overlay-tr" style="display:flex;gap:5px;">
+            <button id="showAllFleetBtn" type="button" class="mini fleet-only hidden" style="background:var(--halo);" title="Clear driver highlight and show full fleet corridor volume">Full Fleet</button>
             <button id="fitMapBtn" type="button" class="mini" style="background:var(--halo);" title="Re-center and fit full route">Fit Route</button>
           </div>
           <div id="mapLegend" class="overlay-bl">
-            <span><i class="dot" style="background:#16a34a"></i>Free</span>
-            <span><i class="dot" style="background:#d97706"></i>Mod</span>
-            <span><i class="dot" style="background:#ea580c"></i>Slow</span>
-            <span><i class="dot" style="background:#dc2626"></i>Stop</span>
+            <span class="route-only"><i class="dot" style="background:#16a34a"></i>Free</span>
+            <span class="route-only"><i class="dot" style="background:#d97706"></i>Mod</span>
+            <span class="route-only"><i class="dot" style="background:#ea580c"></i>Slow</span>
+            <span class="route-only"><i class="dot" style="background:#dc2626"></i>Stop</span>
             <span class="route-only"><i class="dot" style="background:#2563eb"></i>Charge</span>
             <span class="route-only"><i class="dot" style="background:#475569"></i>Hotel</span>
-            <span class="fleet-only hidden"><i class="dot" style="background:#2563eb"></i>Home</span>
-            <span class="fleet-only hidden"><i class="dot" style="background:#d97706"></i>Office</span>
-            <span class="fleet-only hidden"><i class="dot" style="background:#15803d"></i>Store</span>
+            <span class="fleet-only hidden"><i class="vol-bar"></i>Corridor Volume</span>
+            <span class="fleet-only hidden"><i class="dot" style="background:#2563eb"></i>Homes</span>
+            <span class="fleet-only hidden"><i class="dot" style="background:#d97706"></i>Offices</span>
+            <span class="fleet-only hidden"><i class="dot" style="background:#15803d"></i>Stores</span>
           </div>
         </div>
 
@@ -1050,6 +1108,7 @@ const COND_PARAMS = {
 const STYLE_MULT = { calm: 0.93, moderate: 1.00, aggressive: 1.08, sample: 1.00 };
 const TRAFFIC_MULT = { auto: 1.00, free_flow: 1.05, moderate: 0.96, rush_hour: 0.82 };
 const KM_TO_MI = 0.621371;
+const KPH_TO_MPH = KM_TO_MI;
 const MI_TO_KM = 1.609344;
 const M_TO_FT = 3.28084;
 const GAL_TO_L = 3.78541;
@@ -1080,10 +1139,12 @@ let customStops = [];
 let pinsDirty = false;
 let pickingTarget = null; // null | 'origin' | 'dest' | { stopIdx } | 'fleet_city'
 
-// Fleet state (any-city center, radius, custom percentage mixes, selected driver)
+// Fleet state (any-city center, radius, custom percentage mixes, selected driver, stats tab)
 let fleetLocMode = 'region'; // 'region' | 'city'
 let fleetCenterPt = { lat: 30.2672, lon: -97.7431, name: 'Austin, TX' };
 let selectedFleetDriverId = null;
+let fleetStatsTab = 'speed'; // 'speed' | 'diurnal' | 'daily'
+let fleetChartHover = { top: null, bot: null };
 
 const FLEET_ARCH_DEFS = [
   { key: 'standard_commuter', label: 'Std Commuter', def: 35 },
@@ -1271,10 +1332,12 @@ function syncModeUI() {
   $('stopsWrapField').classList.toggle('hidden', activeMode === 'fleet' || customStops.length === 0);
   $('routePanel').classList.remove('hidden');
   $('fleetPanel').classList.toggle('hidden', activeMode !== 'fleet');
+  if ($('fleetStatsPanel')) $('fleetStatsPanel').classList.toggle('hidden', activeMode !== 'fleet');
   if (activeMode === 'fleet') $('stopsBox').classList.add('hidden');
   updateFleetControlVisibility();
   updateFleetMapOverlay();
   refreshDraggableMarkers();
+  if (activeMode === 'fleet' && currentFleet) drawFleetStats();
   if (mapGl) setTimeout(() => mapGl.resize(), 40);
 }
 
@@ -1786,13 +1849,59 @@ function ensureMapLayers() {
       id: 'fleet-ring-fill',
       type: 'fill',
       source: 'fleet-ring-src',
-      paint: { 'fill-color': '#2563eb', 'fill-opacity': 0.06 },
+      paint: { 'fill-color': '#2563eb', 'fill-opacity': 0.05 },
     });
     mapGl.addLayer({
       id: 'fleet-ring-line',
       type: 'line',
       source: 'fleet-ring-src',
-      paint: { 'line-color': '#2563eb', 'line-width': 2.0, 'line-dasharray': [3, 3], 'line-opacity': 0.72 },
+      paint: { 'line-color': '#2563eb', 'line-width': 1.8, 'line-dasharray': [3, 3], 'line-opacity': 0.65 },
+    });
+  }
+
+  if (!mapGl.getSource('fleet-corridors-src')) {
+    mapGl.addSource('fleet-corridors-src', { type: 'geojson', data: emptyFC });
+    mapGl.addLayer({
+      id: 'fleet-corridors-line',
+      type: 'line',
+      source: 'fleet-corridors-src',
+      layout: { 'line-cap': 'round', 'line-join': 'round' },
+      paint: {
+        'line-color': ['interpolate', ['linear'], ['get', 'weight'], 0, '#93c5fd', 0.45, '#3b82f6', 1, '#1d4ed8'],
+        'line-width': ['interpolate', ['linear'], ['get', 'weight'], 0, 1.5, 0.5, 3.6, 1, 7.2],
+        'line-opacity': 0.88,
+      },
+    });
+    mapGl.on('mouseenter', 'fleet-corridors-line', (e) => {
+      if (pickingTarget === null) mapGl.getCanvas().style.cursor = 'pointer';
+      if (!e.features || !e.features.length) return;
+      const f = e.features[0];
+      mapPopup.setLngLat(e.lngLat).setHTML(`<div style="font-size:11.5px;"><strong>${f.properties.count} fleet trips</strong> on this corridor</div>`).addTo(mapGl);
+    });
+    mapGl.on('mouseleave', 'fleet-corridors-line', () => {
+      mapGl.getCanvas().style.cursor = '';
+      mapPopup.remove();
+    });
+  }
+
+  if (!mapGl.getSource('fleet-homes-heat-src')) {
+    mapGl.addSource('fleet-homes-heat-src', { type: 'geojson', data: emptyFC });
+    mapGl.addLayer({
+      id: 'fleet-homes-heat',
+      type: 'heatmap',
+      source: 'fleet-homes-heat-src',
+      paint: {
+        'heatmap-radius': 18,
+        'heatmap-intensity': 0.9,
+        'heatmap-opacity': 0.55,
+        'heatmap-color': [
+          'interpolate', ['linear'], ['heatmap-density'],
+          0, 'rgba(37,99,235,0)',
+          0.25, 'rgba(147,197,253,0.45)',
+          0.6, 'rgba(59,130,246,0.75)',
+          1, 'rgba(29,78,216,0.92)',
+        ],
+      },
     });
   }
 
@@ -1841,6 +1950,8 @@ function ensureMapLayers() {
 
 function buildMapGeoJSON(payload) {
   const routeFeatures = [];
+  const fleetSolidCol = document.documentElement.classList.contains('dark') ? '#60a5fa' : '#1d4ed8';
+  const usePlainFleetColor = activeMode === 'fleet';
   let minLat = 90, maxLat = -90, minLon = 180, maxLon = -180;
   for (const [coords, cIdx] of (payload.segs || [])) {
     if (coords.length < 4) continue;
@@ -1855,7 +1966,7 @@ function buildMapGeoJSON(payload) {
     }
     routeFeatures.push({
       type: 'Feature',
-      properties: { color: TRAFFIC_COLORS[cIdx] || TRAFFIC_COLORS[0] },
+      properties: { color: usePlainFleetColor ? fleetSolidCol : (TRAFFIC_COLORS[cIdx] || TRAFFIC_COLORS[0]) },
       geometry: { type: 'LineString', coordinates: line },
     });
   }
@@ -1899,12 +2010,17 @@ function updateFleetMapOverlay(fitRing = false) {
   if (!mapGl || !mapGlReady || mapUseFallback) return;
   ensureMapLayers();
   const ringSrc = mapGl.getSource('fleet-ring-src');
+  const corSrc = mapGl.getSource('fleet-corridors-src');
+  const heatSrc = mapGl.getSource('fleet-homes-heat-src');
   const poiSrc = mapGl.getSource('fleet-pois-src');
-  if (!ringSrc || !poiSrc) return;
+  if (!ringSrc || !poiSrc || !corSrc || !heatSrc) return;
 
+  const emptyFC = { type: 'FeatureCollection', features: [] };
   if (activeMode !== 'fleet') {
-    ringSrc.setData({ type: 'FeatureCollection', features: [] });
-    poiSrc.setData({ type: 'FeatureCollection', features: [] });
+    ringSrc.setData(emptyFC);
+    corSrc.setData(emptyFC);
+    heatSrc.setData(emptyFC);
+    poiSrc.setData(emptyFC);
     return;
   }
 
@@ -1925,34 +2041,85 @@ function updateFleetMapOverlay(fitRing = false) {
   }
   ringSrc.setData({ type: 'FeatureCollection', features: ringFeatures });
 
+  // Volume-only corridor lines (NO traffic colors); dim when a single driver is highlighted
+  const corFeatures = [];
+  let cMinLat = 90, cMaxLat = -90, cMinLon = 180, cMaxLon = -180;
+  if (fmap && Array.isArray(fmap.corridors)) {
+    for (const [flat, cnt, weight] of fmap.corridors) {
+      if (!flat || flat.length < 4) continue;
+      const line = [];
+      for (let i = 0; i < flat.length; i += 2) {
+        const la = flat[i], lo = flat[i + 1];
+        if (la < cMinLat) cMinLat = la;
+        if (la > cMaxLat) cMaxLat = la;
+        if (lo < cMinLon) cMinLon = lo;
+        if (lo > cMaxLon) cMaxLon = lo;
+        line.push([lo, la]);
+      }
+      corFeatures.push({
+        type: 'Feature',
+        properties: { count: cnt, weight: Number(weight) || 0 },
+        geometry: { type: 'LineString', coordinates: line },
+      });
+    }
+  }
+  corSrc.setData({ type: 'FeatureCollection', features: corFeatures });
+  if (mapGl.getLayer('fleet-corridors-line')) {
+    mapGl.setPaintProperty('fleet-corridors-line', 'line-opacity', selectedFleetDriverId ? 0.24 : 0.88);
+  }
+
+  // Homes use Heatmap for > 15 drivers (clean at 100-200 scale) or individual blue pins for <= 15
+  const homesList = (fmap && fmap.homes) || [];
+  const useHeat = homesList.length > 15;
+  const heatFeatures = useHeat
+    ? homesList.filter(p => isFinite(p.lat) && isFinite(p.lon)).map(p => ({
+        type: 'Feature',
+        properties: {},
+        geometry: { type: 'Point', coordinates: [p.lon, p.lat] },
+      }))
+    : [];
+  heatSrc.setData({ type: 'FeatureCollection', features: heatFeatures });
+
   const poiFeatures = [];
   if (fmap) {
-    const addPois = (arr, color, tag, r) => {
+    const maxVis = Math.max(
+      1,
+      ...[...(fmap.workplaces || []), ...(fmap.stores || [])].map(p => Number(p.visits || 0)),
+    );
+    const addPois = (arr, color, tag, baseR, scaleByVisits = false) => {
       for (const p of (arr || [])) {
         if (!isFinite(p.lat) || !isFinite(p.lon)) continue;
-        const drvStr = p.driver_id ? `<br/><span style="opacity:0.75">${p.driver_id}</span>` : '';
+        const vis = Number(p.visits || 0);
+        const r = scaleByVisits && vis > 0 ? baseR + 4.2 * Math.sqrt(vis / maxVis) : baseR;
+        const subStr = p.driver_id
+          ? `<br/><span style="opacity:0.75">${p.driver_id}</span>`
+          : (vis > 0 ? `<br/><span style="opacity:0.75">${vis} fleet visits</span>` : '');
         poiFeatures.push({
           type: 'Feature',
           properties: {
             color,
-            radius: r,
-            html: `<div style="font-size:11.5px;line-height:1.35;"><strong>${p.name}</strong><br/><span style="color:${color};font-weight:700;">${tag}</span>${drvStr}</div>`,
+            radius: Number(r.toFixed(1)),
+            html: `<div style="font-size:11.5px;line-height:1.35;"><strong>${p.name}</strong><br/><span style="color:${color};font-weight:700;">${tag}</span>${subStr}</div>`,
           },
           geometry: { type: 'Point', coordinates: [p.lon, p.lat] },
         });
       }
     };
-    addPois(fmap.stores, '#15803d', 'Store / Errand', 4.8);
-    addPois(fmap.workplaces, '#d97706', 'Office / Workplace', 5.6);
-    addPois(fmap.homes, '#2563eb', 'Driver Home', 5.0);
-    addPois(fmap.excursions, '#64748b', 'Weekend Excursion', 5.2);
+    addPois(fmap.stores, '#15803d', 'Store / Errand', 4.6, true);
+    addPois(fmap.workplaces, '#d97706', 'Office / Workplace', 5.2, true);
+    if (!useHeat) addPois(homesList, '#2563eb', 'Driver Home', 4.8, false);
+    addPois(fmap.excursions, '#64748b', 'Weekend Excursion', 5.0, false);
   }
   poiSrc.setData({ type: 'FeatureCollection', features: poiFeatures });
 
-  if (fitRing && ringLat !== null && ringLon !== null && ringKm > 0) {
-    const dLat = ringKm / 111.32;
-    const dLon = ringKm / (111.32 * Math.max(0.15, Math.cos(ringLat * Math.PI / 180)));
-    mapGl.fitBounds([[ringLon - dLon * 1.15, ringLat - dLat * 1.15], [ringLon + dLon * 1.15, ringLat + dLat * 1.15]], { padding: 36, maxZoom: 12.5, duration: 400 });
+  if (fitRing) {
+    if (ringLat !== null && ringLon !== null && ringKm > 0) {
+      const dLat = ringKm / 111.32;
+      const dLon = ringKm / (111.32 * Math.max(0.15, Math.cos(ringLat * Math.PI / 180)));
+      mapGl.fitBounds([[ringLon - dLon * 1.15, ringLat - dLat * 1.15], [ringLon + dLon * 1.15, ringLat + dLat * 1.15]], { padding: 36, maxZoom: 12.5, duration: 400 });
+    } else if (cMinLat < cMaxLat) {
+      mapGl.fitBounds([[cMinLon, cMinLat], [cMaxLon, cMaxLat]], { padding: 48, maxZoom: 12.5, duration: 400 });
+    }
   }
 }
 
@@ -2740,9 +2907,38 @@ function renderRoutePayload(payload, fitMap = false) {
   drawAll();
 }
 
-function selectFleetDriver(driverId, fitMap = true) {
-  if (!currentFleet || !currentFleet.driver_payloads) return;
-  const dp = currentFleet.driver_payloads[driverId];
+function showFullFleetMapView() {
+  selectedFleetDriverId = null;
+  document.querySelectorAll('#fleetTableWrap tr.drv-row').forEach(tr => tr.classList.remove('selected'));
+  if (mapGl && mapGlReady && !mapUseFallback) {
+    const emptyFC = { type: 'FeatureCollection', features: [] };
+    if (mapGl.getSource('route-src')) mapGl.getSource('route-src').setData(emptyFC);
+    if (mapGl.getSource('stops-src')) mapGl.getSource('stops-src').setData(emptyFC);
+    if (mapGl.getSource('vehicle-src')) mapGl.getSource('vehicle-src').setData(emptyFC);
+  }
+  const fmap = currentFleet && currentFleet.fleet_map;
+  const fl = currentFleet && currentFleet.fleet;
+  if (fl) {
+    $('mapBadge').textContent = `${(fmap && fmap.city_name) || fl.region_display || fl.region} · ${fl.n_drivers} drivers · Corridor Volume`;
+  }
+  updateFleetMapOverlay(true);
+}
+
+async function selectFleetDriver(driverId, fitMap = true) {
+  if (!currentFleet) return;
+  let dp = currentFleet.driver_payloads && currentFleet.driver_payloads[driverId];
+  if (!dp && currentFleet.fleet_id && isLive) {
+    setStatus(`Loading ${driverId} multi-day cycle…`);
+    try {
+      const r = await fetch(`/api/fleet/${encodeURIComponent(currentFleet.fleet_id)}/driver/${encodeURIComponent(driverId)}`, { cache: 'no-store' });
+      if (r.ok) {
+        dp = await r.json();
+        if (!currentFleet.driver_payloads) currentFleet.driver_payloads = {};
+        currentFleet.driver_payloads[driverId] = dp;
+        setStatus(`Loaded ${driverId}.`);
+      }
+    } catch (_) {}
+  }
   if (!dp) return;
   selectedFleetDriverId = driverId;
   document.querySelectorAll('#fleetTableWrap tr.drv-row').forEach(tr => {
@@ -2763,30 +2959,29 @@ function selectFleetDriver(driverId, fitMap = true) {
   drawAll();
 }
 
-function renderFleet(data) {
-  currentFleet = data;
-  const fl = data.fleet;
-  const sm = fl.summary;
-  const tc = fl.tier_counts;
-  const fmap = data.fleet_map;
-  const locLabel = (fmap && fmap.city_name) || fl.region_display || fl.region;
-  const poiCounts = fmap
-    ? `${(fmap.workplaces || []).length} offices · ${(fmap.stores || []).length} stores (${fmap.poi_source || 'curated'})`
-    : `${fl.days} days`;
+function renderFleetTable() {
+  if (!currentFleet || !currentFleet.fleet) return;
+  const fl = currentFleet.fleet;
+  const q = ($('fleetSearchInput') ? $('fleetSearchInput').value : '').trim().toLowerCase();
+  const tierF = $('fleetTierFilter') ? $('fleetTierFilter').value : 'all';
+  const archF = $('fleetArchFilter') ? $('fleetArchFilter').value : 'all';
+  const sortKey = $('fleetSortSel') ? $('fleetSortSel').value : 'id';
 
-  renderKPIs([
-    ['Fleet Size', `${fl.n_drivers} drivers`, `${fl.days}d · ${locLabel}`],
-    ['Total Trips', `${sm.total_trips}`, `${fmtDist(sm.total_distance_km)} total`],
-    ['Cohort Mix', `${tc.calm}C / ${tc.moderate}M / ${tc.aggressive}A`, '25% / 55% / 20% target'],
-    ['Charge / Fuel', `${sm.total_charge_stops} chg`, `Refuels: ${sm.total_refuel_stops}`],
-    ['Weather', `${fl.weather}`, `Surface: ${fl.weather_condition || 'auto'}`],
-    ['POIs', `${fmap ? (fmap.workplaces || []).length + (fmap.stores || []).length : 0} places`, poiCounts],
-  ]);
-  $('cliCode').textContent = data.cli_command || buildCliCommand();
-  if ($('fleetPoiBadge')) {
-    $('fleetPoiBadge').textContent = data.driver_payloads
-      ? `${poiCounts} · Click any driver row to inspect routes & multi-day cycle`
-      : 'Summary view';
+  let rows = (fl.drivers || []).slice();
+  if (tierF !== 'all') rows = rows.filter(d => d.driving_tier === tierF);
+  if (archF !== 'all') rows = rows.filter(d => (d.archetype || d.persona) === archF);
+  if (q) {
+    rows = rows.filter(d =>
+      `${d.driver_id} ${d.archetype || ''} ${d.persona || ''} ${d.home_name || ''} ${d.work_name || ''} ${d.plug_in_cadence || ''}`.toLowerCase().includes(q)
+    );
+  }
+  if (sortKey === 'dist_desc') rows.sort((a, b) => b.distance_km - a.distance_km);
+  else if (sortKey === 'trips_desc') rows.sort((a, b) => b.trips - a.trips);
+  else if (sortKey === 'spd_desc') rows.sort((a, b) => b.max_speed_kph - a.max_speed_kph);
+  else if (sortKey === 'chg_desc') rows.sort((a, b) => b.charge_stops - a.charge_stops);
+
+  if ($('fleetFilterCount')) {
+    $('fleetFilterCount').textContent = `Showing ${rows.length} of ${fl.drivers.length}`;
   }
 
   const su = speedUnit();
@@ -2797,12 +2992,13 @@ function renderFleet(data) {
     return str.split('(')[0].trim().slice(0, 28);
   };
   let html = `<table><thead><tr><th>Driver</th><th>Routine</th><th>Home → Work</th><th>Tier / z</th><th>Plug-In</th><th>Load</th><th>Trips</th><th>Distance</th><th>Mean / Max ${su}</th><th>Stops</th></tr></thead><tbody>`;
-  for (const d of fl.drivers) {
+  for (const d of rows) {
     const routine = String(d.archetype || d.persona || '').replace(/_/g, ' ');
     const hw = (d.home_name && d.work_name) ? `${shortPlace(d.home_name)} → ${shortPlace(d.work_name)}` : d.persona;
     const plug = String(d.plug_in_cadence || '-').replace(/_/g, ' ');
     const loadTxt = d.grade_load_factor && d.grade_load_factor > 1.05 ? `${Number(d.grade_load_factor).toFixed(1)}x` : '1.0x';
-    html += `<tr class="drv-row" data-drv-id="${d.driver_id}">
+    const selCls = d.driver_id === selectedFleetDriverId ? ' selected' : '';
+    html += `<tr class="drv-row${selCls}" data-drv-id="${d.driver_id}">
       <td><strong>${d.driver_id}</strong></td>
       <td>${routine}</td>
       <td title="${(d.home_name || '')} → ${(d.work_name || '')}">${hw}</td>
@@ -2821,14 +3017,456 @@ function renderFleet(data) {
   document.querySelectorAll('#fleetTableWrap tr.drv-row').forEach(tr => {
     tr.addEventListener('click', () => selectFleetDriver(tr.dataset.drvId, true));
   });
+}
 
-  if (data.driver_payloads && fl.drivers && fl.drivers.length) {
+function drawFleetStats() {
+  if (!currentFleet || !currentFleet.analytics) return;
+  const an = currentFleet.analytics;
+  const topC = $('fleetChartTop');
+  const botC = $('fleetChartBot');
+  if (!topC || !botC) return;
+
+  const fg = cssVar('--fg'), muted = cssVar('--muted'), grid = cssVar('--grid');
+  const isDark = document.documentElement.classList.contains('dark');
+  const panelBg = cssVar('--panel');
+  const colCalm = isDark ? '#38bdf8' : '#0284c7';
+  const colMod = isDark ? '#60a5fa' : '#2563eb';
+  const colAgg = isDark ? '#f87171' : '#dc2626';
+  const colTeal = cssVar('--ev-stroke');
+
+  if (fleetStatsTab === 'speed') {
+    const sh = an.speed_hist;
+    const ah = an.accel_hist;
+    if ($('fleetStatsSummary')) {
+      $('fleetStatsSummary').textContent = `P50 ${fmtSpd(sh.p50_kph)} · P85 ${fmtSpd(sh.p85_kph)} · P95 ${fmtSpd(sh.p95_kph)} · Idle ${sh.idle_pct}% · RMS ${ah.rms_mps2} m/s²`;
+    }
+
+    // TOP: Stacked Speed Distribution by Tier (Calm / Moderate / Aggressive)
+    const { ctx, w, h } = setupCanvas(topC, 170);
+    ctx.clearRect(0, 0, w, h);
+    const padL = 44, padR = 16, padT = 24, padB = 26;
+    const plotW = w - padL - padR, plotH = h - padT - padB;
+    const nBins = sh.all_pct.length;
+    const maxPct = Math.max(10, Math.ceil((Math.max(...sh.all_pct) + 2) / 5) * 5);
+
+    ctx.strokeStyle = grid; ctx.lineWidth = 1; ctx.font = '10.5px system-ui, sans-serif';
+    for (let i = 0; i <= 3; i++) {
+      const f = i / 3, y = padT + plotH * (1 - f);
+      ctx.beginPath(); ctx.moveTo(padL, y); ctx.lineTo(w - padR, y); ctx.stroke();
+      ctx.fillStyle = muted; ctx.textAlign = 'right';
+      ctx.fillText(Math.round(maxPct * f) + '%', padL - 6, y + 3.5);
+    }
+
+    const barW = plotW / nBins;
+    const gap = Math.max(1.5, barW * 0.16);
+    const hovIdx = fleetChartHover.top;
+    for (let i = 0; i < nBins; i++) {
+      const x = padL + i * barW + gap / 2;
+      const bw = Math.max(2, barW - gap);
+      let yCur = padT + plotH;
+      const segs = [
+        [sh.calm_pct[i] || 0, colCalm],
+        [sh.moderate_pct[i] || 0, colMod],
+        [sh.aggressive_pct[i] || 0, colAgg],
+      ];
+      for (const [val, col] of segs) {
+        const bh = (val / maxPct) * plotH;
+        if (bh <= 0.2) continue;
+        ctx.fillStyle = col;
+        ctx.globalAlpha = hovIdx === i ? 1.0 : 0.86;
+        ctx.fillRect(x, yCur - bh, bw, bh);
+        yCur -= bh;
+      }
+      ctx.globalAlpha = 1.0;
+      if (i === 0 || i % 2 === 1 || i === nBins - 1) {
+        ctx.fillStyle = muted; ctx.textAlign = 'center';
+        const lbl = i === 0 ? 'Idle'
+          : (speedUnit() === 'kph'
+            ? (i === nBins - 1 ? `${Math.round(sh.edges_mph[i] / KPH_TO_MPH)}+` : `${Math.round(sh.edges_mph[i] / KPH_TO_MPH)}`)
+            : (i === nBins - 1 ? '90+' : `${Math.round(sh.edges_mph[i])}`));
+        ctx.fillText(lbl, x + bw / 2, padT + plotH + 15);
+      }
+    }
+
+    // P50 / P85 / P95 vertical markers
+    const binXForMph = (mphVal) => {
+      const edges = sh.edges_mph;
+      for (let i = 0; i < nBins; i++) {
+        if (mphVal <= edges[i + 1] || i === nBins - 1) {
+          const frac = (mphVal - edges[i]) / Math.max(1, edges[i + 1] - edges[i]);
+          return padL + (i + Math.max(0, Math.min(1, frac))) * barW;
+        }
+      }
+      return padL + plotW;
+    };
+    ctx.save();
+    ctx.setLineDash([3, 3]);
+    ctx.font = '600 10px ui-monospace, SFMono-Regular, Menlo, monospace';
+    for (const [tag, kphVal] of [['P50', sh.p50_kph], ['P85', sh.p85_kph], ['P95', sh.p95_kph]]) {
+      const px = binXForMph(kphVal * KPH_TO_MPH);
+      ctx.strokeStyle = fg; ctx.lineWidth = 1;
+      ctx.beginPath(); ctx.moveTo(px, padT); ctx.lineTo(px, padT + plotH); ctx.stroke();
+      ctx.fillStyle = fg; ctx.textAlign = 'center';
+      ctx.fillText(tag, Math.min(w - padR - 14, Math.max(padL + 14, px)), padT + 10);
+    }
+    ctx.restore();
+
+    ctx.font = '600 11px system-ui, sans-serif';
+    ctx.textAlign = 'left'; ctx.fillStyle = fg; ctx.fillText(`Fleet Speed Distribution (% driving time, ${speedUnit()})`, padL + 2, 14);
+    ctx.textAlign = 'right';
+    ctx.fillStyle = colAgg; ctx.fillText('Aggressive', w - padR, 14);
+    ctx.fillStyle = colMod; ctx.fillText('Moderate · ', w - padR - 62, 14);
+    ctx.fillStyle = colCalm; ctx.fillText('Calm · ', w - padR - 118, 14);
+
+    if (hovIdx !== null && hovIdx >= 0 && hovIdx < nBins) {
+      const hx = padL + (hovIdx + 0.5) * barW;
+      const binLbl = speedUnit() === 'kph' && hovIdx > 0
+        ? (hovIdx === nBins - 1 ? `${Math.round(sh.edges_mph[hovIdx] / KPH_TO_MPH)}+ kph` : `${Math.round(sh.edges_mph[hovIdx] / KPH_TO_MPH)}-${Math.round(sh.edges_mph[hovIdx + 1] / KPH_TO_MPH)} kph`)
+        : `${sh.labels_mph[hovIdx]}${hovIdx > 0 ? ' mph' : ''}`;
+      drawCursorCallouts(ctx, hx, padL, plotW, padT, plotH, [
+        { y: padT + plotH - (sh.all_pct[hovIdx] / maxPct) * plotH, text: `${binLbl}: ${sh.all_pct[hovIdx].toFixed(1)}%`, color: colMod },
+      ], null);
+    }
+    topC._fleetPlot = { padL, plotW, nBins };
+
+    // BOTTOM: Acceleration Distribution (-4 to +4 m/s^2)
+    const b = setupCanvas(botC, 138);
+    const bctx = b.ctx, bw2 = b.w, bh2 = b.h;
+    bctx.clearRect(0, 0, bw2, bh2);
+    const bPadL = 44, bPadR = 16, bPadT = 22, bPadB = 24;
+    const bPlotW = bw2 - bPadL - bPadR, bPlotH = bh2 - bPadT - bPadB;
+    const nAcc = ah.pct.length;
+    const maxAccPct = Math.max(10, Math.ceil((Math.max(...ah.pct) + 2) / 5) * 5);
+
+    bctx.strokeStyle = grid; bctx.lineWidth = 1; bctx.font = '10.5px system-ui, sans-serif';
+    for (let i = 0; i <= 2; i++) {
+      const f = i / 2, y = bPadT + bPlotH * (1 - f);
+      bctx.beginPath(); bctx.moveTo(bPadL, y); bctx.lineTo(bw2 - bPadR, y); bctx.stroke();
+      bctx.fillStyle = muted; bctx.textAlign = 'right';
+      bctx.fillText(Math.round(maxAccPct * f) + '%', bPadL - 6, y + 3.5);
+    }
+    const aBarW = bPlotW / nAcc;
+    const aGap = Math.max(1.5, aBarW * 0.16);
+    const hovBot = fleetChartHover.bot;
+    for (let i = 0; i < nAcc; i++) {
+      const x = bPadL + i * aBarW + aGap / 2;
+      const wbar = Math.max(2, aBarW - aGap);
+      const bhv = (ah.pct[i] / maxAccPct) * bPlotH;
+      const midA = 0.5 * (ah.edges_mps2[i] + ah.edges_mps2[i + 1]);
+      bctx.fillStyle = midA < 0 ? colTeal : colMod;
+      bctx.globalAlpha = hovBot === i ? 1.0 : 0.84;
+      bctx.fillRect(x, bPadT + bPlotH - bhv, wbar, bhv);
+      bctx.globalAlpha = 1.0;
+      if (i % 2 === 0 || i === nAcc - 1) {
+        bctx.fillStyle = muted; bctx.textAlign = 'center';
+        bctx.fillText(`${ah.edges_mps2[i].toFixed(1)}`, x, bPadT + bPlotH + 14);
+      }
+    }
+    bctx.font = '600 11px system-ui, sans-serif';
+    bctx.textAlign = 'left'; bctx.fillStyle = fg; bctx.fillText('Longitudinal Acceleration Distribution (m/s²)', bPadL + 2, 13);
+    bctx.textAlign = 'right'; bctx.fillStyle = muted; bctx.fillText(`P05 ${ah.p05_mps2} · RMS ${ah.rms_mps2} · P95 +${ah.p95_mps2} m/s²`, bw2 - bPadR, 13);
+    if (hovBot !== null && hovBot >= 0 && hovBot < nAcc) {
+      const hx = bPadL + (hovBot + 0.5) * aBarW;
+      const lo = ah.edges_mps2[hovBot].toFixed(1), hi = ah.edges_mps2[hovBot + 1].toFixed(1);
+      drawCursorCallouts(bctx, hx, bPadL, bPlotW, bPadT, bPlotH, [
+        { y: bPadT + bPlotH - (ah.pct[hovBot] / maxAccPct) * bPlotH, text: `[${lo}, ${hi}] m/s²: ${ah.pct[hovBot].toFixed(1)}%`, color: colMod },
+      ], null);
+    }
+    botC._fleetPlot = { padL: bPadL, plotW: bPlotW, nBins: nAcc };
+  } else if (fleetStatsTab === 'diurnal') {
+    const di = an.diurnal;
+    const nTod = di.hours.length;
+    if ($('fleetStatsSummary')) {
+      const pkDrive = Math.max(...di.pct_driving);
+      const pkPlug = Math.max(...di.pct_plugged_in);
+      $('fleetStatsSummary').textContent = `Peak Driving ${pkDrive.toFixed(1)}% · Peak Plugged In ${pkPlug.toFixed(1)}% · Peak Load ${di.peak_charging_kw.toFixed(1)} kW`;
+    }
+
+    // TOP: % of Fleet Driving + Mean & P10-P90 Speed Band across 00:00-24:00
+    const { ctx, w, h } = setupCanvas(topC, 170);
+    ctx.clearRect(0, 0, w, h);
+    const padL = 46, padR = 46, padT = 24, padB = 24;
+    const plotW = w - padL - padR, plotH = h - padT - padB;
+    const maxDrv = Math.max(20, Math.ceil((Math.max(...di.pct_driving) + 5) / 10) * 10);
+    const maxSpd = speedUnit() === 'mph' ? 85 : 140;
+    const xOf = i => padL + (i / (nTod - 1)) * plotW;
+    const yDrv = v => padT + plotH - (Math.min(v, maxDrv) / maxDrv) * plotH;
+    const ySpd = kph => padT + plotH - (Math.min(convSpdKph(kph), maxSpd) / maxSpd) * plotH;
+
+    ctx.strokeStyle = grid; ctx.lineWidth = 1; ctx.font = '10.5px system-ui, sans-serif';
+    for (let i = 0; i <= 3; i++) {
+      const f = i / 3, y = padT + plotH * (1 - f);
+      ctx.beginPath(); ctx.moveTo(padL, y); ctx.lineTo(w - padR, y); ctx.stroke();
+      ctx.fillStyle = muted;
+      ctx.textAlign = 'right'; ctx.fillText(Math.round(maxDrv * f) + '%', padL - 6, y + 3.5);
+      ctx.textAlign = 'left'; ctx.fillText(Math.round(maxSpd * f), w - padR + 6, y + 3.5);
+    }
+    // % Driving area
+    ctx.beginPath(); ctx.moveTo(xOf(0), padT + plotH);
+    for (let i = 0; i < nTod; i++) ctx.lineTo(xOf(i), yDrv(di.pct_driving[i]));
+    ctx.lineTo(xOf(nTod - 1), padT + plotH); ctx.closePath();
+    ctx.fillStyle = isDark ? 'rgba(59,130,246,0.22)' : 'rgba(37,99,235,0.16)'; ctx.fill();
+    ctx.beginPath();
+    for (let i = 0; i < nTod; i++) { const x = xOf(i), y = yDrv(di.pct_driving[i]); if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y); }
+    ctx.strokeStyle = colMod; ctx.lineWidth = 2.0; ctx.stroke();
+
+    // P10-P90 speed band & Mean speed (only for active bins with speed > 0)
+    ctx.fillStyle = isDark ? 'rgba(45,212,191,0.16)' : 'rgba(15,118,110,0.13)';
+    for (let i = 0; i < nTod - 1; i++) {
+      if (di.speed_mean_kph[i] <= 0 || di.speed_mean_kph[i + 1] <= 0) continue;
+      ctx.beginPath();
+      ctx.moveTo(xOf(i), ySpd(di.speed_p90_kph[i]));
+      ctx.lineTo(xOf(i + 1), ySpd(di.speed_p90_kph[i + 1]));
+      ctx.lineTo(xOf(i + 1), ySpd(di.speed_p10_kph[i + 1]));
+      ctx.lineTo(xOf(i), ySpd(di.speed_p10_kph[i]));
+      ctx.closePath(); ctx.fill();
+    }
+    ctx.beginPath();
+    let started = false;
+    for (let i = 0; i < nTod; i++) {
+      if (di.speed_mean_kph[i] <= 0) { started = false; continue; }
+      const x = xOf(i), y = ySpd(di.speed_mean_kph[i]);
+      if (!started) { ctx.moveTo(x, y); started = true; } else ctx.lineTo(x, y);
+    }
+    ctx.strokeStyle = colTeal; ctx.lineWidth = 1.8; ctx.stroke();
+
+    for (let hr = 0; hr <= 24; hr += 4) {
+      const px = padL + (hr / 24) * plotW;
+      ctx.fillStyle = muted; ctx.textAlign = hr === 0 ? 'left' : (hr === 24 ? 'right' : 'center');
+      ctx.fillText(`${String(hr).padStart(2, '0')}:00`, px, padT + plotH + 15);
+    }
+    ctx.font = '600 11px system-ui, sans-serif';
+    ctx.textAlign = 'left'; ctx.fillStyle = colMod; ctx.fillText('Active Fleet Driving (%)', padL + 2, 14);
+    ctx.textAlign = 'right'; ctx.fillStyle = colTeal; ctx.fillText(`Mean & P10-P90 Speed (${speedUnit()})`, w - padR - 2, 14);
+
+    const hTop = fleetChartHover.top ?? fleetChartHover.bot;
+    if (hTop !== null && hTop >= 0 && hTop < nTod) {
+      const hx = xOf(hTop);
+      ctx.strokeStyle = fg; ctx.lineWidth = 1;
+      ctx.beginPath(); ctx.moveTo(hx, padT); ctx.lineTo(hx, padT + plotH); ctx.stroke();
+      const hrStr = `${String(Math.floor(di.hours[hTop])).padStart(2, '0')}:${di.hours[hTop] % 1 ? '30' : '00'}`;
+      const items = [{ y: yDrv(di.pct_driving[hTop]), text: `${di.pct_driving[hTop].toFixed(1)}% driving`, color: colMod }];
+      if (di.speed_mean_kph[hTop] > 0) {
+        items.push({ y: ySpd(di.speed_mean_kph[hTop]), text: `${fmtSpd(di.speed_mean_kph[hTop])} (${Math.round(convSpdKph(di.speed_p10_kph[hTop]))}-${Math.round(convSpdKph(di.speed_p90_kph[hTop]))})`, color: colTeal });
+      }
+      drawCursorCallouts(ctx, hx, padL, plotW, padT, plotH, items, hrStr);
+    }
+    topC._fleetPlot = { padL, plotW, nBins: nTod };
+
+    // BOTTOM: Aggregate Fleet Charging Power (kW) + % Plugged In across 00:00-24:00
+    const b = setupCanvas(botC, 138);
+    const bctx = b.ctx, bw2 = b.w, bh2 = b.h;
+    bctx.clearRect(0, 0, bw2, bh2);
+    const bPadL = 46, bPadR = 46, bPadT = 22, bPadB = 24;
+    const bPlotW = bw2 - bPadL - bPadR, bPlotH = bh2 - bPadT - bPadB;
+    const maxKw = Math.max(10, Math.ceil((Math.max(...di.charging_kw_total) + 2) / 10) * 10);
+    const bxOf = i => bPadL + (i / (nTod - 1)) * bPlotW;
+    const yKw = v => bPadT + bPlotH - (Math.min(v, maxKw) / maxKw) * bPlotH;
+    const yPlug = p => bPadT + bPlotH - (Math.min(100, p) / 100) * bPlotH;
+
+    bctx.strokeStyle = grid; bctx.lineWidth = 1; bctx.font = '10.5px system-ui, sans-serif';
+    for (let i = 0; i <= 2; i++) {
+      const f = i / 2, y = bPadT + bPlotH * (1 - f);
+      bctx.beginPath(); bctx.moveTo(bPadL, y); bctx.lineTo(bw2 - bPadR, y); bctx.stroke();
+      bctx.fillStyle = muted;
+      bctx.textAlign = 'right'; bctx.fillText(Math.round(maxKw * f) + ' kW', bPadL - 6, y + 3.5);
+      bctx.textAlign = 'left'; bctx.fillText(Math.round(100 * f) + '%', bw2 - bPadR + 6, y + 3.5);
+    }
+    const kwBarW = bPlotW / nTod;
+    for (let i = 0; i < nTod; i++) {
+      const bhv = (di.charging_kw_total[i] / maxKw) * bPlotH;
+      if (bhv <= 0.2) continue;
+      bctx.fillStyle = colMod; bctx.globalAlpha = hTop === i ? 0.95 : 0.72;
+      bctx.fillRect(bPadL + i * kwBarW + 1, bPadT + bPlotH - bhv, Math.max(2, kwBarW - 2), bhv);
+    }
+    bctx.globalAlpha = 1.0;
+
+    bctx.save(); bctx.setLineDash([4, 3]); bctx.strokeStyle = colTeal; bctx.lineWidth = 1.7;
+    bctx.beginPath();
+    for (let i = 0; i < nTod; i++) { const x = bxOf(i), y = yPlug(di.pct_plugged_in[i]); if (i === 0) bctx.moveTo(x, y); else bctx.lineTo(x, y); }
+    bctx.stroke(); bctx.restore();
+
+    for (let hr = 0; hr <= 24; hr += 4) {
+      const px = bPadL + (hr / 24) * bPlotW;
+      bctx.fillStyle = muted; bctx.textAlign = hr === 0 ? 'left' : (hr === 24 ? 'right' : 'center');
+      bctx.fillText(`${String(hr).padStart(2, '0')}:00`, px, bPadT + bPlotH + 15);
+    }
+    bctx.font = '600 11px system-ui, sans-serif';
+    bctx.textAlign = 'left'; bctx.fillStyle = colMod; bctx.fillText('Fleet Charging Load (kW)', bPadL + 2, 13);
+    bctx.textAlign = 'right'; bctx.fillStyle = colTeal; bctx.fillText('- - Plugged In (%)', bw2 - bPadR - 2, 13);
+
+    if (hTop !== null && hTop >= 0 && hTop < nTod) {
+      const hx = bxOf(hTop);
+      bctx.strokeStyle = fg; bctx.lineWidth = 1;
+      bctx.beginPath(); bctx.moveTo(hx, bPadT); bctx.lineTo(hx, bPadT + bPlotH); bctx.stroke();
+      const hrStr = `${String(Math.floor(di.hours[hTop])).padStart(2, '0')}:${di.hours[hTop] % 1 ? '30' : '00'}`;
+      drawCursorCallouts(bctx, hx, bPadL, bPlotW, bPadT, bPlotH, [
+        { y: yKw(di.charging_kw_total[hTop]), text: `${di.charging_kw_total[hTop].toFixed(1)} kW (${di.charging_kw_per_veh[hTop].toFixed(2)}/veh)`, color: colMod },
+        { y: yPlug(di.pct_plugged_in[hTop]), text: `${di.pct_plugged_in[hTop].toFixed(1)}% plugged`, color: colTeal },
+      ], hrStr);
+    }
+    botC._fleetPlot = { padL: bPadL, plotW: bPlotW, nBins: nTod };
+  } else {
+    // DAILY DISTANCE TAB
+    const dd = an.daily_distance;
+    if ($('fleetStatsSummary')) {
+      $('fleetStatsSummary').textContent = `Mean ${fmtDist(dd.mean_km)}/day · P50 ${fmtDist(dd.p50_km)} · P90 ${fmtDist(dd.p90_km)} · P95 ${fmtDist(dd.p95_km)}`;
+    }
+
+    // TOP: Daily Distance per Driver-Day Histogram
+    const { ctx, w, h } = setupCanvas(topC, 170);
+    ctx.clearRect(0, 0, w, h);
+    const padL = 44, padR = 16, padT = 24, padB = 26;
+    const plotW = w - padL - padR, plotH = h - padT - padB;
+    const nBins = dd.pct.length;
+    const maxPct = Math.max(15, Math.ceil((Math.max(...dd.pct) + 3) / 5) * 5);
+
+    ctx.strokeStyle = grid; ctx.lineWidth = 1; ctx.font = '10.5px system-ui, sans-serif';
+    for (let i = 0; i <= 3; i++) {
+      const f = i / 3, y = padT + plotH * (1 - f);
+      ctx.beginPath(); ctx.moveTo(padL, y); ctx.lineTo(w - padR, y); ctx.stroke();
+      ctx.fillStyle = muted; ctx.textAlign = 'right';
+      ctx.fillText(Math.round(maxPct * f) + '%', padL - 6, y + 3.5);
+    }
+
+    const barW = plotW / nBins;
+    const gap = Math.max(2, barW * 0.18);
+    const hovIdx = fleetChartHover.top;
+    for (let i = 0; i < nBins; i++) {
+      const x = padL + i * barW + gap / 2;
+      const bw = Math.max(4, barW - gap);
+      const bh = (dd.pct[i] / maxPct) * plotH;
+      ctx.fillStyle = i === 0 ? muted : colMod;
+      ctx.globalAlpha = hovIdx === i ? 1.0 : 0.85;
+      ctx.fillRect(x, padT + plotH - bh, bw, bh);
+      ctx.globalAlpha = 1.0;
+      ctx.fillStyle = muted; ctx.textAlign = 'center';
+      const lbl = i === 0 ? '0'
+        : (isImp()
+          ? dd.labels_mi[i]
+          : (i === nBins - 1 ? `${Math.round(dd.edges_mi[i] * MI_TO_KM)}+` : `${Math.round(dd.edges_mi[i] * MI_TO_KM)}-${Math.round(dd.edges_mi[i + 1] * MI_TO_KM)}`));
+      ctx.fillText(lbl, x + bw / 2, padT + plotH + 15);
+    }
+
+    ctx.font = '600 11px system-ui, sans-serif';
+    ctx.textAlign = 'left'; ctx.fillStyle = fg; ctx.fillText(`Daily Distance per Driver-Day (${distUnit()}/day)`, padL + 2, 14);
+    ctx.textAlign = 'right'; ctx.fillStyle = colMod; ctx.fillText(`P50 ${fmtDist(dd.p50_km)} · P95 ${fmtDist(dd.p95_km)}`, w - padR, 14);
+
+    if (hovIdx !== null && hovIdx >= 0 && hovIdx < nBins) {
+      const hx = padL + (hovIdx + 0.5) * barW;
+      const bLbl = isImp() ? `${dd.labels_mi[hovIdx]} mi` : (hovIdx === 0 ? '0 km' : `${Math.round(dd.edges_mi[hovIdx] * MI_TO_KM)}-${Math.round(dd.edges_mi[hovIdx + 1] * MI_TO_KM)} km`);
+      drawCursorCallouts(ctx, hx, padL, plotW, padT, plotH, [
+        { y: padT + plotH - (dd.pct[hovIdx] / maxPct) * plotH, text: `${bLbl}: ${dd.pct[hovIdx].toFixed(1)}% (${dd.counts[hovIdx]}d)`, color: colMod },
+      ], null);
+    }
+    topC._fleetPlot = { padL, plotW, nBins };
+
+    // BOTTOM: Horizontal Bar Chart of Mean Daily Distance by Routine Archetype
+    const b = setupCanvas(botC, 138);
+    const bctx = b.ctx, bw2 = b.w, bh2 = b.h;
+    bctx.clearRect(0, 0, bw2, bh2);
+    const entries = Object.entries(dd.by_archetype_mean_km || {});
+    bctx.font = '600 11px system-ui, sans-serif';
+    bctx.textAlign = 'left'; bctx.fillStyle = fg; bctx.fillText(`Mean Daily Distance by Routine Archetype (${distUnit()}/day)`, 12, 15);
+    if (entries.length) {
+      const maxKm = Math.max(10, ...entries.map(([, v]) => v));
+      const padL2 = 132, padR2 = 62, topY = 24, rowH = Math.min(20, (bh2 - topY - 8) / entries.length);
+      entries.sort((a, b2) => b2[1] - a[1]);
+      entries.forEach(([k, v], idx) => {
+        const y = topY + idx * rowH;
+        const barLen = ((bw2 - padL2 - padR2) * v) / maxKm;
+        bctx.font = '11px system-ui, sans-serif';
+        bctx.fillStyle = muted; bctx.textAlign = 'right';
+        bctx.fillText(k.replace(/_/g, ' '), padL2 - 8, y + rowH * 0.68);
+        bctx.fillStyle = colTeal; bctx.globalAlpha = 0.85;
+        bctx.fillRect(padL2, y + 3, Math.max(3, barLen), Math.max(6, rowH - 6));
+        bctx.globalAlpha = 1.0;
+        bctx.fillStyle = fg; bctx.textAlign = 'left';
+        bctx.font = '600 10.5px ui-monospace, SFMono-Regular, Menlo, monospace';
+        bctx.fillText(fmtDist(v) + '/d', padL2 + barLen + 6, y + rowH * 0.68);
+      });
+    }
+    botC._fleetPlot = null;
+  }
+}
+
+function renderFleet(data) {
+  currentFleet = data;
+  const fl = data.fleet;
+  const sm = fl.summary;
+  const tc = fl.tier_counts;
+  const an = data.analytics;
+  const fmap = data.fleet_map;
+  const locLabel = (fmap && fmap.city_name) || fl.region_display || fl.region;
+  const poiCounts = fmap
+    ? `${(fmap.workplaces || []).length} offices · ${(fmap.stores || []).length} stores (${fmap.poi_source || 'curated'})`
+    : `${fl.days} days`;
+
+  const ddKpi = an && an.daily_distance
+    ? ['Daily Dist (P50 / P95)', `${fmtDist(an.daily_distance.p50_km)} / ${fmtDist(an.daily_distance.p95_km)}`, `${fmtDist(sm.total_distance_km)} total · ${sm.total_trips} trips`]
+    : ['Total Trips', `${sm.total_trips}`, `${fmtDist(sm.total_distance_km)} total`];
+  const spdKpi = an && an.speed_hist
+    ? ['Fleet Speed (P50 / P85)', `${fmtSpd(an.speed_hist.p50_kph)} / ${fmtSpd(an.speed_hist.p85_kph)}`, `P95 ${fmtSpd(an.speed_hist.p95_kph)} · Idle ${an.speed_hist.idle_pct}%`]
+    : ['Weather', `${fl.weather}`, `Surface: ${fl.weather_condition || 'auto'}`];
+  const chgKpi = an && an.diurnal
+    ? ['Peak Charging Load', `${an.diurnal.peak_charging_kw.toFixed(1)} kW`, `${sm.total_charge_stops} chg · ${sm.total_refuel_stops} fuel stops`]
+    : ['Charge / Fuel', `${sm.total_charge_stops} chg`, `Refuels: ${sm.total_refuel_stops}`];
+
+  renderKPIs([
+    ['Fleet Size', `${fl.n_drivers} drivers`, `${fl.days}d · ${locLabel}`],
+    ddKpi,
+    spdKpi,
+    ['Cohort Mix', `${tc.calm}C / ${tc.moderate}M / ${tc.aggressive}A`, '25% / 55% / 20% target'],
+    chgKpi,
+    ['POIs', `${fmap ? (fmap.workplaces || []).length + (fmap.stores || []).length : 0} places`, poiCounts],
+  ]);
+  $('cliCode').textContent = data.cli_command || buildCliCommand();
+  if ($('fleetPoiBadge')) {
+    $('fleetPoiBadge').textContent = `${poiCounts} · Click a row to inspect driver or use Full Fleet view`;
+  }
+
+  // Populate Routine filter options dynamically
+  const archSel = $('fleetArchFilter');
+  if (archSel) {
+    const prev = archSel.value;
+    const arches = [...new Set((fl.drivers || []).map(d => d.archetype || d.persona).filter(Boolean))].sort();
+    archSel.innerHTML = '<option value="all">All Routines</option>';
+    for (const a of arches) {
+      const o = document.createElement('option');
+      o.value = a;
+      o.textContent = a.replace(/_/g, ' ');
+      archSel.appendChild(o);
+    }
+    if (arches.includes(prev)) archSel.value = prev;
+  }
+
+  renderFleetTable();
+  drawFleetStats();
+
+  // For large fleets (> 15 drivers), default to Full Fleet Corridor Volume Map (load driver_001 plots below);
+  // for small fleets, highlight driver_001 right away.
+  if (fl.n_drivers > 15) {
+    showFullFleetMapView();
+    if (data.driver_payloads && fl.drivers && fl.drivers.length) {
+      const dp0 = data.driver_payloads[fl.drivers[0].driver_id];
+      if (dp0) {
+        ensureProfileRangeFields(dp0);
+        currentPayload = dp0;
+        basePayload = structuredClone(dp0);
+        ptIdx = 0; hoverIdx = null;
+        xAxisMode = 'time';
+        $('xTimeBtn').classList.add('active'); $('xDistBtn').classList.remove('active');
+        resetZoom(false);
+        drawAll();
+      }
+    }
+  } else if (data.driver_payloads && fl.drivers && fl.drivers.length) {
     const firstId = (selectedFleetDriverId && data.driver_payloads[selectedFleetDriverId])
       ? selectedFleetDriverId
       : fl.drivers[0].driver_id;
     selectFleetDriver(firstId, true);
   } else {
-    updateFleetMapOverlay(true);
+    showFullFleetMapView();
   }
 }
 
@@ -3697,6 +4335,41 @@ $('resetPlugMixBtn').addEventListener('click', (ev) => {
   noteInputChangedWhileRunning();
 });
 $('vehTypeSel').addEventListener('change', () => updateFleetControlVisibility());
+$('showAllFleetBtn').addEventListener('click', () => showFullFleetMapView());
+document.querySelectorAll('[data-fstab]').forEach(btn => btn.addEventListener('click', () => {
+  fleetStatsTab = btn.dataset.fstab;
+  fleetChartHover = { top: null, bot: null };
+  document.querySelectorAll('[data-fstab]').forEach(b => b.classList.toggle('active', b.dataset.fstab === fleetStatsTab));
+  drawFleetStats();
+}));
+['fleetSearchInput', 'fleetTierFilter', 'fleetArchFilter', 'fleetSortSel'].forEach(id => {
+  const el = $(id);
+  if (!el) return;
+  el.addEventListener('input', () => renderFleetTable());
+  el.addEventListener('change', () => renderFleetTable());
+});
+for (const [key, cid] of [['top', 'fleetChartTop'], ['bot', 'fleetChartBot']]) {
+  const cv = $(cid);
+  if (!cv) continue;
+  cv.addEventListener('pointermove', (ev) => {
+    const fp = cv._fleetPlot;
+    if (!fp || !currentFleet) return;
+    const rect = cv.getBoundingClientRect();
+    const rx = ev.clientX - rect.left - fp.padL;
+    if (rx < 0 || rx > fp.plotW) {
+      if (fleetChartHover[key] !== null) { fleetChartHover[key] = null; drawFleetStats(); }
+      return;
+    }
+    const idx = Math.min(fp.nBins - 1, Math.max(0, Math.floor((rx / fp.plotW) * fp.nBins)));
+    if (fleetChartHover[key] !== idx) {
+      fleetChartHover[key] = idx;
+      drawFleetStats();
+    }
+  });
+  cv.addEventListener('pointerleave', () => {
+    if (fleetChartHover[key] !== null) { fleetChartHover[key] = null; drawFleetStats(); }
+  });
+}
 
 $('pickOrigBtn').addEventListener('click', () => setPickingTarget(pickingTarget === 'origin' ? null : 'origin'));
 $('pickDestBtn').addEventListener('click', () => setPickingTarget(pickingTarget === 'dest' ? null : 'dest'));
@@ -3800,6 +4473,7 @@ $('themeBtn').addEventListener('click', () => {
     mapGlReady = false;
     mapGl.setStyle(dark ? STYLE_DARK : STYLE_LIGHT, { diff: false });
   }
+  if (activeMode === 'fleet' && currentFleet) drawFleetStats();
   drawAll();
 });
 $('csvBtn').addEventListener('click', () => {
@@ -3827,6 +4501,7 @@ $('jsonBtn').addEventListener('click', () => {
 
 window.addEventListener('resize', () => {
   if (mapGl && !mapUseFallback) mapGl.resize();
+  if (activeMode === 'fleet' && currentFleet) drawFleetStats();
   drawAll();
 });
 
