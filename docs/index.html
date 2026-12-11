@@ -912,6 +912,20 @@
               <option value="residential_only">Residential Only (Shared Workplace)</option>
             </select>
           </div>
+          <div id="fleetSharedWorkField" class="field full fleet-only hidden">
+            <label>Shared Workplace Address <span style="color:var(--muted);font-weight:400;">(optional lock)</span></label>
+            <div class="place-row">
+              <span class="pin-tag" style="background:#d97706;">W</span>
+              <div class="place-input-wrap">
+                <input id="fleetSharedWorkInput" type="text" placeholder="Search office/campus or leave Auto…" autocomplete="off" />
+                <div id="fleetSharedWorkAc" class="ac-list hidden"></div>
+              </div>
+              <button id="pickSharedWorkBtn" type="button" class="pick-btn" title="Click map to pin shared workplace">
+                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="7"/><line x1="12" y1="2" x2="12" y2="5"/><line x1="12" y1="19" x2="12" y2="22"/><line x1="2" y1="12" x2="5" y2="12"/><line x1="19" y1="12" x2="22" y2="12"/></svg>
+              </button>
+              <button id="clearSharedWorkBtn" type="button" class="mini" title="Clear locked workplace (use Auto)" style="padding:4px 7px;font-size:12px;">×</button>
+            </div>
+          </div>
           <div class="field full fleet-only hidden">
             <label>Dispersion <span id="fleetDispVal" style="color:var(--accent)">5 (~20 homes · 12 offices)</span></label>
             <input id="fleetDispRange" type="range" min="1" max="10" step="1" value="5" />
@@ -1153,6 +1167,7 @@ let pickingTarget = null; // null | 'origin' | 'dest' | { stopIdx } | 'fleet_cit
 // Fleet state (any-city center, radius, custom percentage mixes, selected driver, stats tab)
 let fleetLocMode = 'region'; // 'region' | 'city'
 let fleetCenterPt = { lat: 30.2672, lon: -97.7431, name: 'Austin, TX' };
+let fleetSharedWorkPt = null; // { lat, lon, name } | null (locked shared workplace in residential_only mode)
 let selectedFleetDriverId = null;
 let fleetStatsTab = 'speed'; // 'speed' | 'diurnal' | 'daily'
 let fleetChartHover = { top: null, bot: null };
@@ -1336,10 +1351,12 @@ function updateFleetControlVisibility() {
   if ($('fleetDispVal') && $('fleetDispRange')) {
     const disp = Number($('fleetDispRange').value || 5);
     const dMode = $('fleetDispModeSel') ? $('fleetDispModeSel').value : 'both';
+    const isResOnly = isFleet && dMode === 'residential_only';
+    if ($('fleetSharedWorkField')) $('fleetSharedWorkField').classList.toggle('hidden', !isResOnly);
     const nDrv = Math.max(2, Number(($('fleetDrivers') && $('fleetDrivers').value) || 6));
     const estHomes = Math.min(nDrv, Math.max(2, disp * 4));
     const workTxt = dMode === 'residential_only'
-      ? '1 shared office'
+      ? (fleetSharedWorkPt ? '1 locked office' : '1 shared office')
       : `~${Math.max(2, Math.round(disp * 2.5))} offices`;
     $('fleetDispVal').textContent = `${disp} (${estHomes} homes · ${workTxt})`;
   }
@@ -1363,10 +1380,12 @@ function syncModeUI() {
 }
 
 // ---------- Geocoding & Reverse Geocoding ----------
-async function fetchGeocode(query) {
+async function fetchGeocode(query, biasPt = null) {
   const q = query.trim();
   if (q.length < 2) return [];
-  const c = (mapGl && mapGlReady) ? mapGl.getCenter() : null;
+  const c = (biasPt && isFinite(biasPt.lat) && isFinite(biasPt.lon))
+    ? { lat: biasPt.lat, lng: biasPt.lon }
+    : ((mapGl && mapGlReady) ? mapGl.getCenter() : null);
   if (isLive) {
     try {
       const qs = new URLSearchParams({ q, limit: '6' });
@@ -1535,10 +1554,60 @@ function attachAutocomplete(inputEl, listEl, onSelect) {
 }
 
 // ---------- Pick-on-Map Mode & Pin Synchronization ----------
+async function resolveSharedWorkplacePt(biasPt, cityShort) {
+  const inp = $('fleetSharedWorkInput');
+  if (!inp) return fleetSharedWorkPt;
+  const typed = inp.value.trim();
+  if (!typed) {
+    fleetSharedWorkPt = null;
+    return null;
+  }
+  if (fleetSharedWorkPt && typed.toLowerCase() === String(fleetSharedWorkPt.name || '').toLowerCase()) {
+    return fleetSharedWorkPt;
+  }
+  // Build smart query variants (e.g., "chrysler tech center" -> with city & "technology/technical center")
+  const variants = [];
+  if (cityShort && !typed.toLowerCase().includes(cityShort.toLowerCase())) {
+    variants.push(`${typed}, ${cityShort}`);
+  }
+  variants.push(typed);
+  if (/\btech\s+center\b/i.test(typed)) {
+    const t1 = typed.replace(/\btech\s+center\b/i, 'Technology Center');
+    const t2 = typed.replace(/\btech\s+center\b/i, 'Technical Center');
+    if (cityShort) { variants.push(`${t1}, ${cityShort}`, `${t2}, ${cityShort}`); }
+    variants.push(t1, t2);
+  }
+  let bestHit = null;
+  for (const vq of variants) {
+    const hits = await fetchGeocode(vq, biasPt);
+    if (!hits || !hits.length) continue;
+    // Prefer a hit within 120 km of the selected fleet city if available
+    const near = (biasPt && isFinite(biasPt.lat))
+      ? hits.find(h => _haversineKm(biasPt.lat, biasPt.lon, Number(h.lat), Number(h.lon)) <= 120)
+      : hits[0];
+    if (near) { bestHit = near; break; }
+    if (!bestHit) bestHit = hits[0];
+  }
+  if (bestHit) {
+    fleetSharedWorkPt = {
+      lat: Number(Number(bestHit.lat).toFixed(5)),
+      lon: Number(Number(bestHit.lon).toFixed(5)),
+      name: bestHit.short_name || bestHit.label || typed,
+    };
+    inp.value = fleetSharedWorkPt.name;
+    updateFleetControlVisibility();
+    refreshDraggableMarkers();
+    return fleetSharedWorkPt;
+  }
+  return fleetSharedWorkPt;
+}
+
 function setPickingTarget(target) {
   pickingTarget = target;
   $('pickOrigBtn').classList.toggle('picking', target === 'origin');
   $('pickDestBtn').classList.toggle('picking', target === 'dest');
+  if ($('pickFleetCityBtn')) $('pickFleetCityBtn').classList.toggle('picking', target === 'fleet_city');
+  if ($('pickSharedWorkBtn')) $('pickSharedWorkBtn').classList.toggle('picking', target === 'shared_work');
   document.querySelectorAll('.stop-pick-btn').forEach((b, i) => {
     b.classList.toggle('picking', target && typeof target === 'object' && target.stopIdx === i);
   });
@@ -1549,6 +1618,12 @@ function setPickingTarget(target) {
     bar.classList.add('picking');
   } else if (target === 'dest') {
     bar.textContent = 'Click anywhere on the map to place Destination (B)… (Esc to cancel)';
+    bar.classList.add('picking');
+  } else if (target === 'fleet_city') {
+    bar.textContent = 'Click anywhere on the map to set Fleet City Center (C)… (Esc to cancel)';
+    bar.classList.add('picking');
+  } else if (target === 'shared_work') {
+    bar.textContent = 'Click anywhere on the map to pin Shared Workplace (W)… (Esc to cancel)';
     bar.classList.add('picking');
   } else if (target && typeof target === 'object') {
     bar.textContent = `Click anywhere on the map to place Stop #${target.stopIdx + 1}… (Esc to cancel)`;
@@ -1657,6 +1732,27 @@ function refreshDraggableMarkers() {
         }
       });
       draggableMarkers.push(mk);
+    }
+    const dMode = $('fleetDispModeSel') ? $('fleetDispModeSel').value : 'both';
+    if (dMode === 'residential_only' && fleetSharedWorkPt && isFinite(fleetSharedWorkPt.lat) && isFinite(fleetSharedWorkPt.lon)) {
+      const wel = makePinElement('W', 'b');
+      wel.style.background = '#d97706';
+      wel.title = `${fleetSharedWorkPt.name} (drag to move locked shared workplace)`;
+      const wmk = new maplibregl.Marker({ element: wel, draggable: true, anchor: 'bottom' })
+        .setLngLat([fleetSharedWorkPt.lon, fleetSharedWorkPt.lat])
+        .addTo(mapGl);
+      wmk.on('dragend', async () => {
+        const ll = wmk.getLngLat();
+        fleetSharedWorkPt = { lat: Number(ll.lat.toFixed(5)), lon: Number(ll.lng.toFixed(5)), name: `${ll.lat.toFixed(4)}, ${ll.lng.toFixed(4)}` };
+        if ($('fleetSharedWorkInput')) $('fleetSharedWorkInput').value = fleetSharedWorkPt.name;
+        noteInputChangedWhileRunning();
+        const rev = await fetchReverse(ll.lat, ll.lng);
+        if (rev && rev.short_name) {
+          fleetSharedWorkPt.name = rev.short_name;
+          if ($('fleetSharedWorkInput')) $('fleetSharedWorkInput').value = rev.short_name;
+        }
+      });
+      draggableMarkers.push(wmk);
     }
     return;
   }
@@ -1791,6 +1887,21 @@ function initMapGl() {
     mapGl.on('click', async (e) => {
       const { lat, lng } = e.lngLat;
       if (activeMode === 'fleet') {
+        if (pickingTarget === 'shared_work') {
+          fleetSharedWorkPt = { lat: Number(lat.toFixed(5)), lon: Number(lng.toFixed(5)), name: `${lat.toFixed(4)}, ${lng.toFixed(4)}` };
+          if ($('fleetSharedWorkInput')) $('fleetSharedWorkInput').value = fleetSharedWorkPt.name;
+          setPickingTarget(null);
+          updateFleetControlVisibility();
+          refreshDraggableMarkers();
+          noteInputChangedWhileRunning();
+          setStatus(`Shared workplace pinned (${fleetSharedWorkPt.name}). Click Run Simulation.`);
+          const rev = await fetchReverse(lat, lng);
+          if (rev && rev.short_name) {
+            fleetSharedWorkPt.name = rev.short_name;
+            if ($('fleetSharedWorkInput')) $('fleetSharedWorkInput').value = rev.short_name;
+          }
+          return;
+        }
         if (pickingTarget === 'fleet_city' || fleetLocMode === 'city') {
           if (mapGl.getLayer('fleet-pois-circle')) {
             const poiHits = mapGl.queryRenderedFeatures(e.point, { layers: ['fleet-pois-circle'] });
@@ -3232,6 +3343,14 @@ async function runClientFleetDemo() {
       .map(p => ({ lat: p.lat, lon: p.lon }));
 
     let worksPool = [...baseWorks, ...poiData.works];
+    if (dispMode === 'residential_only') {
+      const lockedWp = await resolveSharedWorkplacePt({ lat: cLat, lon: cLon }, shortCity);
+      if (runSeq !== simRunSeq) return;
+      if (lockedWp && isFinite(lockedWp.lat) && isFinite(lockedWp.lon)) {
+        worksPool = [{ name: lockedWp.name, lat: lockedWp.lat, lon: lockedWp.lon }];
+        landSeeds.push({ lat: lockedWp.lat, lon: lockedWp.lon });
+      }
+    }
     setSimProgressUI(true, 15, `Validating land & road feasibility near ${shortCity}…`, (performance.now() - startedAt) / 1000);
     while (worksPool.length < targetWorks) {
       const idx = worksPool.length;
@@ -3241,8 +3360,10 @@ async function runClientFleetDemo() {
       landSeeds.push({ lat: pt.lat, lon: pt.lon });
     }
     if (dispMode === 'residential_only') {
-      worksPool.sort((a, b) => _haversineKm(cLat, cLon, a.lat, a.lon) - _haversineKm(cLat, cLon, b.lat, b.lon));
-      worksPool = worksPool.slice(0, 1);
+      if (worksPool.length > 1) {
+        worksPool.sort((a, b) => _haversineKm(cLat, cLon, a.lat, a.lon) - _haversineKm(cLat, cLon, b.lat, b.lon));
+        worksPool = worksPool.slice(0, 1);
+      }
     } else {
       worksPool = worksPool.slice(0, targetWorks);
     }
@@ -3342,13 +3463,13 @@ async function runClientFleetDemo() {
       driverSpecs.push({ drvId, arch, plug, home: hub, work: chosenW, routeKey, tier, z: Number(z.toFixed(2)), loadF, seed: seed + (i + 1) * 37 });
     }
 
-    // Route unique Home->Work pairs via public OSRM (up to 28 real calls, concurrency 4)
+    // Route unique Home->Work pairs via public OSRM (up to 40 real calls, concurrency 5)
     const pairs = Array.from(pairMap.entries()).sort((a, b) => b[1].count - a[1].count);
     const routes = {};
-    const maxOsrm = Math.min(pairs.length, 28);
+    const maxOsrm = Math.min(pairs.length, 40);
     let donePairs = 0, osrmOkCount = 0;
     const queue = pairs.slice(0, maxOsrm);
-    const workers = Array.from({ length: Math.min(4, Math.max(1, queue.length)) }, async () => {
+    const workers = Array.from({ length: Math.min(5, Math.max(1, queue.length)) }, async () => {
       while (queue.length && runSeq === simRunSeq) {
         const [rKey, info] = queue.shift();
         const rt = await _osrmClientRoute(info.home.lat, info.home.lon, info.work.lat, info.work.lon, abortCtrl.signal);
@@ -3678,7 +3799,7 @@ async function runSimulation() {
     return;
   }
 
-  // If user typed a new city in Fleet City mode without clicking autocomplete, geocode it first
+  // If user typed a new city or shared workplace without clicking autocomplete, geocode first
   if (activeMode === 'fleet' && ($('fleetLocModeSel') && $('fleetLocModeSel').value === 'city') && $('fleetCityInput')) {
     const typed = $('fleetCityInput').value.trim();
     if (typed.length >= 2 && (!fleetCenterPt || typed.toLowerCase() !== String(fleetCenterPt.name || '').toLowerCase())) {
@@ -3689,6 +3810,11 @@ async function runSimulation() {
         refreshDraggableMarkers();
       }
     }
+  }
+  if (activeMode === 'fleet' && $('fleetDispModeSel') && $('fleetDispModeSel').value === 'residential_only') {
+    const bias = (fleetLocMode === 'city' && fleetCenterPt) ? fleetCenterPt : null;
+    const cShort = (fleetLocMode === 'city' && fleetCenterPt) ? String(fleetCenterPt.name || '').split(',')[0].trim() : '';
+    await resolveSharedWorkplacePt(bias, cShort);
   }
 
   // Cancel any prior in-flight simulation cleanly before starting the new one
@@ -3779,6 +3905,9 @@ async function runSimulation() {
         radius_km: parseFloat(($('fleetRadiusRange') && $('fleetRadiusRange').value) || '28'),
         dispersion: parseInt(($('fleetDispRange') && $('fleetDispRange').value) || '5', 10),
         dispersion_mode: ($('fleetDispModeSel') && $('fleetDispModeSel').value) || 'both',
+        shared_workplace: ($('fleetDispModeSel') && $('fleetDispModeSel').value === 'residential_only' && fleetSharedWorkPt)
+          ? { lat: fleetSharedWorkPt.lat, lon: fleetSharedWorkPt.lon, name: fleetSharedWorkPt.name }
+          : null,
         drivers: parseInt($('fleetDrivers').value || '6', 10),
         days: parseInt($('fleetDays').value || '7', 10),
         start_date: $('fleetStartDate').value,
@@ -5340,10 +5469,42 @@ attachAutocomplete($('fleetCityInput'), $('fleetCityAc'), (sel) => {
   noteInputChangedWhileRunning();
   setStatus(`Fleet center set to ${sel.name}. Click Run Simulation.`);
 });
+attachAutocomplete($('fleetSharedWorkInput'), $('fleetSharedWorkAc'), (sel) => {
+  fleetSharedWorkPt = { lat: sel.lat, lon: sel.lon, name: sel.name };
+  $('fleetSharedWorkInput').value = sel.name;
+  updateFleetControlVisibility();
+  refreshDraggableMarkers();
+  noteInputChangedWhileRunning();
+  setStatus(`Shared workplace locked to ${sel.name}. Click Run Simulation.`);
+});
+$('fleetSharedWorkInput').addEventListener('input', () => {
+  if (!$('fleetSharedWorkInput').value.trim()) {
+    fleetSharedWorkPt = null;
+    updateFleetControlVisibility();
+    refreshDraggableMarkers();
+  }
+  noteInputChangedWhileRunning();
+});
+$('pickSharedWorkBtn').addEventListener('click', () => {
+  setPickingTarget(pickingTarget === 'shared_work' ? null : 'shared_work');
+  if (pickingTarget === 'shared_work') setStatus('Click anywhere on the map to pin the shared workplace.');
+});
+$('clearSharedWorkBtn').addEventListener('click', () => {
+  fleetSharedWorkPt = null;
+  if ($('fleetSharedWorkInput')) $('fleetSharedWorkInput').value = '';
+  updateFleetControlVisibility();
+  refreshDraggableMarkers();
+  noteInputChangedWhileRunning();
+  setStatus('Shared workplace cleared (Auto nearest core office).');
+});
 $('pickFleetCityBtn').addEventListener('click', () => {
   setPickingTarget(pickingTarget === 'fleet_city' ? null : 'fleet_city');
-  $('pickFleetCityBtn').classList.toggle('picking', pickingTarget === 'fleet_city');
   if (pickingTarget === 'fleet_city') setStatus('Click anywhere on the map to set the fleet city center.');
+});
+$('fleetDispModeSel').addEventListener('change', () => {
+  updateFleetControlVisibility();
+  refreshDraggableMarkers();
+  noteInputChangedWhileRunning();
 });
 $('fleetLocModeSel').addEventListener('change', () => {
   updateFleetControlVisibility();

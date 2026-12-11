@@ -447,6 +447,7 @@ def build_city_fleet_region(
     n_drivers: int = 6,
     dispersion: int = 5,
     dispersion_mode: Literal["both", "residential_only"] = "both",
+    shared_workplace: dict[str, Any] | None = None,
     archetype_mix: dict[str, float] | None = None,
     rng: np.random.Generator | None = None,
     cache_dir: Path | str = "cache",
@@ -537,9 +538,16 @@ def build_city_fleet_region(
         land_seeds.append((slat, slon))
 
     if disp_mode == "residential_only":
-        # Pick 1 flagship workplace nearest to the metro core so all commuters converge on a shared campus/office
-        workplaces.sort(key=lambda w: _haversine_km(center_lat, center_lon, float(w["lat"]), float(w["lon"])))
-        work_hubs = workplaces[:1]
+        if isinstance(shared_workplace, dict) and shared_workplace.get("lat") is not None and shared_workplace.get("lon") is not None:
+            sw_lat = float(shared_workplace["lat"])
+            sw_lon = float(shared_workplace["lon"])
+            sw_name = str(shared_workplace.get("name") or f"Shared Workplace ({sw_lat:.4f}, {sw_lon:.4f})").strip()
+            work_hubs = [{"name": sw_name, "lat": sw_lat, "lon": sw_lon, "category": "office"}]
+            land_seeds.append((sw_lat, sw_lon))
+        else:
+            # Pick 1 flagship workplace nearest to the metro core so all commuters converge on a shared campus/office
+            workplaces.sort(key=lambda w: _haversine_km(center_lat, center_lon, float(w["lat"]), float(w["lon"])))
+            work_hubs = workplaces[:1]
     else:
         work_hubs = workplaces[: min(target_works, len(workplaces))]
     store_hubs = stores[: min(target_stores, len(stores))]
@@ -770,6 +778,7 @@ def expand_curated_fleet_region(
     n_drivers: int,
     dispersion: int = 5,
     dispersion_mode: Literal["both", "residential_only"] = "both",
+    shared_workplace: dict[str, Any] | None = None,
     archetype_mix: dict[str, float] | None = None,
     rng: np.random.Generator | None = None,
     cache_dir: Path | str = "cache",
@@ -820,7 +829,21 @@ def expand_curated_fleet_region(
     # Build workplace pool: curated first, then real OSM offices inside bbox
     work_ids: list[str] = [a.id for a in base_works]
     if disp_mode == "residential_only":
-        work_ids = work_ids[:1] if work_ids else []
+        if isinstance(shared_workplace, dict) and shared_workplace.get("lat") is not None and shared_workplace.get("lon") is not None:
+            sw_lat = float(shared_workplace["lat"])
+            sw_lon = float(shared_workplace["lon"])
+            sw_name = str(shared_workplace.get("name") or f"Shared Workplace ({sw_lat:.4f}, {sw_lon:.4f})").strip()
+            anchors["shared_work_01"] = GeoPoint(
+                id="shared_work_01",
+                name=sw_name,
+                lat=round(sw_lat, 5),
+                lon=round(sw_lon, 5),
+                location_type="work",
+                charger_kw=7.2,
+            )
+            work_ids = ["shared_work_01"]
+        else:
+            work_ids = work_ids[:1] if work_ids else []
     else:
         extra_works = [w for w in (pois.get("workplaces") or []) if _in_bbox(float(w["lat"]), float(w["lon"]))]
         if extra_works:

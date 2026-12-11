@@ -1533,7 +1533,40 @@ def test_fleet_dispersion_and_residential_only_mode(tmp_path):
     assert _NON_RESIDENTIAL_ROAD_RE.search("I-90 Express")
     assert not _NON_RESIDENTIAL_ROAD_RE.search("West Roscoe Street")
 
-    # All placed city home hubs stay clear of every workplace hub (>= 0.55 km)
+    # All placed city home hubs stay clear of every workplace hub (>= 0.30 km)
     for h in poi_high["homes"]:
         for w in poi_high["workplaces"]:
             assert _haversine_km(h["lat"], h["lon"], w["lat"], w["lon"]) >= 0.30
+
+    # 5. Locked shared workplace address in residential_only mode (e.g., Chrysler Tech Center in Auburn Hills)
+    locked_ctc = {"name": "Chrysler Technology Center", "lat": 42.6552, "lon": -83.2292}
+    reg_ctc, da_ctc, poi_ctc = build_city_fleet_region(
+        center_lat=42.6875,
+        center_lon=-83.2341,
+        city_name="Auburn Hills, MI",
+        radius_km=25.0,
+        n_drivers=20,
+        dispersion=5,
+        dispersion_mode="residential_only",
+        shared_workplace=locked_ctc,
+        rng=np.random.default_rng(13),
+        cache_dir=tmp_path / "cache",
+        use_overpass=False,
+    )
+    assert poi_ctc["shared_workplace"] == "Chrysler Technology Center"
+    assert len(poi_ctc["workplaces"]) == 1
+    assert abs(poi_ctc["workplaces"][0]["lat"] - 42.6552) < 1e-4
+    assert all(reg_ctc.anchors[d["work_id"]].name == "Chrysler Technology Center" for d in da_ctc)
+
+    det_ctc, det_da_ctc, det_poi_ctc = expand_curated_fleet_region(
+        METRO_DETROIT_NORTH,
+        n_drivers=10,
+        dispersion=5,
+        dispersion_mode="residential_only",
+        shared_workplace=locked_ctc,
+        rng=np.random.default_rng(13),
+        cache_dir=tmp_path / "cache",
+        use_overpass=False,
+    )
+    assert det_poi_ctc["shared_workplace"] == "Chrysler Technology Center"
+    assert all(det_ctc.anchors[d["work_id"]].name == "Chrysler Technology Center" for d in det_da_ctc)

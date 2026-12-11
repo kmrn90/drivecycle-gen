@@ -927,6 +927,12 @@ class _StudioState:
         dispersion = int(np.clip(int(body.get("dispersion", 5)), 1, 10))
         dispersion_mode_raw = str(body.get("dispersion_mode", "both"))
         dispersion_mode = "residential_only" if dispersion_mode_raw == "residential_only" else "both"
+        sw_raw = body.get("shared_workplace")
+        shared_workplace = (
+            {"lat": float(sw_raw["lat"]), "lon": float(sw_raw["lon"]), "name": str(sw_raw.get("name") or "").strip()}
+            if isinstance(sw_raw, dict) and sw_raw.get("lat") is not None and sw_raw.get("lon") is not None
+            else None
+        )
         center_raw = body.get("center")
         driver_anchors: list[dict[str, Any]] | None = None
         poi_summary: dict[str, Any] | None = None
@@ -947,6 +953,7 @@ class _StudioState:
                     n_drivers=n_drivers,
                     dispersion=dispersion,
                     dispersion_mode=dispersion_mode,  # type: ignore[arg-type]
+                    shared_workplace=shared_workplace,
                     archetype_mix=archetype_mix,
                     rng=np.random.default_rng(seed),
                     cache_dir=self.cache_dir,
@@ -966,6 +973,7 @@ class _StudioState:
                     n_drivers=n_drivers,
                     dispersion=dispersion,
                     dispersion_mode=dispersion_mode,  # type: ignore[arg-type]
+                    shared_workplace=shared_workplace,
                     archetype_mix=archetype_mix,
                     rng=np.random.default_rng(seed),
                     cache_dir=self.cache_dir,
