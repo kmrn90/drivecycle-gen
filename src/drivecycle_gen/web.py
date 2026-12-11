@@ -23,7 +23,7 @@ from urllib.parse import parse_qs, urlparse
 
 import numpy as np
 
-from drivecycle_gen.city_fleet import build_city_fleet_region
+from drivecycle_gen.city_fleet import build_city_fleet_region, expand_curated_fleet_region
 from drivecycle_gen.cli import parse_location, parse_stop_spec
 from drivecycle_gen.elevation import MetroDetroitTerrainProvider, OpenTopoDataProvider
 from drivecycle_gen.fleet_stats import compute_fleet_analytics
@@ -924,6 +924,9 @@ class _StudioState:
         )
 
         location_mode = str(body.get("location_mode", "region"))
+        dispersion = int(np.clip(int(body.get("dispersion", 5)), 1, 10))
+        dispersion_mode_raw = str(body.get("dispersion_mode", "both"))
+        dispersion_mode = "residential_only" if dispersion_mode_raw == "residential_only" else "both"
         center_raw = body.get("center")
         driver_anchors: list[dict[str, Any]] | None = None
         poi_summary: dict[str, Any] | None = None
@@ -942,21 +945,36 @@ class _StudioState:
                     city_name=c_name,
                     radius_km=rad_km,
                     n_drivers=n_drivers,
+                    dispersion=dispersion,
+                    dispersion_mode=dispersion_mode,  # type: ignore[arg-type]
                     archetype_mix=archetype_mix,
                     rng=np.random.default_rng(seed),
                     cache_dir=self.cache_dir,
                     use_overpass=use_ov,
                 )
             provider = self.get_provider("us_cross_country", router="osrm")
-            router_used = f"OSRM + Overpass POIs ({poi_summary.get('poi_source', 'overpass')})"
+            router_used = f"OSRM + Real POIs ({poi_summary.get('poi_source', 'osm_photon')})"
             flt_start = 15.0
             cli_region_str = f"custom_city({c_name})"
         else:
-            region = get_region(str(body.get("region", "colorado_i70_corridor")))
-            provider = self.get_provider(region.name)
-            router_used = f"OSMnx · {region.display_name}"
-            flt_start = 6.0
-            cli_region_str = region.name
+            base_reg = get_region(str(body.get("region", "colorado_i70_corridor")))
+            use_ov = bool(body.get("use_overpass", True))
+            poi_rep = progress.subrange(2.0, 10.0) if progress is not None else None
+            with activate_progress(poi_rep):
+                region, driver_anchors, poi_summary = expand_curated_fleet_region(
+                    base_region=base_reg,
+                    n_drivers=n_drivers,
+                    dispersion=dispersion,
+                    dispersion_mode=dispersion_mode,  # type: ignore[arg-type]
+                    archetype_mix=archetype_mix,
+                    rng=np.random.default_rng(seed),
+                    cache_dir=self.cache_dir,
+                    use_overpass=use_ov,
+                )
+            provider = self.get_provider(base_reg.name)
+            router_used = f"OSMnx · {base_reg.display_name}"
+            flt_start = 10.0
+            cli_region_str = base_reg.name
 
         flt_dt = 1.0 if n_drivers > 25 else (0.5 if (location_mode == "city" or n_drivers > 10) else 0.25)
         flt_rep = progress.subrange(flt_start, 88.0) if progress is not None else None

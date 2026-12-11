@@ -1433,3 +1433,91 @@ def test_custom_fleet_mixes_and_any_city_poi_builder(tmp_path):
     assert len(an["accel_hist"]["pct"]) == 20 and an["accel_hist"]["rms_mps2"] > 0.0
     assert len(an["diurnal"]["hours"]) == 48
     assert an["daily_distance"]["p95_km"] >= an["daily_distance"]["p50_km"] >= 0.0
+
+
+def test_fleet_dispersion_and_residential_only_mode(tmp_path):
+    """Dispersion scales residential/workplace hubs, and residential_only converges commuters on one shared workplace."""
+    from drivecycle_gen.city_fleet import build_city_fleet_region, expand_curated_fleet_region
+
+    # 1. City mode: dispersion=8 spreads into far more home & office hubs than dispersion=2
+    _, da_low, poi_low = build_city_fleet_region(
+        center_lat=30.2672,
+        center_lon=-97.7431,
+        city_name="Austin, TX",
+        radius_km=25.0,
+        n_drivers=24,
+        dispersion=2,
+        dispersion_mode="both",
+        rng=np.random.default_rng(7),
+        cache_dir=tmp_path / "cache",
+        use_overpass=False,
+    )
+    _, da_high, poi_high = build_city_fleet_region(
+        center_lat=30.2672,
+        center_lon=-97.7431,
+        city_name="Austin, TX",
+        radius_km=25.0,
+        n_drivers=24,
+        dispersion=8,
+        dispersion_mode="both",
+        rng=np.random.default_rng(7),
+        cache_dir=tmp_path / "cache",
+        use_overpass=False,
+    )
+    assert poi_high["n_home_hubs"] > poi_low["n_home_hubs"]
+    assert poi_high["n_work_hubs"] > poi_low["n_work_hubs"]
+    assert len({d["home_id"] for d in da_high}) > len({d["home_id"] for d in da_low})
+    assert len({d["work_id"] for d in da_high}) > len({d["work_id"] for d in da_low})
+    assert poi_high["shared_workplace"] is None
+
+    # 2. City mode: residential_only spreads homes across neighborhoods while converging all drivers on 1 shared workplace
+    reg_res, da_res, poi_res = build_city_fleet_region(
+        center_lat=30.2672,
+        center_lon=-97.7431,
+        city_name="Austin, TX",
+        radius_km=25.0,
+        n_drivers=16,
+        dispersion=6,
+        dispersion_mode="residential_only",
+        rng=np.random.default_rng(11),
+        cache_dir=tmp_path / "cache",
+        use_overpass=False,
+    )
+    assert poi_res["dispersion_mode"] == "residential_only"
+    assert poi_res["n_work_hubs"] == 1
+    assert len(poi_res["workplaces"]) == 1
+    assert poi_res["shared_workplace"] == poi_res["workplaces"][0]["name"]
+    assert len({d["work_id"] for d in da_res}) == 1
+    assert len({d["home_id"] for d in da_res}) >= 12
+    assert all(reg_res.anchors[d["work_id"]].name == poi_res["shared_workplace"] for d in da_res)
+
+    # 3. Curated Metro Detroit region: residential_only vs both dispersion stay inside region bbox
+    det_res, det_da_res, det_poi_res = expand_curated_fleet_region(
+        METRO_DETROIT_NORTH,
+        n_drivers=12,
+        dispersion=5,
+        dispersion_mode="residential_only",
+        rng=np.random.default_rng(5),
+        cache_dir=tmp_path / "cache",
+        use_overpass=False,
+    )
+    assert det_poi_res["n_work_hubs"] == 1
+    assert det_poi_res["shared_workplace"] is not None
+    assert len({d["work_id"] for d in det_da_res}) == 1
+    assert len({d["home_id"] for d in det_da_res}) >= 8
+    for home in det_poi_res["homes"]:
+        assert METRO_DETROIT_NORTH.south <= home["lat"] <= METRO_DETROIT_NORTH.north
+        assert METRO_DETROIT_NORTH.west <= home["lon"] <= METRO_DETROIT_NORTH.east
+
+    _, det_da_both, det_poi_both = expand_curated_fleet_region(
+        METRO_DETROIT_NORTH,
+        n_drivers=12,
+        dispersion=8,
+        dispersion_mode="both",
+        rng=np.random.default_rng(5),
+        cache_dir=tmp_path / "cache",
+        use_overpass=False,
+    )
+    assert det_poi_both["n_work_hubs"] >= 10
+    assert len({d["work_id"] for d in det_da_both}) >= 4
+    assert det_poi_both["shared_workplace"] is None

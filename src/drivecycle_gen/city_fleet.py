@@ -8,7 +8,7 @@ import math
 import os
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 import numpy as np
 import requests
@@ -133,7 +133,7 @@ def discover_city_pois(
     lat_r = round(float(center_lat), 3)
     lon_r = round(float(center_lon), 3)
     rad_r = int(round(max(8.0, min(60.0, float(radius_km)))))
-    key = hashlib.sha256(f"pois_v2|{lat_r}|{lon_r}|{rad_r}".encode()).hexdigest()[:16]
+    key = hashlib.sha256(f"pois_v3|{lat_r}|{lon_r}|{rad_r}".encode()).hexdigest()[:16]
     cache_file = cdir / f"pois_{key}.json"
     if cache_file.exists():
         try:
@@ -142,6 +142,30 @@ def discover_city_pois(
                 return cached
         except Exception:
             pass
+    # Also remember any legacy v2 or nearby cached POI file as an instant fallback if Photon/Overpass is down
+    nearby_fallback: dict[str, Any] | None = None
+    key_v2 = hashlib.sha256(f"pois_v2|{lat_r}|{lon_r}|{rad_r}".encode()).hexdigest()[:16]
+    v2_file = cdir / f"pois_{key_v2}.json"
+    if v2_file.exists():
+        try:
+            cand = json.loads(v2_file.read_text())
+            if cand.get("workplaces") and cand.get("stores"):
+                nearby_fallback = cand
+        except Exception:
+            pass
+    if nearby_fallback is None:
+        best_d = 25.0
+        for p in sorted(cdir.glob("pois_*.json")):
+            try:
+                cand = json.loads(p.read_text())
+                if not (cand.get("workplaces") and cand.get("stores")):
+                    continue
+                d_km = _haversine_km(lat_r, lon_r, float(cand.get("center_lat", 999.0)), float(cand.get("center_lon", 999.0)))
+                if d_km < best_d:
+                    best_d = d_km
+                    nearby_fallback = cand
+            except Exception:
+                continue
 
     workplaces: list[dict[str, Any]] = []
     stores: list[dict[str, Any]] = []
@@ -149,33 +173,42 @@ def discover_city_pois(
     source = "synthetic"
 
     if use_overpass:
-        dlat = min(rad_r, 32) / 111.32
-        dlon = min(rad_r, 32) / (111.32 * max(0.15, math.cos(math.radians(lat_r))))
+        dlat = min(rad_r, 40) / 111.32
+        dlon = min(rad_r, 40) / (111.32 * max(0.15, math.cos(math.radians(lat_r))))
         bbox_ph = f"{lon_r - dlon:.4f},{lat_r - dlat:.4f},{lon_r + dlon:.4f},{lat_r + dlat:.4f}"
         city_tok = (city_name.split(",")[0].strip() if city_name else "") or "center"
 
-        # 1. Fast parallel Photon OSM bbox+tag queries (~0.8s total)
+        # 1. Fast parallel Photon OSM bbox+tag queries (~1.2s total, cached on disk)
         jobs: list[tuple[str, str, str, int]] = [
             ("work", city_tok, "office", 15),
             ("work", "center", "office", 15),
+            ("work", "plaza", "office", 12),
+            ("work", "tower", "office", 12),
+            ("work", "group", "office", 12),
             ("work", "medical", "amenity:hospital", 12),
             ("work", "university", "amenity:university", 10),
-            ("work", "tech", "office", 10),
+            ("work", "tech", "office", 12),
             ("store", "market", "shop:supermarket", 15),
             ("store", "grocery", "shop:supermarket", 12),
             ("store", "store", "shop:department_store", 12),
-            ("store", "center", "shop:mall", 10),
+            ("store", "center", "shop:mall", 12),
             ("store", "foods", "shop:supermarket", 10),
-            ("store", "depot", "shop:doityourself", 8),
+            ("store", "depot", "shop:doityourself", 10),
             ("hood", "north", "place:neighbourhood", 12),
             ("hood", "south", "place:neighbourhood", 12),
             ("hood", "east", "place:neighbourhood", 12),
             ("hood", "west", "place:neighbourhood", 12),
             ("hood", "park", "place:neighbourhood", 12),
             ("hood", "hills", "place:suburb", 12),
+            ("hood", "heights", "place:neighbourhood", 12),
+            ("hood", "creek", "place:neighbourhood", 12),
+            ("hood", "ridge", "place:neighbourhood", 12),
+            ("hood", "oak", "highway:residential", 12),
+            ("hood", "maple", "highway:residential", 12),
+            ("hood", "lake", "place:suburb", 12),
         ]
 
-        with ThreadPoolExecutor(max_workers=6) as pool:
+        with ThreadPoolExecutor(max_workers=4) as pool:
             futs = {
                 pool.submit(_photon_bbox_query, q, bbox_ph, tag, lim, 5.0): kind
                 for kind, q, tag, lim in jobs
@@ -194,9 +227,9 @@ def discover_city_pois(
                 else:
                     neighborhoods.extend(rows)
 
-        workplaces = _dedupe_pois(workplaces, min_sep_km=0.6, limit=30)
-        stores = _dedupe_pois(stores, min_sep_km=0.6, limit=30)
-        neighborhoods = _dedupe_pois(neighborhoods, min_sep_km=1.2, limit=35)
+        workplaces = _dedupe_pois(workplaces, min_sep_km=0.55, limit=48)
+        stores = _dedupe_pois(stores, min_sep_km=0.55, limit=36)
+        neighborhoods = _dedupe_pois(neighborhoods, min_sep_km=0.9, limit=56)
         if workplaces or stores:
             source = "osm_photon"
 
@@ -249,6 +282,9 @@ def discover_city_pois(
             stores = _dedupe_pois(stores, min_sep_km=0.6, limit=30)
             neighborhoods = _dedupe_pois(neighborhoods, min_sep_km=1.2, limit=35)
 
+    if not workplaces and not stores and nearby_fallback is not None:
+        return nearby_fallback
+
     result = {
         "center_lat": lat_r,
         "center_lon": lon_r,
@@ -272,13 +308,24 @@ def build_city_fleet_region(
     city_name: str,
     radius_km: float = 28.0,
     n_drivers: int = 6,
+    dispersion: int = 5,
+    dispersion_mode: Literal["both", "residential_only"] = "both",
     archetype_mix: dict[str, float] | None = None,
     rng: np.random.Generator | None = None,
     cache_dir: Path | str = "cache",
     use_overpass: bool = True,
 ) -> tuple[RegionSpec, list[dict[str, Any]], dict[str, Any]]:
-    """Build a dynamic `RegionSpec` with real named offices, stores, and homes for any city on Earth."""
+    """Build a dynamic `RegionSpec` with real named offices, stores, and homes for any city on Earth.
+
+    `dispersion` (1..10) controls how many distinct residential areas and offices/stores are sampled
+    across `radius_km`. Setting `dispersion_mode="residential_only"` disperses homes across the metro
+    area while assigning commuters to a single shared workplace.
+    """
     rng = rng or np.random.default_rng(42)
+    disp = int(np.clip(int(dispersion), 1, 10))
+    disp_mode: Literal["both", "residential_only"] = (
+        "residential_only" if dispersion_mode == "residential_only" else "both"
+    )
     prog = get_active_progress()
     if prog is not None:
         prog.report(2.0, f"Discovering offices, stores & neighborhoods near {city_name}…", force=True)
@@ -305,15 +352,19 @@ def build_city_fleet_region(
     if neighborhoods:
         neighborhoods = [neighborhoods[i] for i in rng.permutation(len(neighborhoods))]
 
-    # Guarantee enough workplaces (6) and stores (8) even in sparse or offline areas
+    target_works = 1 if disp_mode == "residential_only" else max(2, int(round(disp * 2.5)))
+    target_stores = max(4, int(round(6 + disp * 1.4)))
+    n_home_hubs = min(n_drivers, max(2, disp * 4))
+
+    # Guarantee enough workplaces and stores even in sparse or offline areas
     short_city = city_name.split(",")[0].strip() or "Metro"
-    dir_labels = ["Central", "North", "East", "South", "West", "Midtown", "Heights", "Parkway"]
-    while len(workplaces) < 6:
+    dir_labels = ["Central", "North", "East", "South", "West", "Midtown", "Heights", "Parkway", "Uptown", "Westside", "Eastside", "Commons"]
+    while len(workplaces) < target_works:
         idx_w = len(workplaces)
-        ang = (idx_w / 6.0) * 2.0 * math.pi + float(rng.uniform(-0.25, 0.25))
-        dist = float(rng.uniform(0.08 * rad_km, 0.55 * rad_km))
+        ang = (idx_w / max(1, target_works)) * 2.0 * math.pi + float(rng.uniform(-0.25, 0.25))
+        dist = float(rng.uniform(0.06 * rad_km, 0.65 * rad_km))
         wlat, wlon = _offset_latlon(center_lat, center_lon, dist, ang)
-        if use_overpass:
+        if use_overpass and idx_w < 8:
             wlat, wlon = _snap_to_road_osrm(wlat, wlon)
         workplaces.append({
             "name": f"{short_city} {dir_labels[idx_w % len(dir_labels)]} Business Park",
@@ -323,12 +374,12 @@ def build_city_fleet_region(
         })
 
     store_fallbacks = ["Market Plaza", "Town Center Retail", "Crossing Shopping Center", "Commons Grocery", "Square Shops", "Promenade Retail", "Station Market", "Village Plaza"]
-    while len(stores) < 8:
+    while len(stores) < target_stores:
         idx_s = len(stores)
-        ang = (idx_s / 8.0) * 2.0 * math.pi + float(rng.uniform(-0.2, 0.2))
-        dist = float(rng.uniform(0.15 * rad_km, 0.72 * rad_km))
+        ang = (idx_s / max(1, target_stores)) * 2.0 * math.pi + float(rng.uniform(-0.2, 0.2))
+        dist = float(rng.uniform(0.15 * rad_km, 0.78 * rad_km))
         slat, slon = _offset_latlon(center_lat, center_lon, dist, ang)
-        if use_overpass:
+        if use_overpass and idx_s < 8:
             slat, slon = _snap_to_road_osrm(slat, slon)
         stores.append({
             "name": f"{short_city} {store_fallbacks[idx_s % len(store_fallbacks)]}",
@@ -337,9 +388,13 @@ def build_city_fleet_region(
             "category": "retail",
         })
 
-    # Keep compact shared hubs (up to 8 workplaces + 10 stores) so multi-day route caching stays fast
-    work_hubs = workplaces[: min(8, len(workplaces))]
-    store_hubs = stores[: min(10, len(stores))]
+    if disp_mode == "residential_only":
+        # Pick 1 flagship workplace nearest to the metro core so all commuters converge on a shared campus/office
+        workplaces.sort(key=lambda w: _haversine_km(center_lat, center_lon, float(w["lat"]), float(w["lon"])))
+        work_hubs = workplaces[:1]
+    else:
+        work_hubs = workplaces[: min(target_works, len(workplaces))]
+    store_hubs = stores[: min(target_stores, len(stores))]
 
     anchors: dict[str, GeoPoint] = {}
     work_ids: list[str] = []
@@ -394,35 +449,45 @@ def build_city_fleet_region(
             charger_kw=150.0,
         )
 
-    # Create residential home routing hubs (capped at 16 for fast OSRM cache reuse at 50-200 driver scale)
+    # Create `n_home_hubs` distinct residential areas scaled by `dispersion` (up to 40 hubs),
     # while still giving every driver a unique residential coordinate for the fleet Home Heatmap.
-    n_home_hubs = min(n_drivers, 16)
     home_hub_ids: list[str] = []
     for h_i in range(n_home_hubs):
         check_active_cancelled()
         hid = f"home_{h_i + 1:02d}"
+        from_real_poi = False
         if neighborhoods and h_i < len(neighborhoods):
             nb = neighborhoods[h_i]
-            hlat, hlon = _offset_latlon(float(nb["lat"]), float(nb["lon"]), float(rng.uniform(0.3, 1.2)), float(rng.uniform(0.0, 2.0 * math.pi)))
+            hlat, hlon = _offset_latlon(float(nb["lat"]), float(nb["lon"]), float(rng.uniform(0.25, 1.1)), float(rng.uniform(0.0, 2.0 * math.pi)))
             hname = f"Home ({nb['name']})"
+            from_real_poi = True
         elif neighborhoods:
             nb = neighborhoods[h_i % len(neighborhoods)]
-            hlat, hlon = _offset_latlon(float(nb["lat"]), float(nb["lon"]), float(rng.uniform(0.8, 2.2)), float(rng.uniform(0.0, 2.0 * math.pi)))
+            hlat, hlon = _offset_latlon(float(nb["lat"]), float(nb["lon"]), float(rng.uniform(0.8, 2.5)), float(rng.uniform(0.0, 2.0 * math.pi)))
             hname = f"Home ({nb['name']} #{h_i + 1})"
+            from_real_poi = True
         else:
             ang = (h_i / max(1, n_home_hubs)) * 2.0 * math.pi + float(rng.uniform(-0.25, 0.25))
-            dist_frac = rng.uniform(0.25, 0.85)
+            dist_frac = rng.uniform(0.18, 0.90)
             hlat, hlon = _offset_latlon(center_lat, center_lon, rad_km * float(dist_frac), ang)
-            hname = f"Home ({short_city} {dir_labels[h_i % len(dir_labels)]})"
+            hname = f"Home ({short_city} {dir_labels[h_i % len(dir_labels)]} #{h_i + 1})"
             if use_overpass and h_i < 8:
                 try:
                     rev = reverse_geocode(hlat, hlon, cache_dir=cache_dir, timeout_s=2.5)
-                    if rev and rev.get("short_name"):
-                        hname = f"Home ({rev['short_name']})"
+                    sn = str((rev or {}).get("short_name") or "").strip()
+                    if sn and any(ch.isalpha() for ch in sn):
+                        hname = f"Home ({sn})"
                 except Exception:
                     pass
-        if use_overpass:
+        # Real OSM neighborhood/street nodes are already on land; only road-snap synthetic radial points
+        if use_overpass and not from_real_poi and h_i < 16:
             hlat, hlon = _snap_to_road_osrm(hlat, hlon)
+        # Ensure residential home is never on top of the shared workplace in residential_only mode
+        if disp_mode == "residential_only" and work_ids:
+            sw = anchors[work_ids[0]]
+            if _haversine_km(hlat, hlon, sw.lat, sw.lon) < 1.8:
+                ang_away = (h_i / max(1, n_home_hubs)) * 2.0 * math.pi + 0.4
+                hlat, hlon = _offset_latlon(sw.lat, sw.lon, float(rng.uniform(3.5, max(5.0, rad_km * 0.45))), ang_away)
         anchors[hid] = GeoPoint(
             id=hid,
             name=hname,
@@ -515,6 +580,11 @@ def build_city_fleet_region(
         "center_lon": round(float(center_lon), 5),
         "radius_km": round(rad_km, 1),
         "poi_source": pois.get("source", "synthetic"),
+        "dispersion": disp,
+        "dispersion_mode": disp_mode,
+        "n_home_hubs": len(home_hub_ids),
+        "n_work_hubs": len(work_ids),
+        "shared_workplace": anchors[work_ids[0]].name if (disp_mode == "residential_only" and work_ids) else None,
         "homes": home_pois_out,
         "workplaces": [
             {"id": wid, "name": anchors[wid].name, "lat": anchors[wid].lat, "lon": anchors[wid].lon, "kind": "work"}
@@ -530,3 +600,240 @@ def build_city_fleet_region(
         ],
     }
     return region, driver_anchors, poi_summary
+
+
+def expand_curated_fleet_region(
+    base_region: RegionSpec,
+    n_drivers: int,
+    dispersion: int = 5,
+    dispersion_mode: Literal["both", "residential_only"] = "both",
+    archetype_mix: dict[str, float] | None = None,
+    rng: np.random.Generator | None = None,
+    cache_dir: Path | str = "cache",
+    use_overpass: bool = True,
+) -> tuple[RegionSpec, list[dict[str, Any]], dict[str, Any]]:
+    """Expand a curated region (Metro Detroit / Colorado I-70) with dispersed real residential & office hubs."""
+    rng = rng or np.random.default_rng(42)
+    disp = int(np.clip(int(dispersion), 1, 10))
+    disp_mode: Literal["both", "residential_only"] = (
+        "residential_only" if dispersion_mode == "residential_only" else "both"
+    )
+
+    # Metro core centers & radii inside each curated region's cached OSMnx graph
+    if base_region.name == "colorado_i70_corridor":
+        c_lat, c_lon, rad_km, city_label = 39.72, -105.00, 22.0, "Denver, CO"
+    elif base_region.name == "metro_detroit_north":
+        c_lat, c_lon, rad_km, city_label = 42.50, -83.14, 18.0, "Troy, MI"
+    else:
+        c_lat = 0.5 * (base_region.north + base_region.south)
+        c_lon = 0.5 * (base_region.east + base_region.west)
+        rad_km = 20.0
+        city_label = base_region.display_name
+
+    pois = discover_city_pois(
+        center_lat=c_lat,
+        center_lon=c_lon,
+        radius_km=rad_km,
+        city_name=city_label,
+        cache_dir=cache_dir,
+        use_overpass=use_overpass,
+    )
+
+    def _in_bbox(la: float, lo: float) -> bool:
+        return (base_region.south + 0.01) <= la <= (base_region.north - 0.01) and (base_region.west + 0.01) <= lo <= (base_region.east - 0.01)
+
+    anchors: dict[str, GeoPoint] = dict(base_region.anchors)
+
+    # Base curated work, store, home, and excursion IDs
+    base_works = [a for a in base_region.anchors.values() if a.location_type == "work"]
+    base_stores = [a for a in base_region.anchors.values() if a.location_type == "errand"]
+    base_homes = [a for a in base_region.anchors.values() if a.location_type == "home"]
+    base_excursions = [a for a in base_region.anchors.values() if a.location_type in ("other", "charger")]
+
+    target_works = 1 if disp_mode == "residential_only" else max(len(base_works), int(round(disp * 2.2)))
+    target_stores = max(len(base_stores), int(round(5 + disp * 1.2)))
+    n_home_hubs = min(n_drivers, max(len(base_homes) or 2, disp * 4))
+
+    # Build workplace pool: curated first, then real OSM offices inside bbox
+    work_ids: list[str] = [a.id for a in base_works]
+    if disp_mode == "residential_only":
+        work_ids = work_ids[:1] if work_ids else []
+    else:
+        extra_works = [w for w in (pois.get("workplaces") or []) if _in_bbox(float(w["lat"]), float(w["lon"]))]
+        if extra_works:
+            extra_works = [extra_works[i] for i in rng.permutation(len(extra_works))]
+        for wp in extra_works:
+            if len(work_ids) >= target_works:
+                break
+            wid = f"disp_work_{len(work_ids) + 1:02d}"
+            anchors[wid] = GeoPoint(
+                id=wid,
+                name=str(wp["name"]),
+                lat=float(wp["lat"]),
+                lon=float(wp["lon"]),
+                location_type="work",
+                charger_kw=7.2,
+            )
+            work_ids.append(wid)
+        # Ensure high dispersion still generates distinct office zones inside the region even if offline
+        office_labels = ["North", "South", "East", "West", "Midtown", "Tech Park", "Commerce", "Plaza", "Corporate", "Center"]
+        short_lbl = city_label.split(",")[0].strip() or "Metro"
+        w_fb = 0
+        while len(work_ids) < target_works:
+            wid = f"disp_work_{len(work_ids) + 1:02d}"
+            ang = (w_fb / max(1, target_works)) * 2.0 * math.pi + float(rng.uniform(-0.25, 0.25))
+            wlat, wlon = _offset_latlon(c_lat, c_lon, rad_km * float(rng.uniform(0.12, 0.72)), ang)
+            wlat = float(np.clip(wlat, base_region.south + 0.015, base_region.north - 0.015))
+            wlon = float(np.clip(wlon, base_region.west + 0.015, base_region.east - 0.015))
+            anchors[wid] = GeoPoint(
+                id=wid,
+                name=f"{short_lbl} {office_labels[w_fb % len(office_labels)]} Office #{w_fb + 1}",
+                lat=round(wlat, 5),
+                lon=round(wlon, 5),
+                location_type="work",
+                charger_kw=7.2,
+            )
+            work_ids.append(wid)
+            w_fb += 1
+    if not work_ids:
+        first_any = next(iter(base_region.anchors.values()))
+        work_ids = [first_any.id]
+
+    # Build store pool
+    store_ids: list[str] = [a.id for a in base_stores]
+    extra_stores = [s for s in (pois.get("stores") or []) if _in_bbox(float(s["lat"]), float(s["lon"]))]
+    if extra_stores:
+        extra_stores = [extra_stores[i] for i in rng.permutation(len(extra_stores))]
+    for st in extra_stores:
+        if len(store_ids) >= target_stores:
+            break
+        sid = f"disp_store_{len(store_ids) + 1:02d}"
+        anchors[sid] = GeoPoint(
+            id=sid,
+            name=str(st["name"]),
+            lat=float(st["lat"]),
+            lon=float(st["lon"]),
+            location_type="errand",
+            charger_kw=0.0,
+        )
+        store_ids.append(sid)
+    if not store_ids:
+        store_ids = list(work_ids)
+
+    # Build dispersed residential home hubs inside the curated region's metro core
+    home_hub_ids: list[str] = [a.id for a in base_homes]
+    extra_hoods = [n for n in (pois.get("neighborhoods") or []) if _in_bbox(float(n["lat"]), float(n["lon"]))]
+    if extra_hoods:
+        extra_hoods = [extra_hoods[i] for i in rng.permutation(len(extra_hoods))]
+    dir_labels = ["North", "South", "East", "West", "Central", "Heights", "Hills", "Park", "Valley", "Ridge"]
+    h_idx = 0
+    while len(home_hub_ids) < n_home_hubs:
+        hid = f"disp_home_{len(home_hub_ids) + 1:02d}"
+        if extra_hoods and h_idx < len(extra_hoods):
+            nb = extra_hoods[h_idx]
+            hlat, hlon = _offset_latlon(float(nb["lat"]), float(nb["lon"]), float(rng.uniform(0.2, 0.9)), float(rng.uniform(0.0, 2.0 * math.pi)))
+            hname = f"Home ({nb['name']})"
+        elif extra_hoods:
+            nb = extra_hoods[h_idx % len(extra_hoods)]
+            hlat, hlon = _offset_latlon(float(nb["lat"]), float(nb["lon"]), float(rng.uniform(0.7, 1.8)), float(rng.uniform(0.0, 2.0 * math.pi)))
+            hname = f"Home ({nb['name']} #{h_idx + 1})"
+        else:
+            ang = (h_idx / max(1, n_home_hubs)) * 2.0 * math.pi + float(rng.uniform(-0.25, 0.25))
+            hlat, hlon = _offset_latlon(c_lat, c_lon, rad_km * float(rng.uniform(0.18, 0.80)), ang)
+            hname = f"Home ({city_label.split(',')[0]} {dir_labels[h_idx % len(dir_labels)]} #{h_idx + 1})"
+        hlat = float(np.clip(hlat, base_region.south + 0.015, base_region.north - 0.015))
+        hlon = float(np.clip(hlon, base_region.west + 0.015, base_region.east - 0.015))
+        if disp_mode == "residential_only" and work_ids:
+            sw = anchors[work_ids[0]]
+            if _haversine_km(hlat, hlon, sw.lat, sw.lon) < 1.8:
+                ang_away = (h_idx / max(1, n_home_hubs)) * 2.0 * math.pi + 0.5
+                hlat, hlon = _offset_latlon(sw.lat, sw.lon, float(rng.uniform(3.5, 9.0)), ang_away)
+                hlat = float(np.clip(hlat, base_region.south + 0.015, base_region.north - 0.015))
+                hlon = float(np.clip(hlon, base_region.west + 0.015, base_region.east - 0.015))
+        anchors[hid] = GeoPoint(
+            id=hid,
+            name=hname,
+            lat=round(hlat, 5),
+            lon=round(hlon, 5),
+            location_type="home",
+            charger_kw=7.2,
+        )
+        home_hub_ids.append(hid)
+        h_idx += 1
+
+    excursion_ids = [a.id for a in base_excursions] or work_ids[:1]
+    arch_defaults = {k: float(v["default_pct"]) for k, v in FLEET_ARCHETYPES.items()}
+    driver_anchors: list[dict[str, Any]] = []
+    home_pois_out: list[dict[str, Any]] = []
+
+    for idx in range(n_drivers):
+        arch = sample_weighted_key(archetype_mix, arch_defaults, rng)
+        hid = home_hub_ids[idx % len(home_hub_ids)]
+        hub_pt = anchors[hid]
+        if idx < len(home_hub_ids):
+            d_lat, d_lon = hub_pt.lat, hub_pt.lon
+        else:
+            d_lat, d_lon = _offset_latlon(hub_pt.lat, hub_pt.lon, float(rng.uniform(0.25, 1.3)), float(rng.uniform(0.0, 2.0 * math.pi)))
+        home_pois_out.append({
+            "id": f"drv_home_{idx + 1:03d}",
+            "name": hub_pt.name,
+            "lat": d_lat,
+            "lon": d_lon,
+            "kind": "home",
+            "driver_id": f"driver_{idx + 1:03d}",
+        })
+
+        w_by_dist = sorted(
+            work_ids,
+            key=lambda wid: _haversine_km(hub_pt.lat, hub_pt.lon, anchors[wid].lat, anchors[wid].lon),
+        )
+        if disp_mode == "residential_only" or len(w_by_dist) == 1:
+            chosen_work = w_by_dist[0]
+        elif arch == "long_commuter":
+            chosen_work = str(rng.choice(w_by_dist[-max(2, len(w_by_dist) // 2) :]))
+        else:
+            non_triv = [w for w in w_by_dist if _haversine_km(hub_pt.lat, hub_pt.lon, anchors[w].lat, anchors[w].lon) >= 2.0]
+            pool_w = non_triv[: max(3, len(non_triv) // 2)] if non_triv else w_by_dist
+            chosen_work = str(rng.choice(pool_w))
+
+        shift_work = next((w for w in reversed(w_by_dist) if w != chosen_work), chosen_work)
+        s_by_dist = sorted(
+            store_ids,
+            key=lambda sid: _haversine_km(hub_pt.lat, hub_pt.lon, anchors[sid].lat, anchors[sid].lon),
+        )
+        driver_anchors.append({
+            "archetype": arch,
+            "home_id": hid,
+            "work_id": chosen_work,
+            "shift_work_id": shift_work,
+            "errand_ids": s_by_dist[:3],
+            "road_trip_legs": [excursion_ids[idx % len(excursion_ids)]],
+        })
+
+    expanded_reg = base_region.model_copy(update={"anchors": anchors})
+    poi_summary: dict[str, Any] = {
+        "city_name": base_region.display_name,
+        "center_lat": round(c_lat, 5),
+        "center_lon": round(c_lon, 5),
+        "radius_km": 0.0,
+        "poi_source": f"curated+{pois.get('source', 'synthetic')}",
+        "dispersion": disp,
+        "dispersion_mode": disp_mode,
+        "n_home_hubs": len(home_hub_ids),
+        "n_work_hubs": len(work_ids),
+        "shared_workplace": anchors[work_ids[0]].name if (disp_mode == "residential_only" and work_ids) else None,
+        "homes": home_pois_out,
+        "workplaces": [
+            {"id": wid, "name": anchors[wid].name, "lat": anchors[wid].lat, "lon": anchors[wid].lon, "kind": "work"}
+            for wid in work_ids
+        ],
+        "stores": [
+            {"id": sid, "name": anchors[sid].name, "lat": anchors[sid].lat, "lon": anchors[sid].lon, "kind": "store"}
+            for sid in store_ids
+        ],
+        "excursions": [
+            {"id": eid, "name": anchors[eid].name, "lat": anchors[eid].lat, "lon": anchors[eid].lon, "kind": "excursion"}
+            for eid in excursion_ids
+        ],
+    }
+    return expanded_reg, driver_anchors, poi_summary

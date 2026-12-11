@@ -906,6 +906,17 @@
             <input id="fleetSeedInput" type="number" min="0" max="9999" value="42" />
           </div>
           <div class="field full fleet-only hidden">
+            <label>Location Dispersion Mode</label>
+            <select id="fleetDispModeSel">
+              <option value="both" selected>Residential &amp; Work (Spread Both)</option>
+              <option value="residential_only">Residential Only (Shared Workplace)</option>
+            </select>
+          </div>
+          <div class="field full fleet-only hidden">
+            <label>Dispersion <span id="fleetDispVal" style="color:var(--accent)">5 (~20 homes · 12 offices)</span></label>
+            <input id="fleetDispRange" type="range" min="1" max="10" step="1" value="5" />
+          </div>
+          <div class="field full fleet-only hidden">
             <label>Fleet Towing Share <span id="fleetTowVal" style="color:var(--accent)">0%</span></label>
             <input id="fleetTowRange" type="range" min="0" max="100" step="5" value="0" />
           </div>
@@ -1321,6 +1332,16 @@ function updateFleetControlVisibility() {
   }
   if ($('fleetTowVal') && $('fleetTowRange')) {
     $('fleetTowVal').textContent = `${Number($('fleetTowRange').value || 0)}%`;
+  }
+  if ($('fleetDispVal') && $('fleetDispRange')) {
+    const disp = Number($('fleetDispRange').value || 5);
+    const dMode = $('fleetDispModeSel') ? $('fleetDispModeSel').value : 'both';
+    const nDrv = Math.max(2, Number(($('fleetDrivers') && $('fleetDrivers').value) || 6));
+    const estHomes = Math.min(nDrv, Math.max(2, disp * 4));
+    const workTxt = dMode === 'residential_only'
+      ? '1 shared office'
+      : `~${Math.max(2, Math.round(disp * 2.5))} offices`;
+    $('fleetDispVal').textContent = `${disp} (${estHomes} homes · ${workTxt})`;
   }
 }
 
@@ -2748,6 +2769,8 @@ async function runSimulation() {
         region: $('regionSel').value,
         center: fMode === 'city' ? { lat: fleetCenterPt.lat, lon: fleetCenterPt.lon, name: fleetCenterPt.name } : null,
         radius_km: parseFloat(($('fleetRadiusRange') && $('fleetRadiusRange').value) || '28'),
+        dispersion: parseInt(($('fleetDispRange') && $('fleetDispRange').value) || '5', 10),
+        dispersion_mode: ($('fleetDispModeSel') && $('fleetDispModeSel').value) || 'both',
         drivers: parseInt($('fleetDrivers').value || '6', 10),
         days: parseInt($('fleetDays').value || '7', 10),
         start_date: $('fleetStartDate').value,
@@ -3399,7 +3422,9 @@ function renderFleet(data) {
   const fmap = data.fleet_map;
   const locLabel = (fmap && fmap.city_name) || fl.region_display || fl.region;
   const poiCounts = fmap
-    ? `${(fmap.workplaces || []).length} offices · ${(fmap.stores || []).length} stores (${fmap.poi_source || 'curated'})`
+    ? (fmap.shared_workplace
+      ? `${fmap.n_home_hubs || (fmap.homes || []).length} home zones → 1 shared office (${fmap.shared_workplace.split('(')[0].trim()})`
+      : `${fmap.n_home_hubs || (fmap.homes || []).length} home zones · ${(fmap.workplaces || []).length} offices · ${(fmap.stores || []).length} stores`)
     : `${fl.days} days`;
 
   const ddKpi = an && an.daily_distance
@@ -4320,6 +4345,15 @@ $('fleetTowRange').addEventListener('input', () => {
   updateFleetControlVisibility();
   noteInputChangedWhileRunning();
 });
+$('fleetDispRange').addEventListener('input', () => {
+  updateFleetControlVisibility();
+  noteInputChangedWhileRunning();
+});
+$('fleetDispModeSel').addEventListener('change', () => {
+  updateFleetControlVisibility();
+  noteInputChangedWhileRunning();
+});
+$('fleetDrivers').addEventListener('input', () => updateFleetControlVisibility());
 $('resetArchMixBtn').addEventListener('click', (ev) => {
   ev.preventDefault();
   ev.stopPropagation();
