@@ -27,7 +27,15 @@ from drivecycle_gen.models import (
     WaypointStop,
     WeatherCondition,
 )
-from drivecycle_gen.personas import PERSONAS, PersonaSpec, get_persona
+from drivecycle_gen.personas import (
+    DEFAULT_PLUG_IN_MIX,
+    FLEET_ARCHETYPES,
+    PERSONAS,
+    PersonaSpec,
+    build_archetype_persona,
+    get_persona,
+    sample_weighted_key,
+)
 from drivecycle_gen.progress import activate_progress, get_active_progress
 from drivecycle_gen.routing import RouteProvider
 from drivecycle_gen.stations import StationFinder, StationKind
@@ -85,24 +93,39 @@ def _planned_day_legs(
     legs: list[tuple[datetime, str, str, str]] = []
 
     if weekday < 5:
-        # Weekday commute
-        dep_jitter = float(rng.normal(0.0, persona.depart_jitter_min))
-        ret_jitter = float(rng.normal(0.0, persona.depart_jitter_min))
-        dep_dt = day_start + timedelta(hours=persona.weekday_depart_hour, minutes=dep_jitter)
-        ret_dt = day_start + timedelta(hours=persona.weekday_return_hour, minutes=ret_jitter)
+        if rng.random() < persona.weekday_commute_prob:
+            # Weekday commute
+            dep_jitter = float(rng.normal(0.0, persona.depart_jitter_min))
+            ret_jitter = float(rng.normal(0.0, persona.depart_jitter_min))
+            dep_dt = day_start + timedelta(hours=persona.weekday_depart_hour, minutes=dep_jitter)
+            ret_dt = day_start + timedelta(hours=persona.weekday_return_hour, minutes=ret_jitter)
 
-        legs.append((dep_dt, persona.home_id, active_work, "commute_to_work"))
+            legs.append((dep_dt, persona.home_id, active_work, "commute_to_work"))
 
-        if persona.errand_ids and rng.random() < persona.weekday_errand_prob:
-            errand_id = str(rng.choice(persona.errand_ids))
-            if errand_id != active_work and errand_id != persona.home_id:
-                legs.append((ret_dt, active_work, errand_id, "post_work_errand"))
-                errand_dwell_min = float(rng.uniform(25.0, 60.0))
-                legs.append((ret_dt + timedelta(minutes=35.0 + errand_dwell_min), errand_id, persona.home_id, "errand_to_home"))
+            if persona.errand_ids and rng.random() < persona.weekday_errand_prob:
+                errand_id = str(rng.choice(persona.errand_ids))
+                if errand_id != active_work and errand_id != persona.home_id:
+                    legs.append((ret_dt, active_work, errand_id, "post_work_errand"))
+                    errand_dwell_min = float(rng.uniform(25.0, 60.0))
+                    legs.append((ret_dt + timedelta(minutes=35.0 + errand_dwell_min), errand_id, persona.home_id, "errand_to_home"))
+                else:
+                    legs.append((ret_dt, active_work, persona.home_id, "commute_to_home"))
             else:
                 legs.append((ret_dt, active_work, persona.home_id, "commute_to_home"))
-        else:
-            legs.append((ret_dt, active_work, persona.home_id, "commute_to_home"))
+        elif persona.errand_ids and rng.random() < max(persona.weekday_errand_prob, 0.55):
+            # Remote / non-commute weekday local store errands
+            errand_1 = str(rng.choice(persona.errand_ids))
+            t1 = day_start + timedelta(hours=float(rng.uniform(10.0, 15.5)))
+            legs.append((t1, persona.home_id, errand_1, "weekday_local_errand"))
+            t2 = t1 + timedelta(minutes=float(rng.uniform(40.0, 85.0)))
+            if len(persona.errand_ids) > 1 and rng.random() < 0.35:
+                cands = [e for e in persona.errand_ids if e != errand_1]
+                errand_2 = str(rng.choice(cands))
+                legs.append((t2, errand_1, errand_2, "weekday_errand_hop"))
+                t3 = t2 + timedelta(minutes=float(rng.uniform(35.0, 75.0)))
+                legs.append((t3, errand_2, persona.home_id, "weekday_errand_home"))
+            else:
+                legs.append((t2, errand_1, persona.home_id, "weekday_errand_home"))
 
     elif persona.weekend_road_trip_day is not None and weekday == persona.weekend_road_trip_day and persona.road_trip_legs:
         # Multi-leg weekend highway excursion
@@ -1389,6 +1412,9 @@ def generate_fleet(
     n_drivers: int = 10,
     days: int = 7,
     personas: list[str] | None = None,
+    archetype_mix: dict[str, float] | None = None,
+    plug_in_mix: dict[str, float] | None = None,
+    driver_anchors: list[dict[str, object]] | None = None,
     start_date: datetime | None = None,
     weather: str | None = None,
     weather_condition: WeatherCondition | str = "dry",
@@ -1403,13 +1429,16 @@ def generate_fleet(
     if n_drivers < 1:
         raise ValueError("n_drivers must be >= 1")
     pool = personas or _compatible_personas_for_region(region)
-    if not pool:
+    if not pool and not driver_anchors:
         raise ValueError(f"No built-in personas compatible with region {region.name!r}")
 
     rng = np.random.default_rng(seed)
+    arch_defaults = {k: float(v["default_pct"]) for k, v in FLEET_ARCHETYPES.items()}
     schedules: dict[str, GeneratedSchedule] = {}
     driver_records: list[dict[str, object]] = []
     tier_counts = {"calm": 0, "moderate": 0, "aggressive": 0}
+    archetype_counts: dict[str, int] = {}
+    cadence_counts: dict[str, int] = {}
     total_trips = 0
     total_km = 0.0
     total_plug_stops = 0
@@ -1422,33 +1451,85 @@ def generate_fleet(
         if prog_fleet is not None:
             prog_fleet.report(drv_lo, f"Simulating fleet driver {idx}/{n_drivers} ({days}d)…", force=True)
         driver_id = f"driver_{idx:03d}"
-        persona_name = str(pool[int(rng.integers(0, len(pool)))])
+
         style_obj = sample_driver_style(rng)
         tier_counts[style_obj.tier] += 1
         driver_seed = int(rng.integers(0, 2**31 - 1))
         driver_load = round(float(rng.uniform(1.35, 2.0)), 2) if (towing_share > 0.0 and rng.random() < towing_share) else 1.0
-        driver_vehicle = (
-            build_vehicle_spec(
+
+        # Resolve per-driver persona (dynamic city anchors or custom archetype mix or built-in pool)
+        if driver_anchors and idx - 1 < len(driver_anchors):
+            da = driver_anchors[idx - 1]
+            arch_name = str(da.get("archetype") or sample_weighted_key(archetype_mix, arch_defaults, rng))
+            persona_obj = build_archetype_persona(
+                archetype=arch_name,
+                home_id=str(da["home_id"]),
+                work_id=str(da["work_id"]),
+                errand_ids=[str(x) for x in (da.get("errand_ids") or [])],  # type: ignore[union-attr]
+                road_trip_legs=[str(x) for x in (da.get("road_trip_legs") or [])],  # type: ignore[union-attr]
+                rng=rng,
+                shift_work_id=str(da["shift_work_id"]) if da.get("shift_work_id") else None,
+            )
+            persona_label = arch_name
+        elif archetype_mix:
+            base_per = get_persona(str(pool[int(rng.integers(0, len(pool)))]))
+            arch_name = sample_weighted_key(archetype_mix, arch_defaults, rng)
+            # Pick road trip legs from any compatible persona in the region if base has none
+            rt_legs = list(base_per.road_trip_legs)
+            if not rt_legs:
+                for p_nm in pool:
+                    cand_p = get_persona(p_nm)
+                    if cand_p.road_trip_legs:
+                        rt_legs = list(cand_p.road_trip_legs)
+                        break
+            persona_obj = build_archetype_persona(
+                archetype=arch_name,
+                home_id=base_per.home_id,
+                work_id=base_per.work_id,
+                errand_ids=list(base_per.errand_ids),
+                road_trip_legs=rt_legs,
+                rng=rng,
+                shift_work_id=base_per.shift_work_id,
+            )
+            persona_label = arch_name
+        else:
+            persona_label = str(pool[int(rng.integers(0, len(pool)))])
+            persona_obj = get_persona(persona_label)
+            arch_name = persona_obj.archetype
+
+        archetype_counts[arch_name] = archetype_counts.get(arch_name, 0) + 1
+
+        # Resolve per-driver plug-in cadence (custom percentage mix or uniform vehicle cadence)
+        if vehicle is not None:
+            if plug_in_mix and vehicle.vehicle_type in ("bev", "phev"):
+                drv_cadence = sample_weighted_key(plug_in_mix, DEFAULT_PLUG_IN_MIX, rng)
+            else:
+                drv_cadence = vehicle.plug_in_cadence
+            drv_home_kw = vehicle.home_charger_kw
+            if plug_in_mix and vehicle.vehicle_type in ("bev", "phev") and drv_cadence != "never":
+                drv_home_kw = 1.4 if rng.random() < 0.15 else 7.2
+            driver_vehicle = build_vehicle_spec(
                 segment=vehicle.segment,
                 vehicle_type=vehicle.vehicle_type,
                 ev_range_mi=vehicle.ev_range_mi if vehicle.ev_range_mi > 0.0 else None,
                 fuel_range_mi=vehicle.fuel_range_mi if vehicle.fuel_range_mi > 0.0 else None,
-                plug_in_cadence=vehicle.plug_in_cadence,
-                home_charger_kw=vehicle.home_charger_kw,
+                plug_in_cadence=drv_cadence,  # type: ignore[arg-type]
+                home_charger_kw=drv_home_kw,
                 regen_efficiency=vehicle.regen_efficiency,
                 rng=rng,
                 sample_spread=True,
             )
-            if vehicle is not None
-            else None
-        )
+            cadence_counts[drv_cadence] = cadence_counts.get(drv_cadence, 0) + 1
+        else:
+            drv_cadence = "persona"
+            driver_vehicle = None
 
         drv_rep = prog_fleet.subrange(drv_lo, drv_hi) if prog_fleet is not None else None
         with activate_progress(drv_rep):
             sched = generate_schedule(
                 region=region,
                 route_provider=route_provider,
-                persona=persona_name,
+                persona=persona_obj,
                 days=days,
                 start_date=start_date,
                 weather=weather,
@@ -1477,10 +1558,26 @@ def generate_fleet(
         total_plug_stops += d_plugs
         total_refuel_stops += d_refuels
 
+        home_pt = region.anchors.get(persona_obj.home_id)
+        work_pt = region.anchors.get(persona_obj.work_id)
+        errand_names = [region.anchors[eid].name for eid in persona_obj.errand_ids if eid in region.anchors]
+
         driver_records.append(
             {
                 "driver_id": driver_id,
-                "persona": persona_name,
+                "persona": persona_label,
+                "archetype": arch_name,
+                "plug_in_cadence": drv_cadence,
+                "grade_load_factor": driver_load,
+                "home_id": persona_obj.home_id,
+                "home_name": home_pt.name if home_pt else persona_obj.home_id,
+                "home_lat": home_pt.lat if home_pt else 0.0,
+                "home_lon": home_pt.lon if home_pt else 0.0,
+                "work_id": persona_obj.work_id,
+                "work_name": work_pt.name if work_pt else persona_obj.work_id,
+                "work_lat": work_pt.lat if work_pt else 0.0,
+                "work_lon": work_pt.lon if work_pt else 0.0,
+                "errand_names": errand_names,
                 "driving_style": style_obj.name,
                 "driving_tier": style_obj.tier,
                 "aggressiveness_z": style_obj.aggressiveness_z,
@@ -1498,14 +1595,18 @@ def generate_fleet(
 
     fleet_manifest: dict[str, object] = {
         "region": region.name,
+        "region_display": region.display_name,
         "seed": seed,
         "days": days,
         "n_drivers": n_drivers,
+        "towing_share": round(float(towing_share), 3),
         "route_provider": route_provider.provider_name,
         "weather": weather or "climatology",
         "weather_condition": weather_condition.name if isinstance(weather_condition, WeatherCondition) else weather_condition,
         "vehicle": vehicle.model_dump() if vehicle is not None else None,
         "tier_counts": tier_counts,
+        "archetype_counts": archetype_counts,
+        "cadence_counts": cadence_counts,
         "summary": {
             "total_trips": total_trips,
             "total_distance_km": round(total_km, 2),

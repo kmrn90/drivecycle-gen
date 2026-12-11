@@ -11,12 +11,13 @@ import numpy as np
 from drivecycle_gen.elevation import MetroDetroitTerrainProvider, OpenTopoDataProvider
 from drivecycle_gen.kinematics import synthesize_drive_cycle
 from drivecycle_gen.models import ScheduleManifest, TripEventRecord, WaypointStop
+from drivecycle_gen.personas import DEFAULT_PLUG_IN_MIX, FLEET_ARCHETYPES
 from drivecycle_gen.regions import get_region
 from drivecycle_gen.routing import OSMnxRouteProvider, OSRMRouteProvider
 from drivecycle_gen.scheduler import GeneratedSchedule, generate_fleet, generate_road_trip
 from drivecycle_gen.vehicle import build_vehicle_spec
 from drivecycle_gen.weather import get_temperature_model
-from drivecycle_gen.web import _config_payload, serialize_schedule_for_ui
+from drivecycle_gen.web import _config_payload, serialize_fleet_for_ui, serialize_schedule_for_ui
 
 
 def _run_trip_demo(
@@ -386,30 +387,38 @@ def main() -> None:
         ),
     ]
 
-    # Sample 6-driver 7-day Colorado fleet for Fleet tab preview on GitHub Pages
+    # Sample 6-driver 7-day Colorado fleet with mixed habits & interactive driver drill-down for GitHub Pages
     co_region = get_region("colorado_i70_corridor")
     co_prov = OSMnxRouteProvider(cache_dir=cache_dir, elevation_provider=OpenTopoDataProvider(cache_dir=cache_dir))
+    co_veh = build_vehicle_spec(segment="midsize_suv", vehicle_type="bev", ev_range_mi=280.0)
     co_fleet = generate_fleet(
         region=co_region,
         route_provider=co_prov,
         n_drivers=6,
         days=7,
+        archetype_mix={k: float(v["default_pct"]) for k, v in FLEET_ARCHETYPES.items()},
+        plug_in_mix=DEFAULT_PLUG_IN_MIX,
+        towing_share=0.2,
+        vehicle=co_veh,
         start_date=datetime(2026, 1, 19),
         weather="climatology",
         weather_condition="auto",
-        dt_s=0.25,
+        dt_s=0.35,
         seed=42,
         cache_dir=cache_dir,
+    )
+    sample_fleet_payload = serialize_fleet_for_ui(
+        co_fleet,
+        co_region,
+        cli_command="drivecycle-gen fleet --region colorado_i70_corridor --drivers 6 --days 7 --start-date 2026-01-19 --segment midsize_suv --vehicle-type bev --towing-share 0.20 --condition auto",
+        router_used="OSMnx · Colorado I-70 Corridor",
     )
 
     out = {
         "generated_at": datetime.now().isoformat(timespec="seconds"),
         "config": _config_payload(),
         "presets": presets,
-        "sample_fleet": {
-            "cli_command": "drivecycle-gen fleet --region colorado_i70_corridor --drivers 6 --days 7 --start-date 2026-01-19 --condition auto",
-            "fleet": co_fleet.fleet_manifest,
-        },
+        "sample_fleet": sample_fleet_payload,
     }
     out_path = docs_dir / "demo_data.json"
     out_path.write_text(json.dumps(out, separators=(",", ":")))

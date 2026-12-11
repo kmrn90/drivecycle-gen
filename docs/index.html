@@ -247,6 +247,52 @@
       background: var(--accent);
       transition: width 120ms ease-out;
     }
+    .mix-box {
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      background: var(--card);
+      padding: 7px 9px;
+    }
+    .mix-box summary {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      cursor: pointer;
+      font-size: 11px;
+      font-weight: 700;
+      color: var(--fg);
+      list-style: none;
+    }
+    .mix-box summary::-webkit-details-marker { display: none; }
+    .mix-rows {
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+      margin-top: 8px;
+    }
+    .mix-row {
+      display: grid;
+      grid-template-columns: 112px 1fr 34px;
+      align-items: center;
+      gap: 6px;
+      font-size: 11px;
+    }
+    .mix-row span.mix-lbl {
+      color: var(--muted);
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+    .mix-row span.mix-pct {
+      text-align: right;
+      font-weight: 700;
+      font-variant-numeric: tabular-nums;
+      color: var(--accent);
+    }
+    tr.drv-row { cursor: pointer; transition: background 100ms ease; }
+    tr.drv-row:hover { background: var(--hover); }
+    tr.drv-row.selected { background: var(--accent-soft); }
+    tr.drv-row.selected td:first-child { box-shadow: inset 3px 0 0 var(--accent); }
     select, input[type="text"], input[type="number"], input[type="datetime-local"], input[type="date"] {
       width: 100%;
       padding: 6px 8px;
@@ -625,10 +671,32 @@
         </div>
 
         <div class="field-grid">
-          <!-- Fleet-only curated region selector -->
+          <!-- Fleet location controls (Curated Region or Any City with real Overpass POIs) -->
           <div class="field full fleet-only hidden">
-            <label>Fleet Region</label>
+            <label>Fleet Location</label>
+            <select id="fleetLocModeSel">
+              <option value="region" selected>Curated Region</option>
+              <option value="city">Any City (Real Stores &amp; Offices)</option>
+            </select>
+          </div>
+          <div id="fleetRegionField" class="field full fleet-only hidden">
+            <label>Region</label>
             <select id="regionSel"></select>
+          </div>
+          <div id="fleetCityField" class="field full fleet-only hidden">
+            <label>City / Area Center</label>
+            <div class="place-row">
+              <span class="pin-tag a">C</span>
+              <div class="place-input-wrap">
+                <input id="fleetCityInput" type="text" value="Austin, TX" placeholder="Search any city or click map…" autocomplete="off" />
+                <div id="fleetCityAc" class="ac-list hidden"></div>
+              </div>
+              <button id="pickFleetCityBtn" type="button" class="pick-btn" title="Click map to place fleet center" aria-label="Pick fleet center on map"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="7"/><line x1="12" y1="2" x2="12" y2="5"/><line x1="12" y1="19" x2="12" y2="22"/><line x1="2" y1="12" x2="5" y2="12"/><line x1="19" y1="12" x2="22" y2="12"/></svg></button>
+            </div>
+          </div>
+          <div id="fleetRadiusField" class="field full fleet-only hidden">
+            <label>Metro Radius <span id="fleetRadiusVal" style="color:var(--accent)">28 km (17 mi)</span></label>
+            <input id="fleetRadiusRange" type="range" min="10" max="60" step="2" value="28" />
           </div>
 
           <!-- Google/Apple Maps-style Origin, Stops & Destination (Trip & Road-Trip) -->
@@ -752,7 +820,7 @@
             <label>EV Range (mi, optional)</label>
             <input id="evRangeInput" type="number" min="20" max="600" step="10" placeholder="Auto (EPA)" />
           </div>
-          <div class="field">
+          <div id="cadenceField" class="field route-only">
             <label>Plug-In Cadence</label>
             <select id="cadenceSel">
               <option value="every_day" selected>Every Day</option>
@@ -812,9 +880,35 @@
             <label>Days</label>
             <input id="fleetDays" type="number" min="1" max="14" value="7" />
           </div>
-          <div class="field full fleet-only hidden">
+          <div class="field fleet-only hidden">
             <label>Start Date</label>
             <input id="fleetStartDate" type="date" value="2026-01-19" />
+          </div>
+          <div class="field fleet-only hidden">
+            <label>Seed</label>
+            <input id="fleetSeedInput" type="number" min="0" max="9999" value="42" />
+          </div>
+          <div class="field full fleet-only hidden">
+            <label>Fleet Towing Share <span id="fleetTowVal" style="color:var(--accent)">0%</span></label>
+            <input id="fleetTowRange" type="range" min="0" max="100" step="5" value="0" />
+          </div>
+          <div class="field full fleet-only hidden">
+            <details class="mix-box" open>
+              <summary>
+                <span>Driver Routine Mix (%)</span>
+                <button id="resetArchMixBtn" type="button" class="mini" style="padding:1px 6px;font-size:10px;">Reset</button>
+              </summary>
+              <div id="archMixRows" class="mix-rows"></div>
+            </details>
+          </div>
+          <div id="plugMixWrap" class="field full fleet-only hidden">
+            <details class="mix-box" open>
+              <summary>
+                <span>Plug-In Habit Mix (%)</span>
+                <button id="resetPlugMixBtn" type="button" class="mini" style="padding:1px 6px;font-size:10px;">Reset</button>
+              </summary>
+              <div id="plugMixRows" class="mix-rows"></div>
+            </details>
           </div>
         </div>
 
@@ -847,7 +941,16 @@
       <!-- KPI Cards -->
       <div id="kpiGrid" class="kpi-grid"></div>
 
-      <!-- Route + Telemetry Panel (Trip & Road-Trip modes) -->
+      <!-- Fleet Breakdown Panel (shown above Map + Driver Drill-Down in Fleet mode) -->
+      <div id="fleetPanel" class="box hidden" style="display:flex;flex-direction:column;gap:8px;">
+        <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;">
+          <div id="fleetPanelTitle" style="font-weight:700;font-size:13px;">Fleet Summary (25% Calm / 55% Moderate / 20% Aggressive)</div>
+          <span id="fleetPoiBadge" style="font-size:11px;color:var(--muted);">Click any driver row to inspect routes &amp; multi-day cycle</span>
+        </div>
+        <div id="fleetTableWrap" style="overflow-x:auto;max-height:240px;overflow-y:auto;"></div>
+      </div>
+
+      <!-- Route + Telemetry Panel (Trip, Road-Trip & Fleet Driver Drill-Down) -->
       <div id="routePanel" class="box" style="display:flex;flex-direction:column;gap:9px;">
         <!-- Interactive MapLibre Map (+ offline canvas fallback) -->
         <div class="canvas-wrap" style="height:360px;">
@@ -857,13 +960,16 @@
           <div class="overlay-tr">
             <button id="fitMapBtn" type="button" class="mini" style="background:var(--halo);" title="Re-center and fit full route">Fit Route</button>
           </div>
-          <div class="overlay-bl">
+          <div id="mapLegend" class="overlay-bl">
             <span><i class="dot" style="background:#16a34a"></i>Free</span>
             <span><i class="dot" style="background:#d97706"></i>Mod</span>
             <span><i class="dot" style="background:#ea580c"></i>Slow</span>
             <span><i class="dot" style="background:#dc2626"></i>Stop</span>
-            <span><i class="dot" style="background:#2563eb"></i>Charge</span>
-            <span><i class="dot" style="background:#475569"></i>Hotel</span>
+            <span class="route-only"><i class="dot" style="background:#2563eb"></i>Charge</span>
+            <span class="route-only"><i class="dot" style="background:#475569"></i>Hotel</span>
+            <span class="fleet-only hidden"><i class="dot" style="background:#2563eb"></i>Home</span>
+            <span class="fleet-only hidden"><i class="dot" style="background:#d97706"></i>Office</span>
+            <span class="fleet-only hidden"><i class="dot" style="background:#15803d"></i>Store</span>
           </div>
         </div>
 
@@ -922,12 +1028,6 @@
         <div id="stopsGrid" class="cards-grid"></div>
       </div>
 
-      <!-- Fleet Breakdown Panel -->
-      <div id="fleetPanel" class="box hidden" style="display:flex;flex-direction:column;gap:10px;">
-        <div style="font-weight:700;font-size:14px;">Fleet Summary (25% Calm / 55% Moderate / 20% Aggressive)</div>
-        <div id="fleetTableWrap" style="overflow-x:auto;"></div>
-      </div>
-
       <!-- Reproducible CLI Command -->
       <div class="cli-bar">
         <span style="font-size:11px;font-weight:700;color:var(--muted);">CLI</span>
@@ -978,7 +1078,30 @@ let destPt = { lat: 39.6303, lon: -106.0715, name: 'Silverthorne, CO' };
 // Each stop: { lat, lon, name, anchor_id?, dwell_min, mode }
 let customStops = [];
 let pinsDirty = false;
-let pickingTarget = null; // null | 'origin' | 'dest' | { stopIdx }
+let pickingTarget = null; // null | 'origin' | 'dest' | { stopIdx } | 'fleet_city'
+
+// Fleet state (any-city center, radius, custom percentage mixes, selected driver)
+let fleetLocMode = 'region'; // 'region' | 'city'
+let fleetCenterPt = { lat: 30.2672, lon: -97.7431, name: 'Austin, TX' };
+let selectedFleetDriverId = null;
+
+const FLEET_ARCH_DEFS = [
+  { key: 'standard_commuter', label: 'Std Commuter', def: 35 },
+  { key: 'long_commuter', label: 'Long Commuter', def: 15 },
+  { key: 'remote_errand', label: 'Remote / Errand', def: 15 },
+  { key: 'weekend_tripper', label: 'Weekend Trip', def: 15 },
+  { key: 'shift_high_mileage', label: 'Shift / High-Mi', def: 12 },
+  { key: 'habit_shift', label: 'Habit-Shift', def: 8 },
+];
+const FLEET_PLUG_DEFS = [
+  { key: 'every_day', label: 'Every Day', def: 45 },
+  { key: 'every_other_day', label: 'Every 2 Days', def: 20 },
+  { key: 'every_3_days', label: 'Every 3 Days', def: 15 },
+  { key: 'workplace', label: 'Workplace Only', def: 10 },
+  { key: 'never', label: 'Never / DC Fast', def: 10 },
+];
+let archMixRaw = Object.fromEntries(FLEET_ARCH_DEFS.map(d => [d.key, d.def]));
+let plugMixRaw = Object.fromEntries(FLEET_PLUG_DEFS.map(d => [d.key, d.def]));
 
 // Units state
 let unitSystem = 'imperial';
@@ -1066,16 +1189,93 @@ function ptSpecToken(pt) {
   return `${Number(pt.lat).toFixed(5)},${Number(pt.lon).toFixed(5)}`;
 }
 
+function getNormalizedMix(rawObj, defs) {
+  let sum = 0;
+  for (const d of defs) sum += Math.max(0, Number(rawObj[d.key] || 0));
+  const out = {};
+  if (sum <= 0) {
+    const defSum = defs.reduce((a, d) => a + d.def, 0) || 1;
+    for (const d of defs) out[d.key] = (d.def / defSum) * 100;
+  } else {
+    for (const d of defs) out[d.key] = (Math.max(0, Number(rawObj[d.key] || 0)) / sum) * 100;
+  }
+  return out;
+}
+
+function renderMixSliders(containerId, defs, rawObj, prefix) {
+  const wrap = $(containerId);
+  if (!wrap) return;
+  wrap.innerHTML = '';
+  for (const d of defs) {
+    const row = document.createElement('div');
+    row.className = 'mix-row';
+    const lbl = document.createElement('span');
+    lbl.className = 'mix-lbl';
+    lbl.textContent = d.label;
+    lbl.title = d.label;
+    const inp = document.createElement('input');
+    inp.type = 'range';
+    inp.min = '0';
+    inp.max = '100';
+    inp.step = '1';
+    inp.id = `${prefix}_${d.key}`;
+    inp.value = String(rawObj[d.key] ?? d.def);
+    const pct = document.createElement('span');
+    pct.className = 'mix-pct';
+    pct.id = `${prefix}_pct_${d.key}`;
+    inp.addEventListener('input', () => {
+      rawObj[d.key] = Number(inp.value || 0);
+      updateMixReadouts(defs, rawObj, prefix);
+      noteInputChangedWhileRunning();
+    });
+    row.append(lbl, inp, pct);
+    wrap.appendChild(row);
+  }
+  updateMixReadouts(defs, rawObj, prefix);
+}
+
+function updateMixReadouts(defs, rawObj, prefix) {
+  const norm = getNormalizedMix(rawObj, defs);
+  for (const d of defs) {
+    const el = $(`${prefix}_pct_${d.key}`);
+    if (el) el.textContent = Math.round(norm[d.key]) + '%';
+    const inp = $(`${prefix}_${d.key}`);
+    if (inp && Number(inp.value) !== Number(rawObj[d.key])) inp.value = String(rawObj[d.key]);
+  }
+}
+
+function updateFleetControlVisibility() {
+  const isFleet = activeMode === 'fleet';
+  fleetLocMode = $('fleetLocModeSel') ? $('fleetLocModeSel').value : 'region';
+  const isCity = isFleet && fleetLocMode === 'city';
+  if ($('fleetRegionField')) $('fleetRegionField').classList.toggle('hidden', !isFleet || isCity);
+  if ($('fleetCityField')) $('fleetCityField').classList.toggle('hidden', !isCity);
+  if ($('fleetRadiusField')) $('fleetRadiusField').classList.toggle('hidden', !isCity);
+  const vtype = $('vehTypeSel') ? $('vehTypeSel').value : 'bev';
+  const showPlugMix = isFleet && (vtype === 'bev' || vtype === 'phev');
+  if ($('plugMixWrap')) $('plugMixWrap').classList.toggle('hidden', !showPlugMix);
+  if ($('fleetRadiusVal') && $('fleetRadiusRange')) {
+    const km = Number($('fleetRadiusRange').value || 28);
+    $('fleetRadiusVal').textContent = `${km} km (${Math.round(km * KM_TO_MI)} mi)`;
+  }
+  if ($('fleetTowVal') && $('fleetTowRange')) {
+    $('fleetTowVal').textContent = `${Number($('fleetTowRange').value || 0)}%`;
+  }
+}
+
 function syncModeUI() {
   document.querySelectorAll('.tab').forEach(b => b.classList.toggle('active', b.dataset.mode === activeMode));
   document.querySelectorAll('.route-only').forEach(el => el.classList.toggle('hidden', activeMode === 'fleet'));
   document.querySelectorAll('.rt-only').forEach(el => el.classList.toggle('hidden', activeMode !== 'road-trip'));
   document.querySelectorAll('.fleet-only').forEach(el => el.classList.toggle('hidden', activeMode !== 'fleet'));
   $('stopsWrapField').classList.toggle('hidden', activeMode === 'fleet' || customStops.length === 0);
-  $('routePanel').classList.toggle('hidden', activeMode === 'fleet');
+  $('routePanel').classList.remove('hidden');
   $('fleetPanel').classList.toggle('hidden', activeMode !== 'fleet');
   if (activeMode === 'fleet') $('stopsBox').classList.add('hidden');
-  else if (mapGl) setTimeout(() => mapGl.resize(), 40);
+  updateFleetControlVisibility();
+  updateFleetMapOverlay();
+  refreshDraggableMarkers();
+  if (mapGl) setTimeout(() => mapGl.resize(), 40);
 }
 
 // ---------- Geocoding & Reverse Geocoding ----------
@@ -1312,6 +1512,30 @@ function refreshDraggableMarkers() {
   draggableMarkers = [];
   if (!mapGl || mapUseFallback) return;
 
+  if (activeMode === 'fleet') {
+    if (fleetLocMode === 'city' && fleetCenterPt && isFinite(fleetCenterPt.lat) && isFinite(fleetCenterPt.lon)) {
+      const el = makePinElement('C', 'a');
+      el.title = `${fleetCenterPt.name} (drag to move fleet center)`;
+      const mk = new maplibregl.Marker({ element: el, draggable: true, anchor: 'bottom' })
+        .setLngLat([fleetCenterPt.lon, fleetCenterPt.lat])
+        .addTo(mapGl);
+      mk.on('dragend', async () => {
+        const ll = mk.getLngLat();
+        fleetCenterPt = { lat: Number(ll.lat.toFixed(5)), lon: Number(ll.lng.toFixed(5)), name: `${ll.lat.toFixed(4)}, ${ll.lng.toFixed(4)}` };
+        $('fleetCityInput').value = fleetCenterPt.name;
+        updateFleetMapOverlay(false);
+        noteInputChangedWhileRunning();
+        const rev = await fetchReverseGeocode(ll.lat, ll.lng);
+        if (rev && rev.short_name) {
+          fleetCenterPt.name = rev.short_name;
+          $('fleetCityInput').value = rev.short_name;
+        }
+      });
+      draggableMarkers.push(mk);
+    }
+    return;
+  }
+
   const addDragMarker = (pt, label, cls, onDrop) => {
     if (!pt || !isFinite(pt.lat) || !isFinite(pt.lon)) return;
     const el = makePinElement(label, cls);
@@ -1425,6 +1649,7 @@ function initMapGl() {
       mapGlReady = true;
       ensureMapLayers();
       if (currentPayload) updateMapGlData(currentPayload, false);
+      updateFleetMapOverlay(false);
       refreshDraggableMarkers();
       updatePreviewLine();
     };
@@ -1432,14 +1657,38 @@ function initMapGl() {
       mapGlReady = true;
       ensureMapLayers();
       if (currentPayload) updateMapGlData(currentPayload, true);
+      updateFleetMapOverlay(false);
       refreshDraggableMarkers();
       updatePreviewLine();
     });
     mapGl.on('styledata', onStyleReady);
 
-    mapGl.on('click', (e) => {
-      if (activeMode === 'fleet') return;
+    mapGl.on('click', async (e) => {
       const { lat, lng } = e.lngLat;
+      if (activeMode === 'fleet') {
+        if (pickingTarget === 'fleet_city' || fleetLocMode === 'city') {
+          if (mapGl.getLayer('fleet-pois-circle')) {
+            const poiHits = mapGl.queryRenderedFeatures(e.point, { layers: ['fleet-pois-circle'] });
+            if (poiHits && poiHits.length && pickingTarget !== 'fleet_city') return;
+          }
+          fleetLocMode = 'city';
+          if ($('fleetLocModeSel')) $('fleetLocModeSel').value = 'city';
+          fleetCenterPt = { lat: Number(lat.toFixed(5)), lon: Number(lng.toFixed(5)), name: `${lat.toFixed(4)}, ${lng.toFixed(4)}` };
+          if ($('fleetCityInput')) $('fleetCityInput').value = fleetCenterPt.name;
+          setPickingTarget(null);
+          updateFleetControlVisibility();
+          updateFleetMapOverlay(false);
+          refreshDraggableMarkers();
+          noteInputChangedWhileRunning();
+          setStatus(`Fleet center set (${fleetCenterPt.name}). Click Run Simulation.`);
+          const rev = await fetchReverseGeocode(lat, lng);
+          if (rev && rev.short_name) {
+            fleetCenterPt.name = rev.short_name;
+            if ($('fleetCityInput')) $('fleetCityInput').value = rev.short_name;
+          }
+        }
+        return;
+      }
       if (pickingTarget !== null) {
         assignMapPin(pickingTarget, lat, lng);
         return;
@@ -1531,6 +1780,48 @@ function ensureMapLayers() {
     });
   }
 
+  if (!mapGl.getSource('fleet-ring-src')) {
+    mapGl.addSource('fleet-ring-src', { type: 'geojson', data: emptyFC });
+    mapGl.addLayer({
+      id: 'fleet-ring-fill',
+      type: 'fill',
+      source: 'fleet-ring-src',
+      paint: { 'fill-color': '#2563eb', 'fill-opacity': 0.06 },
+    });
+    mapGl.addLayer({
+      id: 'fleet-ring-line',
+      type: 'line',
+      source: 'fleet-ring-src',
+      paint: { 'line-color': '#2563eb', 'line-width': 2.0, 'line-dasharray': [3, 3], 'line-opacity': 0.72 },
+    });
+  }
+
+  if (!mapGl.getSource('fleet-pois-src')) {
+    mapGl.addSource('fleet-pois-src', { type: 'geojson', data: emptyFC });
+    mapGl.addLayer({
+      id: 'fleet-pois-circle',
+      type: 'circle',
+      source: 'fleet-pois-src',
+      paint: {
+        'circle-radius': ['get', 'radius'],
+        'circle-color': ['get', 'color'],
+        'circle-stroke-width': 1.8,
+        'circle-stroke-color': '#ffffff',
+        'circle-opacity': 0.92,
+      },
+    });
+    mapGl.on('mouseenter', 'fleet-pois-circle', (e) => {
+      if (pickingTarget === null) mapGl.getCanvas().style.cursor = 'pointer';
+      if (!e.features || !e.features.length) return;
+      const f = e.features[0];
+      mapPopup.setLngLat(f.geometry.coordinates.slice()).setHTML(f.properties.html).addTo(mapGl);
+    });
+    mapGl.on('mouseleave', 'fleet-pois-circle', () => {
+      mapGl.getCanvas().style.cursor = '';
+      mapPopup.remove();
+    });
+  }
+
   if (!mapGl.getSource('vehicle-src')) {
     mapGl.addSource('vehicle-src', { type: 'geojson', data: emptyFC });
     mapGl.addLayer({
@@ -1588,6 +1879,83 @@ function buildMapGeoJSON(payload) {
   };
 }
 
+function buildCirclePolygon(lat, lon, radiusKm, steps = 56) {
+  const coords = [];
+  const cosLat = Math.max(0.15, Math.cos(lat * Math.PI / 180));
+  for (let i = 0; i <= steps; i++) {
+    const a = (i / steps) * 2 * Math.PI;
+    const dLat = (radiusKm * Math.cos(a)) / 111.32;
+    const dLon = (radiusKm * Math.sin(a)) / (111.32 * cosLat);
+    coords.push([lon + dLon, lat + dLat]);
+  }
+  return {
+    type: 'Feature',
+    properties: {},
+    geometry: { type: 'Polygon', coordinates: [coords] },
+  };
+}
+
+function updateFleetMapOverlay(fitRing = false) {
+  if (!mapGl || !mapGlReady || mapUseFallback) return;
+  ensureMapLayers();
+  const ringSrc = mapGl.getSource('fleet-ring-src');
+  const poiSrc = mapGl.getSource('fleet-pois-src');
+  if (!ringSrc || !poiSrc) return;
+
+  if (activeMode !== 'fleet') {
+    ringSrc.setData({ type: 'FeatureCollection', features: [] });
+    poiSrc.setData({ type: 'FeatureCollection', features: [] });
+    return;
+  }
+
+  const fmap = currentFleet && currentFleet.fleet_map;
+  const ringFeatures = [];
+  let ringLat = null, ringLon = null, ringKm = 0;
+  if (fleetLocMode === 'city' && fleetCenterPt) {
+    ringLat = fleetCenterPt.lat;
+    ringLon = fleetCenterPt.lon;
+    ringKm = Number(($('fleetRadiusRange') && $('fleetRadiusRange').value) || 28);
+  } else if (fmap && fmap.radius_km > 0) {
+    ringLat = fmap.center_lat;
+    ringLon = fmap.center_lon;
+    ringKm = fmap.radius_km;
+  }
+  if (ringLat !== null && ringLon !== null && ringKm > 0) {
+    ringFeatures.push(buildCirclePolygon(ringLat, ringLon, ringKm));
+  }
+  ringSrc.setData({ type: 'FeatureCollection', features: ringFeatures });
+
+  const poiFeatures = [];
+  if (fmap) {
+    const addPois = (arr, color, tag, r) => {
+      for (const p of (arr || [])) {
+        if (!isFinite(p.lat) || !isFinite(p.lon)) continue;
+        const drvStr = p.driver_id ? `<br/><span style="opacity:0.75">${p.driver_id}</span>` : '';
+        poiFeatures.push({
+          type: 'Feature',
+          properties: {
+            color,
+            radius: r,
+            html: `<div style="font-size:11.5px;line-height:1.35;"><strong>${p.name}</strong><br/><span style="color:${color};font-weight:700;">${tag}</span>${drvStr}</div>`,
+          },
+          geometry: { type: 'Point', coordinates: [p.lon, p.lat] },
+        });
+      }
+    };
+    addPois(fmap.stores, '#15803d', 'Store / Errand', 4.8);
+    addPois(fmap.workplaces, '#d97706', 'Office / Workplace', 5.6);
+    addPois(fmap.homes, '#2563eb', 'Driver Home', 5.0);
+    addPois(fmap.excursions, '#64748b', 'Weekend Excursion', 5.2);
+  }
+  poiSrc.setData({ type: 'FeatureCollection', features: poiFeatures });
+
+  if (fitRing && ringLat !== null && ringLon !== null && ringKm > 0) {
+    const dLat = ringKm / 111.32;
+    const dLon = ringKm / (111.32 * Math.max(0.15, Math.cos(ringLat * Math.PI / 180)));
+    mapGl.fitBounds([[ringLon - dLon * 1.15, ringLat - dLat * 1.15], [ringLon + dLon * 1.15, ringLat + dLat * 1.15]], { padding: 36, maxZoom: 12.5, duration: 400 });
+  }
+}
+
 function updateMapGlData(payload, fitBounds = false) {
   if (!mapGl || !mapGlReady || mapUseFallback) return;
   ensureMapLayers();
@@ -1625,7 +1993,10 @@ function updateMapVehicleMarker() {
 function populateRegions() {
   const regSel = $('regionSel');
   regSel.innerHTML = '';
-  for (const [key, r] of Object.entries(appConfig.regions)) {
+  const fleetRegions = ['colorado_i70_corridor', 'metro_detroit_north'];
+  for (const key of fleetRegions) {
+    const r = appConfig.regions[key];
+    if (!r) continue;
     const opt = document.createElement('option');
     opt.value = key;
     opt.textContent = r.display_name;
@@ -2204,18 +2575,25 @@ async function runSimulation() {
         seed: parseInt($('seedInput').value || '42', 10),
       };
     } else {
+      const fMode = $('fleetLocModeSel') ? $('fleetLocModeSel').value : 'region';
       body = {
+        location_mode: fMode,
         region: $('regionSel').value,
+        center: fMode === 'city' ? { lat: fleetCenterPt.lat, lon: fleetCenterPt.lon, name: fleetCenterPt.name } : null,
+        radius_km: parseFloat(($('fleetRadiusRange') && $('fleetRadiusRange').value) || '28'),
         drivers: parseInt($('fleetDrivers').value || '6', 10),
         days: parseInt($('fleetDays').value || '7', 10),
         start_date: $('fleetStartDate').value,
         weather: $('weatherSel').value,
         condition: $('condSel').value,
+        towing_share: parseFloat(($('fleetTowRange') && $('fleetTowRange').value) || '0') / 100.0,
         vehicle_segment: $('vehSegSel').value,
         vehicle_type: $('vehTypeSel').value,
         ev_range_mi: $('evRangeInput').value.trim() ? parseFloat($('evRangeInput').value) : null,
         plug_in_cadence: $('cadenceSel').value,
-        seed: parseInt($('seedInput').value || '42', 10),
+        archetype_mix: getNormalizedMix(archMixRaw, FLEET_ARCH_DEFS),
+        plug_in_mix: getNormalizedMix(plugMixRaw, FLEET_PLUG_DEFS),
+        seed: parseInt(($('fleetSeedInput') && $('fleetSeedInput').value) || $('seedInput').value || '42', 10),
       };
     }
 
@@ -2362,36 +2740,96 @@ function renderRoutePayload(payload, fitMap = false) {
   drawAll();
 }
 
+function selectFleetDriver(driverId, fitMap = true) {
+  if (!currentFleet || !currentFleet.driver_payloads) return;
+  const dp = currentFleet.driver_payloads[driverId];
+  if (!dp) return;
+  selectedFleetDriverId = driverId;
+  document.querySelectorAll('#fleetTableWrap tr.drv-row').forEach(tr => {
+    tr.classList.toggle('selected', tr.dataset.drvId === driverId);
+  });
+  ensureProfileRangeFields(dp);
+  currentPayload = dp;
+  basePayload = structuredClone(dp);
+  ptIdx = 0;
+  hoverIdx = null;
+  xAxisMode = 'time';
+  $('xTimeBtn').classList.add('active');
+  $('xDistBtn').classList.remove('active');
+  resetZoom(false);
+  $('mapBadge').textContent = dp.title || driverId;
+  updateMapGlData(dp, fitMap);
+  updateFleetMapOverlay(false);
+  drawAll();
+}
+
 function renderFleet(data) {
   currentFleet = data;
   const fl = data.fleet;
   const sm = fl.summary;
   const tc = fl.tier_counts;
+  const fmap = data.fleet_map;
+  const locLabel = (fmap && fmap.city_name) || fl.region_display || fl.region;
+  const poiCounts = fmap
+    ? `${(fmap.workplaces || []).length} offices · ${(fmap.stores || []).length} stores (${fmap.poi_source || 'curated'})`
+    : `${fl.days} days`;
+
   renderKPIs([
-    ['Fleet Size', `${fl.n_drivers} drivers`, `${fl.days} days · ${fl.region}`],
+    ['Fleet Size', `${fl.n_drivers} drivers`, `${fl.days}d · ${locLabel}`],
     ['Total Trips', `${sm.total_trips}`, `${fmtDist(sm.total_distance_km)} total`],
     ['Cohort Mix', `${tc.calm}C / ${tc.moderate}M / ${tc.aggressive}A`, '25% / 55% / 20% target'],
-    ['Charge Stops', `${sm.total_charge_stops}`, `Refuel stops: ${sm.total_refuel_stops}`],
-    ['Weather Mode', `${fl.weather}`, `Condition: ${fl.weather_condition || 'auto'}`],
+    ['Charge / Fuel', `${sm.total_charge_stops} chg`, `Refuels: ${sm.total_refuel_stops}`],
+    ['Weather', `${fl.weather}`, `Surface: ${fl.weather_condition || 'auto'}`],
+    ['POIs', `${fmap ? (fmap.workplaces || []).length + (fmap.stores || []).length : 0} places`, poiCounts],
   ]);
   $('cliCode').textContent = data.cli_command || buildCliCommand();
+  if ($('fleetPoiBadge')) {
+    $('fleetPoiBadge').textContent = data.driver_payloads
+      ? `${poiCounts} · Click any driver row to inspect routes & multi-day cycle`
+      : 'Summary view';
+  }
 
   const su = speedUnit();
-  let html = `<table><thead><tr><th>Driver</th><th>Persona</th><th>Tier / z</th><th>Trips</th><th>Distance</th><th>Mean / Max ${su}</th><th>RMS Accel</th><th>Charge / Refuel</th></tr></thead><tbody>`;
+  const shortPlace = (s) => {
+    const str = String(s || '').trim();
+    const m = str.match(/^Home \((.+)\)$/);
+    if (m) return m[1].slice(0, 22);
+    return str.split('(')[0].trim().slice(0, 28);
+  };
+  let html = `<table><thead><tr><th>Driver</th><th>Routine</th><th>Home → Work</th><th>Tier / z</th><th>Plug-In</th><th>Load</th><th>Trips</th><th>Distance</th><th>Mean / Max ${su}</th><th>Stops</th></tr></thead><tbody>`;
   for (const d of fl.drivers) {
-    html += `<tr>
+    const routine = String(d.archetype || d.persona || '').replace(/_/g, ' ');
+    const hw = (d.home_name && d.work_name) ? `${shortPlace(d.home_name)} → ${shortPlace(d.work_name)}` : d.persona;
+    const plug = String(d.plug_in_cadence || '-').replace(/_/g, ' ');
+    const loadTxt = d.grade_load_factor && d.grade_load_factor > 1.05 ? `${Number(d.grade_load_factor).toFixed(1)}x` : '1.0x';
+    html += `<tr class="drv-row" data-drv-id="${d.driver_id}">
       <td><strong>${d.driver_id}</strong></td>
-      <td>${d.persona}</td>
+      <td>${routine}</td>
+      <td title="${(d.home_name || '')} → ${(d.work_name || '')}">${hw}</td>
       <td>${d.driving_tier} (${d.aggressiveness_z >= 0 ? '+' : ''}${d.aggressiveness_z.toFixed(2)})</td>
+      <td>${plug}</td>
+      <td>${loadTxt}</td>
       <td>${d.trips}</td>
       <td>${fmtDist(d.distance_km)}</td>
       <td>${convSpdKph(d.mean_speed_kph).toFixed(1)} / ${convSpdKph(d.max_speed_kph).toFixed(1)}</td>
-      <td>${d.mean_a_rms_mps2.toFixed(3)} m/s²</td>
-      <td>${d.charge_stops} chg / ${d.refuel_stops} fuel</td>
+      <td>${d.charge_stops}c / ${d.refuel_stops}f</td>
     </tr>`;
   }
   html += '</tbody></table>';
   $('fleetTableWrap').innerHTML = html;
+
+  document.querySelectorAll('#fleetTableWrap tr.drv-row').forEach(tr => {
+    tr.addEventListener('click', () => selectFleetDriver(tr.dataset.drvId, true));
+  });
+
+  if (data.driver_payloads && fl.drivers && fl.drivers.length) {
+    const firstId = (selectedFleetDriverId && data.driver_payloads[selectedFleetDriverId])
+      ? selectedFleetDriverId
+      : fl.drivers[0].driver_id;
+    selectFleetDriver(firstId, true);
+  } else {
+    updateFleetMapOverlay(true);
+  }
 }
 
 // ---------- Canvas Helpers & Offline Map Fallback ----------
@@ -3216,6 +3654,49 @@ attachAutocomplete($('destInput'), $('destAc'), (sel) => {
   destPt = sel;
   markPinsChanged(`Destination set to ${sel.name}. Click Run Simulation to route.`, sel);
 });
+attachAutocomplete($('fleetCityInput'), $('fleetCityAc'), (sel) => {
+  fleetCenterPt = { lat: sel.lat, lon: sel.lon, name: sel.name };
+  $('fleetCityInput').value = sel.name;
+  updateFleetMapOverlay(true);
+  refreshDraggableMarkers();
+  noteInputChangedWhileRunning();
+  setStatus(`Fleet center set to ${sel.name}. Click Run Simulation.`);
+});
+$('pickFleetCityBtn').addEventListener('click', () => {
+  setPickingTarget(pickingTarget === 'fleet_city' ? null : 'fleet_city');
+  $('pickFleetCityBtn').classList.toggle('picking', pickingTarget === 'fleet_city');
+  if (pickingTarget === 'fleet_city') setStatus('Click anywhere on the map to set the fleet city center.');
+});
+$('fleetLocModeSel').addEventListener('change', () => {
+  updateFleetControlVisibility();
+  updateFleetMapOverlay(fleetLocMode === 'city');
+  refreshDraggableMarkers();
+  noteInputChangedWhileRunning();
+});
+$('fleetRadiusRange').addEventListener('input', () => {
+  updateFleetControlVisibility();
+  updateFleetMapOverlay(false);
+  noteInputChangedWhileRunning();
+});
+$('fleetTowRange').addEventListener('input', () => {
+  updateFleetControlVisibility();
+  noteInputChangedWhileRunning();
+});
+$('resetArchMixBtn').addEventListener('click', (ev) => {
+  ev.preventDefault();
+  ev.stopPropagation();
+  for (const d of FLEET_ARCH_DEFS) archMixRaw[d.key] = d.def;
+  updateMixReadouts(FLEET_ARCH_DEFS, archMixRaw, 'archMix');
+  noteInputChangedWhileRunning();
+});
+$('resetPlugMixBtn').addEventListener('click', (ev) => {
+  ev.preventDefault();
+  ev.stopPropagation();
+  for (const d of FLEET_PLUG_DEFS) plugMixRaw[d.key] = d.def;
+  updateMixReadouts(FLEET_PLUG_DEFS, plugMixRaw, 'plugMix');
+  noteInputChangedWhileRunning();
+});
+$('vehTypeSel').addEventListener('change', () => updateFleetControlVisibility());
 
 $('pickOrigBtn').addEventListener('click', () => setPickingTarget(pickingTarget === 'origin' ? null : 'origin'));
 $('pickDestBtn').addEventListener('click', () => setPickingTarget(pickingTarget === 'dest' ? null : 'dest'));
@@ -3382,6 +3863,9 @@ async function boot() {
   }
 
   if (appConfig) populateRegions();
+  renderMixSliders('archMixRows', FLEET_ARCH_DEFS, archMixRaw, 'archMix');
+  renderMixSliders('plugMixRows', FLEET_PLUG_DEFS, plugMixRaw, 'plugMix');
+  updateFleetControlVisibility();
   buildPresetPills();
   if (demoBundle && demoBundle.presets && demoBundle.presets.length) {
     loadPreset(demoBundle.presets[0].preset_id);

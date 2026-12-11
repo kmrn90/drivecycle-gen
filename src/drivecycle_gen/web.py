@@ -23,12 +23,13 @@ from urllib.parse import parse_qs, urlparse
 
 import numpy as np
 
+from drivecycle_gen.city_fleet import build_city_fleet_region
 from drivecycle_gen.cli import parse_location, parse_stop_spec
 from drivecycle_gen.elevation import MetroDetroitTerrainProvider, OpenTopoDataProvider
 from drivecycle_gen.geocoding import geocode_search, reverse_geocode
 from drivecycle_gen.kinematics import DRIVING_STYLES, TRAFFIC_PROFILES, get_driving_style, sample_driver_style, synthesize_drive_cycle
 from drivecycle_gen.models import DriveCycle, GeoPoint, RegionSpec, ScheduleManifest, SoakEventRecord, TripEventRecord, WaypointStop
-from drivecycle_gen.personas import PERSONAS
+from drivecycle_gen.personas import DEFAULT_PLUG_IN_MIX, FLEET_ARCHETYPES, PERSONAS
 from drivecycle_gen.progress import ProgressReporter, SimulationCancelled, activate_progress
 from drivecycle_gen.regions import REGIONS, get_region, point_in_region
 from drivecycle_gen.routing import (
@@ -38,7 +39,7 @@ from drivecycle_gen.routing import (
     build_dynamic_bbox_region,
     waypoints_span_km,
 )
-from drivecycle_gen.scheduler import GeneratedSchedule, generate_fleet, generate_road_trip
+from drivecycle_gen.scheduler import GeneratedFleet, GeneratedSchedule, generate_fleet, generate_road_trip
 from drivecycle_gen.stations import CURATED_STATIONS, StationFinder
 from drivecycle_gen.vehicle import EPA_VEHICLE_SEGMENTS, build_vehicle_spec
 from drivecycle_gen.weather import SEASON_PRESETS, WEATHER_CONDITIONS, get_temperature_model
@@ -73,6 +74,9 @@ def serialize_schedule_for_ui(
     sched: GeneratedSchedule,
     title: str,
     cli_command: str = "",
+    *,
+    max_points: int = _MAX_PROFILE_POINTS,
+    dedupe_map_legs: bool = False,
 ) -> dict[str, Any]:
     """Pack a single-trip or multi-leg GeneratedSchedule into a compact JSON payload for the Studio UI."""
     trips = [e for e in sched.manifest.events if isinstance(e, TripEventRecord)]
@@ -80,6 +84,7 @@ def serialize_schedule_for_ui(
     region = REGIONS.get(sched.manifest.region)
 
     segs_out: list[list[Any]] = []
+    seen_leg_pairs: set[tuple[str, str]] = set()
     dist_all: list[float] = []
     time_all: list[float] = []
     spd_all: list[float] = []
@@ -104,7 +109,7 @@ def serialize_schedule_for_ui(
     leg_records: list[dict[str, Any]] = []
 
     n_legs = max(1, len(trips))
-    pts_per_leg = max(45, _MAX_PROFILE_POINTS // n_legs)
+    pts_per_leg = max(18 if dedupe_map_legs else 45, max_points // n_legs)
 
     soak_iter = iter(soaks)
     for leg_idx, trip_rec in enumerate(trips):
@@ -113,22 +118,26 @@ def serialize_schedule_for_ui(
         gt = trip_rec.ground_truth
 
         # Merge adjacent same-color road segments for compact map rendering
-        for seg in cyc.route_segments_summary:
-            c_idx = _traffic_color_idx(float(seg.get("traffic_ratio", 1.0)))
-            coords = seg.get("coords") or []
-            if len(coords) < 2:
-                continue
-            flat: list[float] = []
-            for pt in coords:
-                flat.extend([round(float(pt[0]), 5), round(float(pt[1]), 5)])
-            if segs_out and segs_out[-1][1] == c_idx and len(segs_out[-1][0]) < 28:
-                prev = segs_out[-1][0]
-                if prev[-2] == flat[0] and prev[-1] == flat[1]:
-                    prev.extend(flat[2:])
+        leg_pair = (str(gt.get("origin_id", "")), str(gt.get("destination_id", "")))
+        emit_map_segs = not (dedupe_map_legs and leg_pair in seen_leg_pairs)
+        seen_leg_pairs.add(leg_pair)
+        if emit_map_segs:
+            for seg in cyc.route_segments_summary:
+                c_idx = _traffic_color_idx(float(seg.get("traffic_ratio", 1.0)))
+                coords = seg.get("coords") or []
+                if len(coords) < 2:
+                    continue
+                flat: list[float] = []
+                for pt in coords:
+                    flat.extend([round(float(pt[0]), 5), round(float(pt[1]), 5)])
+                if segs_out and segs_out[-1][1] == c_idx and len(segs_out[-1][0]) < 28:
+                    prev = segs_out[-1][0]
+                    if prev[-2] == flat[0] and prev[-1] == flat[1]:
+                        prev.extend(flat[2:])
+                    else:
+                        segs_out.append([flat, c_idx])
                 else:
                     segs_out.append([flat, c_idx])
-            else:
-                segs_out.append([flat, c_idx])
 
         # Integrate distance & use native elevation array when present
         dt_arr = np.diff(cyc.time_s, prepend=cyc.time_s[0])
@@ -332,6 +341,69 @@ def serialize_schedule_for_ui(
     }
 
 
+def serialize_fleet_for_ui(
+    fleet: GeneratedFleet,
+    region: RegionSpec,
+    *,
+    poi_summary: dict[str, Any] | None = None,
+    cli_command: str = "",
+    router_used: str = "",
+) -> dict[str, Any]:
+    """Serialize a GeneratedFleet with map POIs and per-driver drill-down telemetry for Studio UI."""
+    if poi_summary is None:
+        lats = [a.lat for a in region.anchors.values()] or [42.45]
+        lons = [a.lon for a in region.anchors.values()] or [-83.15]
+        homes: list[dict[str, Any]] = []
+        workplaces: list[dict[str, Any]] = []
+        stores: list[dict[str, Any]] = []
+        excursions: list[dict[str, Any]] = []
+        for a in region.anchors.values():
+            rec = {"id": a.id, "name": a.name, "lat": a.lat, "lon": a.lon}
+            if a.location_type == "home":
+                homes.append({**rec, "kind": "home"})
+            elif a.location_type == "work":
+                workplaces.append({**rec, "kind": "work"})
+            elif a.location_type == "errand":
+                stores.append({**rec, "kind": "store"})
+            else:
+                excursions.append({**rec, "kind": "excursion"})
+        poi_summary = {
+            "city_name": region.display_name,
+            "center_lat": round(sum(lats) / len(lats), 5),
+            "center_lon": round(sum(lons) / len(lons), 5),
+            "radius_km": 0.0,
+            "poi_source": "curated",
+            "homes": homes,
+            "workplaces": workplaces,
+            "stores": stores,
+            "excursions": excursions,
+        }
+
+    driver_payloads: dict[str, dict[str, Any]] = {}
+    drv_meta_by_id = {str(d["driver_id"]): d for d in fleet.fleet_manifest.get("drivers", [])}  # type: ignore[union-attr]
+    for drv_id, sched in fleet.schedules.items():
+        dm = drv_meta_by_id.get(drv_id, {})
+        title = f"{drv_id} ({dm.get('archetype', dm.get('persona', ''))}) · {dm.get('home_name', '')} → {dm.get('work_name', '')}"
+        dp = serialize_schedule_for_ui(
+            sched,
+            title=title,
+            cli_command=cli_command,
+            max_points=320,
+            dedupe_map_legs=True,
+        )
+        dp["router_used"] = router_used
+        driver_payloads[drv_id] = dp
+
+    return {
+        "mode": "fleet",
+        "cli_command": cli_command,
+        "router_used": router_used,
+        "fleet": fleet.fleet_manifest,
+        "fleet_map": poi_summary,
+        "driver_payloads": driver_payloads,
+    }
+
+
 def _config_payload() -> dict[str, Any]:
     regions_out: dict[str, Any] = {}
     for name, reg in REGIONS.items():
@@ -362,6 +434,8 @@ def _config_payload() -> dict[str, Any]:
         "weather_modes": ["climatology", *sorted(SEASON_PRESETS.keys())],
         "conditions": {k: v.model_dump() for k, v in WEATHER_CONDITIONS.items()},
         "personas": {k: {"name": v.name, "description": v.description} for k, v in PERSONAS.items()},
+        "fleet_archetypes": FLEET_ARCHETYPES,
+        "default_plug_in_mix": DEFAULT_PLUG_IN_MIX,
         "vehicle_segments": {
             k: {
                 "display_name": v.display_name,
@@ -807,18 +881,20 @@ class _StudioState:
 
     def run_fleet(self, body: dict[str, Any], progress: ProgressReporter | None = None) -> dict[str, Any]:
         if progress is not None:
-            progress.report(3.0, "Preparing fleet configuration…", force=True)
-        region = get_region(str(body.get("region", "colorado_i70_corridor")))
+            progress.report(2.0, "Preparing fleet configuration…", force=True)
         n_drivers = min(20, max(1, int(body.get("drivers", 6))))
         days = min(14, max(1, int(body.get("days", 5))))
         start_dt = datetime.fromisoformat(str(body.get("start_date", "2026-04-06")))
         weather_mode = str(body.get("weather", "climatology"))
         condition = str(body.get("condition", "auto"))
+        towing_share = float(np.clip(float(body.get("towing_share", 0.0)), 0.0, 1.0))
         seed = int(body.get("seed", 42))
         v_seg = str(body.get("vehicle_segment", "midsize_suv"))
         v_type = str(body.get("vehicle_type", "bev"))
         ev_rng = float(body["ev_range_mi"]) if body.get("ev_range_mi") not in (None, "", 0, "0") else None
         cadence = str(body.get("plug_in_cadence", "every_day"))
+        archetype_mix = body.get("archetype_mix") if isinstance(body.get("archetype_mix"), dict) else None
+        plug_in_mix = body.get("plug_in_mix") if isinstance(body.get("plug_in_mix"), dict) else None
         vspec = build_vehicle_spec(
             segment=v_seg,  # type: ignore[arg-type]
             vehicle_type=v_type,  # type: ignore[arg-type]
@@ -826,31 +902,79 @@ class _StudioState:
             plug_in_cadence=cadence,  # type: ignore[arg-type]
         )
 
-        provider = self.get_provider(region.name)
-        flt_rep = progress.subrange(6.0, 95.0) if progress is not None else None
+        location_mode = str(body.get("location_mode", "region"))
+        center_raw = body.get("center")
+        driver_anchors: list[dict[str, Any]] | None = None
+        poi_summary: dict[str, Any] | None = None
+
+        if location_mode == "city" and isinstance(center_raw, dict) and center_raw.get("lat") is not None and center_raw.get("lon") is not None:
+            c_lat = float(center_raw["lat"])
+            c_lon = float(center_raw["lon"])
+            c_name = str(center_raw.get("name") or f"{c_lat:.3f}, {c_lon:.3f}").strip()
+            rad_km = float(np.clip(float(body.get("radius_km", 28.0)), 10.0, 60.0))
+            use_ov = bool(body.get("use_overpass", True))
+            poi_rep = progress.subrange(2.0, 14.0) if progress is not None else None
+            with activate_progress(poi_rep):
+                region, driver_anchors, poi_summary = build_city_fleet_region(
+                    center_lat=c_lat,
+                    center_lon=c_lon,
+                    city_name=c_name,
+                    radius_km=rad_km,
+                    n_drivers=n_drivers,
+                    archetype_mix=archetype_mix,
+                    rng=np.random.default_rng(seed),
+                    cache_dir=self.cache_dir,
+                    use_overpass=use_ov,
+                )
+            provider = self.get_provider("us_cross_country", router="osrm")
+            router_used = f"OSRM + Overpass POIs ({poi_summary.get('poi_source', 'overpass')})"
+            flt_start = 15.0
+            cli_region_str = f"custom_city({c_name})"
+        else:
+            region = get_region(str(body.get("region", "colorado_i70_corridor")))
+            provider = self.get_provider(region.name)
+            router_used = f"OSMnx · {region.display_name}"
+            flt_start = 6.0
+            cli_region_str = region.name
+
+        flt_rep = progress.subrange(flt_start, 92.0) if progress is not None else None
         with activate_progress(flt_rep):
             fleet = generate_fleet(
                 region=region,
                 route_provider=provider,
                 n_drivers=n_drivers,
                 days=days,
+                archetype_mix=archetype_mix,
+                plug_in_mix=plug_in_mix,
+                driver_anchors=driver_anchors,
                 start_date=start_dt,
                 weather=weather_mode,
                 weather_condition=condition,
+                towing_share=towing_share,
                 vehicle=vspec,
-                dt_s=0.25,
+                dt_s=0.5 if location_mode == "city" else 0.25,
                 seed=seed,
                 cache_dir=self.cache_dir,
             )
         if progress is not None:
-            progress.report(100.0, "Complete", force=True)
+            progress.report(94.0, "Serializing fleet map & driver telemetry…", force=True)
         cmd = (
-            f"drivecycle-gen fleet --region {region.name} "
+            f"drivecycle-gen fleet --region {cli_region_str} "
             f"--drivers {n_drivers} --days {days} --start-date {start_dt.strftime('%Y-%m-%d')} "
-            f"--segment {v_seg} --vehicle-type {v_type} --plug-in {cadence} "
-            f"--weather {weather_mode} --condition {condition} --seed {seed}"
+            f"--segment {v_seg} --vehicle-type {v_type} "
+            + (f"--towing-share {towing_share:.2f} " if towing_share > 0.0 else "")
+            + f"--weather {weather_mode} --condition {condition} --seed {seed}"
         )
-        return {"mode": "fleet", "cli_command": cmd, "fleet": fleet.fleet_manifest}
+        out = serialize_fleet_for_ui(
+            fleet,
+            region,
+            poi_summary=poi_summary,
+            cli_command=cmd,
+            router_used=router_used,
+        )
+        if progress is not None:
+            progress.report(100.0, "Complete", force=True)
+        return out
 
     def _job_snapshot(self, job: _StudioJob, include_result: bool = True) -> dict[str, Any]:
         end_ts = job.finished_at if job.finished_at is not None else time.monotonic()

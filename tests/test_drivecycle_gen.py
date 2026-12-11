@@ -1339,3 +1339,90 @@ def test_async_simulation_job_progress_and_cancellation(tmp_path):
     cancelled = state.cancel_job(snap3["job_id"])
     assert cancelled is not None
     assert cancelled["status"] == "cancelled"
+
+
+def test_custom_fleet_mixes_and_any_city_poi_builder(tmp_path):
+    """Custom archetype/plug-in mixes, any-city POI region synthesis, and fleet UI drill-down serialization."""
+    import networkx as nx
+    from drivecycle_gen import build_vehicle_spec
+    from drivecycle_gen.city_fleet import build_city_fleet_region
+    from drivecycle_gen.web import serialize_fleet_for_ui
+
+    # 1. Build a 4-driver custom-city fleet region offline (no Overpass)
+    rng = np.random.default_rng(19)
+    arch_mix = {
+        "standard_commuter": 50.0,
+        "remote_errand": 50.0,
+        "long_commuter": 0.0,
+        "weekend_tripper": 0.0,
+        "shift_high_mileage": 0.0,
+        "habit_shift": 0.0,
+    }
+    plug_mix = {
+        "every_day": 50.0,
+        "every_other_day": 0.0,
+        "every_3_days": 0.0,
+        "workplace": 50.0,
+        "never": 0.0,
+    }
+    city_reg, drv_anchors, poi_sum = build_city_fleet_region(
+        center_lat=30.2672,
+        center_lon=-97.7431,
+        city_name="Austin, TX",
+        radius_km=22.0,
+        n_drivers=4,
+        archetype_mix=arch_mix,
+        rng=rng,
+        cache_dir=tmp_path / "cache",
+        use_overpass=False,
+    )
+    assert len(drv_anchors) == 4
+    assert len(poi_sum["homes"]) == 4
+    assert len(poi_sum["workplaces"]) >= 6
+    assert len(poi_sum["stores"]) >= 8
+    assert all(da["archetype"] in ("standard_commuter", "remote_errand") for da in drv_anchors)
+
+    # 2. Build a small synthetic connected graph spanning all city_reg anchors and run generate_fleet
+    G = nx.MultiDiGraph()
+    G.graph["crs"] = "epsg:4326"
+    anc_list = list(city_reg.anchors.values())
+    for i, pt in enumerate(anc_list):
+        G.add_node(i, y=pt.lat, x=pt.lon, highway="traffic_signals" if i % 3 == 0 else "")
+    for i in range(len(anc_list)):
+        j = (i + 1) % len(anc_list)
+        G.add_edge(i, j, length=6500.0, highway="primary", maxspeed="45 mph", name="Congress Ave")
+        G.add_edge(j, i, length=6500.0, highway="primary", maxspeed="45 mph", name="Congress Ave")
+    prov = OSMnxRouteProvider(graph=G, cache_dir=tmp_path / "cache")
+
+    vspec = build_vehicle_spec("midsize_suv", "bev", ev_range_mi=260.0)
+    fleet = generate_fleet(
+        region=city_reg,
+        route_provider=prov,
+        n_drivers=4,
+        days=3,
+        archetype_mix=arch_mix,
+        plug_in_mix=plug_mix,
+        driver_anchors=drv_anchors,
+        towing_share=0.5,
+        vehicle=vspec,
+        start_date=datetime(2026, 4, 6),
+        weather="climatology",
+        weather_condition="dry",
+        dt_s=0.5,
+        seed=19,
+        cache_dir=str(tmp_path / "cache"),
+    )
+    drivers = fleet.fleet_manifest["drivers"]
+    assert len(drivers) == 4
+    assert all(d["plug_in_cadence"] in ("every_day", "workplace") for d in drivers)
+    assert all(d["archetype"] in ("standard_commuter", "remote_errand") for d in drivers)
+    assert all(d["home_name"] and d["work_name"] for d in drivers)
+
+    # 3. Verify serialize_fleet_for_ui produces fleet_map POIs and per-driver drill-down payloads
+    ui_payload = serialize_fleet_for_ui(fleet, city_reg, poi_summary=poi_sum, cli_command="test")
+    assert ui_payload["mode"] == "fleet"
+    assert len(ui_payload["driver_payloads"]) == 4
+    first_dp = ui_payload["driver_payloads"]["driver_001"]
+    assert len(first_dp["prof"]["time_s"]) > 10
+    assert len(first_dp["prof"]["ev_range_mi"]) == len(first_dp["prof"]["time_s"])
+    assert ui_payload["fleet_map"]["radius_km"] == 22.0
