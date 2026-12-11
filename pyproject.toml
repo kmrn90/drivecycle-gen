@@ -5,10 +5,31 @@ build-backend = "hatchling.build"
 [project]
 name = "drivecycle-gen"
 version = "0.1.0"
-description = "Map-based synthetic drive cycle and multi-day commute generator"
+description = "Map-based synthetic vehicle drive cycle, road-trip, and multi-day fleet generator"
 readme = "README.md"
 license = { file = "LICENSE" }
+authors = [{ name = "kmrn90" }]
 requires-python = ">=3.11"
+keywords = [
+    "drive-cycle",
+    "automotive",
+    "ev",
+    "simulation",
+    "openstreetmap",
+    "osmnx",
+    "osrm",
+    "traffic",
+]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Developers",
+    "Intended Audience :: Science/Research",
+    "License :: OSI Approved :: MIT License",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Topic :: Scientific/Engineering",
+]
 dependencies = [
     "networkx>=3.2",
     "numpy>=1.26",
@@ -17,6 +38,11 @@ dependencies = [
     "requests>=2.31",
     "scipy>=1.11",
 ]
+
+[project.urls]
+Homepage = "https://kmrn90.github.io/drivecycle-gen/"
+Repository = "https://github.com/kmrn90/drivecycle-gen"
+Issues = "https://github.com/kmrn90/drivecycle-gen/issues"
 
 [project.optional-dependencies]
 dev = [

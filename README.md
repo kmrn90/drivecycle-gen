@@ -2,6 +2,8 @@
 
 Map-based synthetic drive cycle, road-trip, and multi-day fleet generator (MIT license).
 
+**Live Demo:** [DriveCycle Studio (GitHub Pages)](https://kmrn90.github.io/drivecycle-gen/)
+
 Generates physically consistent `vel(t)`, `accel(t)`, `grade(t)`, `elevation(t)`, `ambient_temp(t)`, `plugged_in(t)`, `charger_kw(t)`, `refueling(t)`, `wheel_power_kw(t)`, and remaining range signals from OpenStreetMap road networks, with a CLI and an interactive web UI (**DriveCycle Studio**).
 
 ## Key Capabilities
