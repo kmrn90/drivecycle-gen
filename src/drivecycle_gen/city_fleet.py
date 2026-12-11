@@ -6,6 +6,7 @@ import hashlib
 import json
 import math
 import os
+import re
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 from typing import Any, Literal
@@ -39,23 +40,156 @@ def _offset_latlon(lat: float, lon: float, dist_km: float, bearing_rad: float) -
     return round(lat + dlat, 5), round(lon + dlon, 5)
 
 
-def _snap_to_road_osrm(lat: float, lon: float, timeout_s: float = 4.0) -> tuple[float, float]:
-    """Snap a coordinate to the nearest drivable road via public OSRM /nearest (best-effort)."""
+_NON_RESIDENTIAL_ROAD_RE = re.compile(
+    r"(?i)\b(i-\d+|us-?\d+|sr-?\d+|il-?\d+|mi-?\d+|co-?\d+|tx-?\d+|"
+    r"interstate|freeway|expressway|tollway|turnpike|parkway|motorway|"
+    r"beltway|bypass|skyway|causeway|lake shore|lakeshore|highway|hwy)\b"
+)
+
+
+def _check_road_feasibility_osrm(
+    lat: float,
+    lon: float,
+    role: Literal["home", "work", "store", "excursion"] = "home",
+    max_snap_m: float | None = None,
+    timeout_s: float = 3.5,
+) -> tuple[bool, float, float, float, str]:
+    """Verify `(lat, lon)` sits on drivable land (not water, open field, or impassable terrain) via OSRM /nearest.
+
+    Returns `(feasible, snap_lat, snap_lon, snap_dist_m, road_name)`.
+    If OSRM is unreachable, returns `(True, round(lat, 5), round(lon, 5), -1.0, "")` so offline flows degrade safely.
+    """
+    limit_m = max_snap_m if max_snap_m is not None else (260.0 if role == "home" else (380.0 if role in ("work", "store") else 650.0))
     base = (os.environ.get("DRIVECYCLE_OSRM_URL") or "https://router.project-osrm.org").rstrip("/")
     try:
         resp = requests.get(
             f"{base}/nearest/v1/driving/{lon:.5f},{lat:.5f}",
             params={"number": "1"},
-            timeout=(3.0, timeout_s),
+            timeout=(2.5, timeout_s),
         )
         if resp.ok:
             wps = resp.json().get("waypoints") or []
             if wps and wps[0].get("location"):
                 s_lon, s_lat = wps[0]["location"]
-                return round(float(s_lat), 5), round(float(s_lon), 5)
+                dist_m = float(wps[0].get("distance", 99999.0))
+                road_name = str(wps[0].get("name") or "").strip()
+                if dist_m > limit_m:
+                    return False, round(float(s_lat), 5), round(float(s_lon), 5), dist_m, road_name
+                if role == "home" and road_name and _NON_RESIDENTIAL_ROAD_RE.search(road_name):
+                    return False, round(float(s_lat), 5), round(float(s_lon), 5), dist_m, road_name
+                return True, round(float(s_lat), 5), round(float(s_lon), 5), dist_m, road_name
     except Exception:
         pass
-    return round(lat, 5), round(lon, 5)
+    return True, round(lat, 5), round(lon, 5), -1.0, ""
+
+
+def _is_land_use_compatible(
+    lat: float,
+    lon: float,
+    role: Literal["home", "work", "store"],
+    workplaces: list[dict[str, Any]] | None = None,
+    stores: list[dict[str, Any]] | None = None,
+    shared_workplace: dict[str, Any] | None = None,
+    existing_same: list[tuple[float, float]] | None = None,
+) -> bool:
+    """Enforce land-use separation: residential homes stay clear of workplace/office zones and retail cores."""
+    if role == "home":
+        if shared_workplace is not None:
+            if _haversine_km(lat, lon, float(shared_workplace["lat"]), float(shared_workplace["lon"])) < 1.8:
+                return False
+        for wp in (workplaces or []):
+            if _haversine_km(lat, lon, float(wp["lat"]), float(wp["lon"])) < 0.60:
+                return False
+        for st in (stores or []):
+            if _haversine_km(lat, lon, float(st["lat"]), float(st["lon"])) < 0.22:
+                return False
+        for ela, elo in (existing_same or []):
+            if _haversine_km(lat, lon, ela, elo) < 0.35:
+                return False
+    elif role == "work":
+        for ela, elo in (existing_same or []):
+            if _haversine_km(lat, lon, ela, elo) < 0.45:
+                return False
+    elif role == "store":
+        for ela, elo in (existing_same or []):
+            if _haversine_km(lat, lon, ela, elo) < 0.35:
+                return False
+    return True
+
+
+def _sample_feasible_land_point(
+    center_lat: float,
+    center_lon: float,
+    rad_km: float,
+    role: Literal["home", "work", "store"],
+    rng: np.random.Generator,
+    land_seeds: list[tuple[float, float]],
+    workplaces: list[dict[str, Any]] | None = None,
+    stores: list[dict[str, Any]] | None = None,
+    shared_workplace: dict[str, Any] | None = None,
+    existing_same: list[tuple[float, float]] | None = None,
+    use_osrm: bool = True,
+    max_attempts: int = 10,
+) -> tuple[float, float, str]:
+    """Sample a geographically feasible point on drivable land respecting land-use separation.
+
+    When real land POIs (`land_seeds`) exist, candidates stay anchored to known land sectors rather than
+    sampling blindly in a 360-degree circle (which shoots into lakes/oceans for coastal cities like Chicago).
+    """
+    best_pt: tuple[float, float, str] | None = None
+    best_dist_m = 1e9
+    for attempt in range(max_attempts):
+        use_seed = len(land_seeds) >= 6 and (attempt % 3 == 2)
+        if use_seed:
+            s_lat, s_lon = land_seeds[int(rng.integers(0, len(land_seeds)))]
+            jitter_km = float(rng.uniform(1.5, min(6.5, rad_km * 0.30))) if role == "home" else float(rng.uniform(1.2, min(5.0, rad_km * 0.25)))
+            ang = float(rng.uniform(0.0, 2.0 * math.pi))
+            cand_lat, cand_lon = _offset_latlon(s_lat, s_lon, jitter_km, ang)
+        else:
+            ang = float(rng.uniform(0.0, 2.0 * math.pi))
+            dist = float(rng.uniform(0.14 * rad_km, 0.82 * rad_km))
+            cand_lat, cand_lon = _offset_latlon(center_lat, center_lon, dist, ang)
+
+        if not _is_land_use_compatible(
+            cand_lat, cand_lon, role,
+            workplaces=workplaces, stores=stores,
+            shared_workplace=shared_workplace, existing_same=existing_same,
+        ):
+            continue
+
+        if use_osrm:
+            ok, slat, slon, d_m, rname = _check_road_feasibility_osrm(cand_lat, cand_lon, role=role)
+            if ok and _is_land_use_compatible(
+                slat, slon, role,
+                workplaces=workplaces, stores=stores,
+                shared_workplace=shared_workplace, existing_same=existing_same,
+            ):
+                return slat, slon, rname
+            if d_m >= 0 and d_m < best_dist_m and _is_land_use_compatible(
+                slat, slon, role,
+                workplaces=workplaces, stores=stores,
+                shared_workplace=shared_workplace, existing_same=None,
+            ):
+                best_dist_m = d_m
+                best_pt = (slat, slon, rname)
+        else:
+            return cand_lat, cand_lon, ""
+
+    if best_pt is not None:
+        return best_pt
+    if land_seeds:
+        s_lat, s_lon = land_seeds[int(rng.integers(0, len(land_seeds)))]
+        cand_lat, cand_lon = _offset_latlon(s_lat, s_lon, 0.85, float(rng.uniform(0.0, 2.0 * math.pi)))
+        return cand_lat, cand_lon, ""
+    ang = float(rng.uniform(0.0, 2.0 * math.pi))
+    cand_lat, cand_lon = _offset_latlon(center_lat, center_lon, rad_km * 0.35, ang)
+    return cand_lat, cand_lon, ""
+
+
+def _snap_to_road_osrm(lat: float, lon: float, timeout_s: float = 4.0) -> tuple[float, float]:
+    """Snap a coordinate to the nearest drivable road via public OSRM /nearest (best-effort)."""
+    _, slat, slon, _, _ = _check_road_feasibility_osrm(lat, lon, role="excursion", max_snap_m=1e6, timeout_s=timeout_s)
+    return slat, slon
 
 
 def _dedupe_pois(items: list[dict[str, Any]], min_sep_km: float = 0.45, limit: int = 40) -> list[dict[str, Any]]:
@@ -205,6 +339,9 @@ def discover_city_pois(
             ("hood", "ridge", "place:neighbourhood", 12),
             ("hood", "oak", "highway:residential", 12),
             ("hood", "maple", "highway:residential", 12),
+            ("hood", "ave", "highway:residential", 12),
+            ("hood", "dr", "highway:residential", 12),
+            ("hood", "ln", "highway:residential", 12),
             ("hood", "lake", "place:suburb", 12),
         ]
 
@@ -356,37 +493,48 @@ def build_city_fleet_region(
     target_stores = max(4, int(round(6 + disp * 1.4)))
     n_home_hubs = min(n_drivers, max(2, disp * 4))
 
-    # Guarantee enough workplaces and stores even in sparse or offline areas
+    # Collect verified land seeds (real OSM offices, stores, and neighborhoods) so fallbacks never shoot into lakes/oceans
+    land_seeds: list[tuple[float, float]] = [
+        (float(p["lat"]), float(p["lon"]))
+        for p in (workplaces + stores + neighborhoods)
+        if p.get("lat") is not None and p.get("lon") is not None
+    ]
+
+    # Guarantee enough workplaces and stores even in sparse or offline areas (masked to drivable land)
     short_city = city_name.split(",")[0].strip() or "Metro"
     dir_labels = ["Central", "North", "East", "South", "West", "Midtown", "Heights", "Parkway", "Uptown", "Westside", "Eastside", "Commons"]
     while len(workplaces) < target_works:
         idx_w = len(workplaces)
-        ang = (idx_w / max(1, target_works)) * 2.0 * math.pi + float(rng.uniform(-0.25, 0.25))
-        dist = float(rng.uniform(0.06 * rad_km, 0.65 * rad_km))
-        wlat, wlon = _offset_latlon(center_lat, center_lon, dist, ang)
-        if use_overpass and idx_w < 8:
-            wlat, wlon = _snap_to_road_osrm(wlat, wlon)
+        existing_w = [(float(w["lat"]), float(w["lon"])) for w in workplaces]
+        wlat, wlon, _ = _sample_feasible_land_point(
+            center_lat, center_lon, rad_km, "work", rng,
+            land_seeds=land_seeds, existing_same=existing_w,
+            use_osrm=(use_overpass and idx_w < 14),
+        )
         workplaces.append({
             "name": f"{short_city} {dir_labels[idx_w % len(dir_labels)]} Business Park",
             "lat": wlat,
             "lon": wlon,
             "category": "office",
         })
+        land_seeds.append((wlat, wlon))
 
     store_fallbacks = ["Market Plaza", "Town Center Retail", "Crossing Shopping Center", "Commons Grocery", "Square Shops", "Promenade Retail", "Station Market", "Village Plaza"]
     while len(stores) < target_stores:
         idx_s = len(stores)
-        ang = (idx_s / max(1, target_stores)) * 2.0 * math.pi + float(rng.uniform(-0.2, 0.2))
-        dist = float(rng.uniform(0.15 * rad_km, 0.78 * rad_km))
-        slat, slon = _offset_latlon(center_lat, center_lon, dist, ang)
-        if use_overpass and idx_s < 8:
-            slat, slon = _snap_to_road_osrm(slat, slon)
+        existing_s = [(float(s["lat"]), float(s["lon"])) for s in stores]
+        slat, slon, _ = _sample_feasible_land_point(
+            center_lat, center_lon, rad_km, "store", rng,
+            land_seeds=land_seeds, existing_same=existing_s,
+            use_osrm=(use_overpass and idx_s < 14),
+        )
         stores.append({
             "name": f"{short_city} {store_fallbacks[idx_s % len(store_fallbacks)]}",
             "lat": slat,
             "lon": slon,
             "category": "retail",
         })
+        land_seeds.append((slat, slon))
 
     if disp_mode == "residential_only":
         # Pick 1 flagship workplace nearest to the metro core so all commuters converge on a shared campus/office
@@ -450,49 +598,59 @@ def build_city_fleet_region(
         )
 
     # Create `n_home_hubs` distinct residential areas scaled by `dispersion` (up to 40 hubs),
-    # while still giving every driver a unique residential coordinate for the fleet Home Heatmap.
+    # masked strictly to drivable residential land and excluded from workplace/office zones.
+    shared_wp_dict = {"lat": anchors[work_ids[0]].lat, "lon": anchors[work_ids[0]].lon} if (disp_mode == "residential_only" and work_ids) else None
+    wp_dicts = [{"lat": anchors[wid].lat, "lon": anchors[wid].lon} for wid in work_ids]
+    st_dicts = [{"lat": anchors[sid].lat, "lon": anchors[sid].lon} for sid in store_ids]
+    placed_homes: list[tuple[float, float]] = []
+    # Filter real OSM neighborhoods to exclude any overlapping a workplace/office zone
+    valid_hoods = [
+        nb for nb in neighborhoods
+        if _is_land_use_compatible(
+            float(nb["lat"]), float(nb["lon"]), "home",
+            workplaces=wp_dicts, stores=st_dicts, shared_workplace=shared_wp_dict,
+        )
+    ]
     home_hub_ids: list[str] = []
     for h_i in range(n_home_hubs):
         check_active_cancelled()
         hid = f"home_{h_i + 1:02d}"
-        from_real_poi = False
-        if neighborhoods and h_i < len(neighborhoods):
-            nb = neighborhoods[h_i]
-            hlat, hlon = _offset_latlon(float(nb["lat"]), float(nb["lon"]), float(rng.uniform(0.25, 1.1)), float(rng.uniform(0.0, 2.0 * math.pi)))
+        hlat, hlon, hname = 0.0, 0.0, ""
+        if valid_hoods and h_i < len(valid_hoods):
+            nb = valid_hoods[h_i]
+            # Keep tight offset (<= 0.35 km) around verified residential POI so it stays on residential land
+            hlat, hlon = float(nb["lat"]), float(nb["lon"])
+            for _ in range(4):
+                cand_la, cand_lo = _offset_latlon(float(nb["lat"]), float(nb["lon"]), float(rng.uniform(0.10, 0.35)), float(rng.uniform(0.0, 2.0 * math.pi)))
+                if _is_land_use_compatible(cand_la, cand_lo, "home", workplaces=wp_dicts, stores=st_dicts, shared_workplace=shared_wp_dict):
+                    hlat, hlon = cand_la, cand_lo
+                    break
             hname = f"Home ({nb['name']})"
-            from_real_poi = True
-        elif neighborhoods:
-            nb = neighborhoods[h_i % len(neighborhoods)]
-            hlat, hlon = _offset_latlon(float(nb["lat"]), float(nb["lon"]), float(rng.uniform(0.8, 2.5)), float(rng.uniform(0.0, 2.0 * math.pi)))
-            hname = f"Home ({nb['name']} #{h_i + 1})"
-            from_real_poi = True
         else:
-            ang = (h_i / max(1, n_home_hubs)) * 2.0 * math.pi + float(rng.uniform(-0.25, 0.25))
-            dist_frac = rng.uniform(0.18, 0.90)
-            hlat, hlon = _offset_latlon(center_lat, center_lon, rad_km * float(dist_frac), ang)
-            hname = f"Home ({short_city} {dir_labels[h_i % len(dir_labels)]} #{h_i + 1})"
-            if use_overpass and h_i < 8:
-                try:
-                    rev = reverse_geocode(hlat, hlon, cache_dir=cache_dir, timeout_s=2.5)
-                    sn = str((rev or {}).get("short_name") or "").strip()
-                    if sn and any(ch.isalpha() for ch in sn):
-                        hname = f"Home ({sn})"
-                except Exception:
-                    pass
-        # Real OSM neighborhood/street nodes are already on land; only road-snap synthetic radial points
-        if use_overpass and not from_real_poi and h_i < 16:
-            hlat, hlon = _snap_to_road_osrm(hlat, hlon)
-        # Ensure residential home is never on top of the shared workplace in residential_only mode
-        if disp_mode == "residential_only" and work_ids:
-            sw = anchors[work_ids[0]]
-            if _haversine_km(hlat, hlon, sw.lat, sw.lon) < 1.8:
-                ang_away = (h_i / max(1, n_home_hubs)) * 2.0 * math.pi + 0.4
-                hlat, hlon = _offset_latlon(sw.lat, sw.lon, float(rng.uniform(3.5, max(5.0, rad_km * 0.45))), ang_away)
+            hlat, hlon, road_nm = _sample_feasible_land_point(
+                center_lat, center_lon, rad_km, "home", rng,
+                land_seeds=land_seeds, workplaces=wp_dicts, stores=st_dicts,
+                shared_workplace=shared_wp_dict, existing_same=placed_homes,
+                use_osrm=(use_overpass and h_i < 24),
+            )
+            if road_nm and any(ch.isalpha() for ch in road_nm):
+                hname = f"Home ({road_nm})"
+            else:
+                hname = f"Home ({short_city} {dir_labels[h_i % len(dir_labels)]} #{h_i + 1})"
+                if use_overpass and h_i < 8:
+                    try:
+                        rev = reverse_geocode(hlat, hlon, cache_dir=cache_dir, timeout_s=2.5)
+                        sn = str((rev or {}).get("short_name") or "").strip()
+                        if sn and any(ch.isalpha() for ch in sn):
+                            hname = f"Home ({sn})"
+                    except Exception:
+                        pass
+        placed_homes.append((hlat, hlon))
         anchors[hid] = GeoPoint(
             id=hid,
             name=hname,
-            lat=hlat,
-            lon=hlon,
+            lat=round(hlat, 5),
+            lon=round(hlon, 5),
             location_type="home",
             charger_kw=7.2,
         )
@@ -510,7 +668,12 @@ def build_city_fleet_region(
         if idx < n_home_hubs:
             disp_lat, disp_lon = hub_pt.lat, hub_pt.lon
         else:
-            disp_lat, disp_lon = _offset_latlon(hub_pt.lat, hub_pt.lon, float(rng.uniform(0.3, 1.8)), float(rng.uniform(0.0, 2.0 * math.pi)))
+            disp_lat, disp_lon = hub_pt.lat, hub_pt.lon
+            for _ in range(4):
+                cla, clo = _offset_latlon(hub_pt.lat, hub_pt.lon, float(rng.uniform(0.08, 0.25)), float(rng.uniform(0.0, 2.0 * math.pi)))
+                if _is_land_use_compatible(cla, clo, "home", workplaces=wp_dicts, stores=st_dicts, shared_workplace=shared_wp_dict):
+                    disp_lat, disp_lon = cla, clo
+                    break
         home_pois_out.append({
             "id": f"drv_home_{idx + 1:03d}",
             "name": hub_pt.name,
@@ -720,9 +883,19 @@ def expand_curated_fleet_region(
     if not store_ids:
         store_ids = list(work_ids)
 
-    # Build dispersed residential home hubs inside the curated region's metro core
+    # Build dispersed residential home hubs inside the curated region's metro core (masked clear of workplaces/water)
     home_hub_ids: list[str] = [a.id for a in base_homes]
-    extra_hoods = [n for n in (pois.get("neighborhoods") or []) if _in_bbox(float(n["lat"]), float(n["lon"]))]
+    wp_dicts_c = [{"lat": anchors[wid].lat, "lon": anchors[wid].lon} for wid in work_ids]
+    st_dicts_c = [{"lat": anchors[sid].lat, "lon": anchors[sid].lon} for sid in store_ids]
+    shared_wp_c = {"lat": anchors[work_ids[0]].lat, "lon": anchors[work_ids[0]].lon} if (disp_mode == "residential_only" and work_ids) else None
+    placed_homes_c: list[tuple[float, float]] = [(anchors[hid].lat, anchors[hid].lon) for hid in home_hub_ids]
+    land_seeds_c: list[tuple[float, float]] = [(a.lat, a.lon) for a in anchors.values()]
+
+    extra_hoods = [
+        n for n in (pois.get("neighborhoods") or [])
+        if _in_bbox(float(n["lat"]), float(n["lon"]))
+        and _is_land_use_compatible(float(n["lat"]), float(n["lon"]), "home", workplaces=wp_dicts_c, stores=st_dicts_c, shared_workplace=shared_wp_c)
+    ]
     if extra_hoods:
         extra_hoods = [extra_hoods[i] for i in rng.permutation(len(extra_hoods))]
     dir_labels = ["North", "South", "East", "West", "Central", "Heights", "Hills", "Park", "Valley", "Ridge"]
@@ -731,25 +904,24 @@ def expand_curated_fleet_region(
         hid = f"disp_home_{len(home_hub_ids) + 1:02d}"
         if extra_hoods and h_idx < len(extra_hoods):
             nb = extra_hoods[h_idx]
-            hlat, hlon = _offset_latlon(float(nb["lat"]), float(nb["lon"]), float(rng.uniform(0.2, 0.9)), float(rng.uniform(0.0, 2.0 * math.pi)))
+            hlat, hlon = float(nb["lat"]), float(nb["lon"])
+            for _ in range(4):
+                cla, clo = _offset_latlon(float(nb["lat"]), float(nb["lon"]), float(rng.uniform(0.10, 0.35)), float(rng.uniform(0.0, 2.0 * math.pi)))
+                if _in_bbox(cla, clo) and _is_land_use_compatible(cla, clo, "home", workplaces=wp_dicts_c, stores=st_dicts_c, shared_workplace=shared_wp_c):
+                    hlat, hlon = cla, clo
+                    break
             hname = f"Home ({nb['name']})"
-        elif extra_hoods:
-            nb = extra_hoods[h_idx % len(extra_hoods)]
-            hlat, hlon = _offset_latlon(float(nb["lat"]), float(nb["lon"]), float(rng.uniform(0.7, 1.8)), float(rng.uniform(0.0, 2.0 * math.pi)))
-            hname = f"Home ({nb['name']} #{h_idx + 1})"
         else:
-            ang = (h_idx / max(1, n_home_hubs)) * 2.0 * math.pi + float(rng.uniform(-0.25, 0.25))
-            hlat, hlon = _offset_latlon(c_lat, c_lon, rad_km * float(rng.uniform(0.18, 0.80)), ang)
-            hname = f"Home ({city_label.split(',')[0]} {dir_labels[h_idx % len(dir_labels)]} #{h_idx + 1})"
-        hlat = float(np.clip(hlat, base_region.south + 0.015, base_region.north - 0.015))
-        hlon = float(np.clip(hlon, base_region.west + 0.015, base_region.east - 0.015))
-        if disp_mode == "residential_only" and work_ids:
-            sw = anchors[work_ids[0]]
-            if _haversine_km(hlat, hlon, sw.lat, sw.lon) < 1.8:
-                ang_away = (h_idx / max(1, n_home_hubs)) * 2.0 * math.pi + 0.5
-                hlat, hlon = _offset_latlon(sw.lat, sw.lon, float(rng.uniform(3.5, 9.0)), ang_away)
-                hlat = float(np.clip(hlat, base_region.south + 0.015, base_region.north - 0.015))
-                hlon = float(np.clip(hlon, base_region.west + 0.015, base_region.east - 0.015))
+            hlat, hlon, road_nm = _sample_feasible_land_point(
+                c_lat, c_lon, rad_km, "home", rng,
+                land_seeds=land_seeds_c, workplaces=wp_dicts_c, stores=st_dicts_c,
+                shared_workplace=shared_wp_c, existing_same=placed_homes_c,
+                use_osrm=(use_overpass and h_idx < 16),
+            )
+            hlat = float(np.clip(hlat, base_region.south + 0.015, base_region.north - 0.015))
+            hlon = float(np.clip(hlon, base_region.west + 0.015, base_region.east - 0.015))
+            hname = f"Home ({road_nm})" if (road_nm and any(ch.isalpha() for ch in road_nm)) else f"Home ({city_label.split(',')[0]} {dir_labels[h_idx % len(dir_labels)]} #{h_idx + 1})"
+        placed_homes_c.append((hlat, hlon))
         anchors[hid] = GeoPoint(
             id=hid,
             name=hname,

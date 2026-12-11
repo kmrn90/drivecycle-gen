@@ -2794,28 +2794,131 @@ async function _osrmClientRoute(lat1, lon1, lat2, lon2, signal) {
     return null;
   }
 }
+const _NON_RESIDENTIAL_ROAD_RE = /\b(i-\d+|us-?\d+|sr-?\d+|il-?\d+|mi-?\d+|co-?\d+|tx-?\d+|interstate|freeway|expressway|tollway|turnpike|parkway|motorway|beltway|bypass|skyway|causeway|lake shore|lakeshore|highway|hwy)\b/i;
+
+async function _osrmNearestCheck(lat, lon, role, signal) {
+  const limitM = role === 'home' ? 260 : 380;
+  const ctrl = new AbortController();
+  const tid = setTimeout(() => ctrl.abort(), 2400);
+  const onAbort = () => ctrl.abort();
+  if (signal) signal.addEventListener('abort', onAbort, { once: true });
+  try {
+    const url = `https://router.project-osrm.org/nearest/v1/driving/${lon.toFixed(5)},${lat.toFixed(5)}?number=1`;
+    const r = await fetch(url, { signal: ctrl.signal });
+    clearTimeout(tid);
+    if (signal) signal.removeEventListener('abort', onAbort);
+    if (!r.ok) return { ok: true, lat, lon, distM: -1, roadName: '' };
+    const d = await r.json();
+    const wp = d.waypoints && d.waypoints[0];
+    if (!wp || !wp.location) return { ok: false, lat, lon, distM: 99999, roadName: '' };
+    const sLon = Number(wp.location[0].toFixed(5)), sLat = Number(wp.location[1].toFixed(5));
+    const distM = Number(wp.distance ?? 99999);
+    const roadName = String(wp.name || '').trim();
+    if (distM > limitM) return { ok: false, lat: sLat, lon: sLon, distM, roadName };
+    if (role === 'home' && roadName && _NON_RESIDENTIAL_ROAD_RE.test(roadName)) {
+      return { ok: false, lat: sLat, lon: sLon, distM, roadName };
+    }
+    return { ok: true, lat: sLat, lon: sLon, distM, roadName };
+  } catch (_) {
+    clearTimeout(tid);
+    if (signal) signal.removeEventListener('abort', onAbort);
+    return { ok: true, lat, lon, distM: -1, roadName: '' };
+  }
+}
+
+function _isClientLandUseCompatible(lat, lon, role, workObjs, storeObjs, sharedWp, existingSame) {
+  if (role === 'home') {
+    if (sharedWp && _haversineKm(lat, lon, sharedWp.lat, sharedWp.lon) < 1.8) return false;
+    for (const w of (workObjs || [])) {
+      if (_haversineKm(lat, lon, w.lat, w.lon) < 0.60) return false;
+    }
+    for (const s of (storeObjs || [])) {
+      if (_haversineKm(lat, lon, s.lat, s.lon) < 0.22) return false;
+    }
+    for (const p of (existingSame || [])) {
+      if (_haversineKm(lat, lon, p.lat, p.lon) < 0.35) return false;
+    }
+  } else if (role === 'work') {
+    for (const p of (existingSame || [])) {
+      if (_haversineKm(lat, lon, p.lat, p.lon) < 0.45) return false;
+    }
+  } else if (role === 'store') {
+    for (const p of (existingSame || [])) {
+      if (_haversineKm(lat, lon, p.lat, p.lon) < 0.35) return false;
+    }
+  }
+  return true;
+}
+
+async function _sampleClientFeasiblePoint(cLat, cLon, radKm, role, rng, landSeeds, workObjs, storeObjs, sharedWp, existingSame, signal) {
+  let best = null;
+  for (let attempt = 0; attempt < 11; attempt++) {
+    let candLat, candLon;
+    // Sample across the full metro radius so dispersion spreads across all land sectors (North/West/South in Chicago),
+    // letting OSRM /nearest strictly reject water, fields, and unpassable terrain.
+    const useSeed = landSeeds.length >= 6 && (attempt % 3 === 2);
+    if (useSeed) {
+      const seedPt = landSeeds[Math.floor(rng() * landSeeds.length)];
+      const jitterKm = role === 'home' ? (1.5 + rng() * Math.min(6.5, radKm * 0.30)) : (1.2 + rng() * Math.min(5.0, radKm * 0.25));
+      [candLat, candLon] = _offsetLatLon(seedPt.lat, seedPt.lon, jitterKm, rng() * 2 * Math.PI);
+    } else {
+      const ang = rng() * 2 * Math.PI;
+      const dist = radKm * (0.14 + rng() * 0.68);
+      [candLat, candLon] = _offsetLatLon(cLat, cLon, dist, ang);
+    }
+    if (!_isClientLandUseCompatible(candLat, candLon, role, workObjs, storeObjs, sharedWp, existingSame)) continue;
+    const chk = await _osrmNearestCheck(candLat, candLon, role, signal);
+    if (chk.ok && _isClientLandUseCompatible(chk.lat, chk.lon, role, workObjs, storeObjs, sharedWp, existingSame)) {
+      return { lat: chk.lat, lon: chk.lon, roadName: chk.roadName };
+    }
+    if (chk.distM >= 0 && chk.distM <= 550 && (!best || chk.distM < best.distM) && _isClientLandUseCompatible(chk.lat, chk.lon, role, workObjs, storeObjs, sharedWp, null)) {
+      best = chk;
+    }
+  }
+  if (best) return { lat: best.lat, lon: best.lon, roadName: best.roadName };
+  if (landSeeds.length) {
+    const sp = landSeeds[Math.floor(rng() * landSeeds.length)];
+    const [la, lo] = _offsetLatLon(sp.lat, sp.lon, 0.75, rng() * 2 * Math.PI);
+    const chk = await _osrmNearestCheck(la, lo, role, signal);
+    return { lat: chk.lat, lon: chk.lon, roadName: chk.roadName };
+  }
+  return { lat: cLat, lon: cLon, roadName: '' };
+}
+
 async function _discoverClientPois(cLat, cLon, radKm, cityShort, signal) {
   const dLat = Math.min(radKm, 40) / 111.32;
   const dLon = Math.min(radKm, 40) / (111.32 * Math.max(0.15, Math.cos(cLat * Math.PI / 180)));
   const bbox = `${(cLon - dLon).toFixed(4)},${(cLat - dLat).toFixed(4)},${(cLon + dLon).toFixed(4)},${(cLat + dLat).toFixed(4)}`;
   const queries = [
     ['work', cityShort || 'center', 'office'],
+    ['work', 'tower', 'office'],
+    ['work', 'plaza', 'office'],
     ['work', 'medical', 'amenity:hospital'],
     ['work', 'university', 'amenity:university'],
     ['store', 'market', 'shop:supermarket'],
+    ['store', 'grocery', 'shop:supermarket'],
     ['store', 'center', 'shop:mall'],
+    ['store', 'depot', 'shop:doityourself'],
     ['hood', 'north', 'place:neighbourhood'],
+    ['hood', 'south', 'place:neighbourhood'],
+    ['hood', 'west', 'place:neighbourhood'],
     ['hood', 'park', 'place:neighbourhood'],
+    ['hood', 'heights', 'place:neighbourhood'],
     ['hood', 'hills', 'place:suburb'],
+    ['hood', 'oak', 'highway:residential'],
+    ['hood', 'maple', 'highway:residential'],
+    ['hood', 'ave', 'highway:residential'],
+    ['hood', 'dr', 'highway:residential'],
+    ['hood', 'ln', 'highway:residential'],
   ];
   const works = [], stores = [], hoods = [];
   const fetchOne = async ([kind, q, tag]) => {
     const ctrl = new AbortController();
-    const tid = setTimeout(() => ctrl.abort(), 2200);
+    const tid = setTimeout(() => ctrl.abort(), 2400);
     const onAbort = () => ctrl.abort();
     if (signal) signal.addEventListener('abort', onAbort, { once: true });
     try {
-      const qs = new URLSearchParams({ q, bbox, osm_tag: tag, limit: '10', lang: 'en' });
+      const qs = new URLSearchParams({ q, bbox, osm_tag: tag, limit: '12', lang: 'en' });
       const r = await fetch('https://photon.komoot.io/api?' + qs.toString(), { signal: ctrl.signal });
       clearTimeout(tid);
       if (signal) signal.removeEventListener('abort', onAbort);
@@ -2835,7 +2938,12 @@ async function _discoverClientPois(cLat, cLon, radKm, cityShort, signal) {
       if (signal) signal.removeEventListener('abort', onAbort);
     }
   };
-  await Promise.all(queries.map(fetchOne));
+  // Polite concurrency-5 batch so Photon never rate-limits
+  const qCopy = queries.slice();
+  const batchWorkers = Array.from({ length: 5 }, async () => {
+    while (qCopy.length) await fetchOne(qCopy.shift());
+  });
+  await Promise.all(batchWorkers);
   const dedupe = (arr, minKm) => {
     const out = [], seen = new Set();
     for (const it of arr) {
@@ -2847,7 +2955,7 @@ async function _discoverClientPois(cLat, cLon, radKm, cityShort, signal) {
     }
     return out;
   };
-  return { works: dedupe(works, 0.6), stores: dedupe(stores, 0.6), hoods: dedupe(hoods, 0.9) };
+  return { works: dedupe(works, 0.55), stores: dedupe(stores, 0.55), hoods: dedupe(hoods, 0.65) };
 }
 
 function buildClientDriverPayload(fleetData, drvId) {
@@ -3118,12 +3226,19 @@ async function runClientFleetDemo() {
     const targetStores = Math.max(4, Math.round(6 + disp * 1.4));
     const nHomeHubs = Math.min(nDrivers, Math.max(2, disp * 4));
 
+    // Verified real land seeds from OSM POIs prevent coastal/lakefront fallbacks from landing in water
+    const landSeeds = [...baseWorks, ...baseStores, ...baseHomes, ...poiData.works, ...poiData.stores, ...poiData.hoods]
+      .filter(p => isFinite(p.lat) && isFinite(p.lon))
+      .map(p => ({ lat: p.lat, lon: p.lon }));
+
     let worksPool = [...baseWorks, ...poiData.works];
+    setSimProgressUI(true, 15, `Validating land & road feasibility near ${shortCity}…`, (performance.now() - startedAt) / 1000);
     while (worksPool.length < targetWorks) {
       const idx = worksPool.length;
-      const ang = (idx / Math.max(1, targetWorks)) * 2 * Math.PI + (rng() - 0.5) * 0.45;
-      const [la, lo] = _offsetLatLon(cLat, cLon, activeRadKm * (0.08 + rng() * 0.58), ang);
-      worksPool.push({ name: `${shortCity} ${dirLabels[idx % dirLabels.length]} Business Park`, lat: la, lon: lo });
+      const pt = await _sampleClientFeasiblePoint(cLat, cLon, activeRadKm, 'work', rng, landSeeds, worksPool, null, null, worksPool, abortCtrl.signal);
+      if (runSeq !== simRunSeq) return;
+      worksPool.push({ name: `${shortCity} ${dirLabels[idx % dirLabels.length]} Business Park`, lat: pt.lat, lon: pt.lon });
+      landSeeds.push({ lat: pt.lat, lon: pt.lon });
     }
     if (dispMode === 'residential_only') {
       worksPool.sort((a, b) => _haversineKm(cLat, cLon, a.lat, a.lon) - _haversineKm(cLat, cLon, b.lat, b.lon));
@@ -3135,36 +3250,48 @@ async function runClientFleetDemo() {
     let storesPool = [...baseStores, ...poiData.stores];
     while (storesPool.length < targetStores) {
       const idx = storesPool.length;
-      const ang = (idx / Math.max(1, targetStores)) * 2 * Math.PI + (rng() - 0.5) * 0.4;
-      const [la, lo] = _offsetLatLon(cLat, cLon, activeRadKm * (0.14 + rng() * 0.65), ang);
-      storesPool.push({ name: `${shortCity} ${storeFallbacks[idx % storeFallbacks.length]}`, lat: la, lon: lo });
+      const pt = await _sampleClientFeasiblePoint(cLat, cLon, activeRadKm, 'store', rng, landSeeds, worksPool, storesPool, null, storesPool, abortCtrl.signal);
+      if (runSeq !== simRunSeq) return;
+      storesPool.push({ name: `${shortCity} ${storeFallbacks[idx % storeFallbacks.length]}`, lat: pt.lat, lon: pt.lon });
+      landSeeds.push({ lat: pt.lat, lon: pt.lon });
     }
     storesPool = storesPool.slice(0, targetStores);
 
     const workObjs = worksPool.map((w, i) => ({ id: `work_${String(i + 1).padStart(2, '0')}`, ...w, kind: 'work', visits: 0 }));
     const storeObjs = storesPool.map((s, i) => ({ id: `store_${String(i + 1).padStart(2, '0')}`, ...s, kind: 'store', visits: 0 }));
+    const sharedWp = (dispMode === 'residential_only' && workObjs.length) ? workObjs[0] : null;
 
-    const hoods = poiData.hoods;
+    // Filter real OSM residential neighborhoods/streets so homes never overlap workplaces or stores
+    const validHoods = poiData.hoods.filter(nb => _isClientLandUseCompatible(nb.lat, nb.lon, 'home', workObjs, storeObjs, sharedWp, null));
+    // Deterministic shuffle of valid residential neighborhoods
+    for (let i = validHoods.length - 1; i > 0; i--) {
+      const j = Math.floor(rng() * (i + 1));
+      [validHoods[i], validHoods[j]] = [validHoods[j], validHoods[i]];
+    }
+
     const homeHubs = [];
     for (let h = 0; h < nHomeHubs; h++) {
       let hlat, hlon, hname;
       if (h < baseHomes.length) {
         hlat = baseHomes[h].lat; hlon = baseHomes[h].lon; hname = `Home (${baseHomes[h].name})`;
-      } else if (hoods.length && h - baseHomes.length < hoods.length) {
-        const nb = hoods[h - baseHomes.length];
-        [hlat, hlon] = _offsetLatLon(nb.lat, nb.lon, 0.25 + rng() * 0.85, rng() * 2 * Math.PI);
+      } else if (validHoods.length && h - baseHomes.length < validHoods.length) {
+        const nb = validHoods[h - baseHomes.length];
+        // Verified residential street/neighborhood node sits on dry residential land; keep tight offset
+        hlat = nb.lat; hlon = nb.lon;
+        for (let k = 0; k < 3; k++) {
+          const [cla, clo] = _offsetLatLon(nb.lat, nb.lon, 0.08 + rng() * 0.22, rng() * 2 * Math.PI);
+          if (_isClientLandUseCompatible(cla, clo, 'home', workObjs, storeObjs, sharedWp, homeHubs)) {
+            hlat = cla; hlon = clo; break;
+          }
+        }
         hname = `Home (${nb.name})`;
       } else {
-        const ang = (h / Math.max(1, nHomeHubs)) * 2 * Math.PI + (rng() - 0.5) * 0.45;
-        [hlat, hlon] = _offsetLatLon(cLat, cLon, activeRadKm * (0.20 + rng() * 0.72), ang);
-        hname = `Home (${shortCity} ${dirLabels[h % dirLabels.length]} #${h + 1})`;
-      }
-      if (dispMode === 'residential_only' && workObjs.length) {
-        const sw = workObjs[0];
-        if (_haversineKm(hlat, hlon, sw.lat, sw.lon) < 1.8) {
-          const angA = (h / Math.max(1, nHomeHubs)) * 2 * Math.PI + 0.4;
-          [hlat, hlon] = _offsetLatLon(sw.lat, sw.lon, 3.5 + rng() * Math.max(4.5, activeRadKm * 0.42), angA);
-        }
+        const pt = await _sampleClientFeasiblePoint(cLat, cLon, activeRadKm, 'home', rng, landSeeds, workObjs, storeObjs, sharedWp, homeHubs, abortCtrl.signal);
+        if (runSeq !== simRunSeq) return;
+        hlat = pt.lat; hlon = pt.lon;
+        hname = (pt.roadName && /[a-zA-Z]/.test(pt.roadName))
+          ? `Home (${pt.roadName})`
+          : `Home (${shortCity} ${dirLabels[h % dirLabels.length]} #${h + 1})`;
       }
       homeHubs.push({ id: `home_${String(h + 1).padStart(2, '0')}`, name: hname, lat: hlat, lon: hlon });
     }
@@ -3178,7 +3305,16 @@ async function runClientFleetDemo() {
       const arch = _sampleWeighted(archMix, rng);
       const plug = (vType === 'bev' || vType === 'phev') ? _sampleWeighted(plugMix, rng) : 'never';
       const hub = homeHubs[i % homeHubs.length];
-      const [dLat, dLon] = i < homeHubs.length ? [hub.lat, hub.lon] : _offsetLatLon(hub.lat, hub.lon, 0.3 + rng() * 1.4, rng() * 2 * Math.PI);
+      let dLat = hub.lat, dLon = hub.lon;
+      if (i >= homeHubs.length) {
+        // Keep extra drivers tight around verified residential hub so pins stay on dry land and out of office zones
+        for (let k = 0; k < 4; k++) {
+          const [cla, clo] = _offsetLatLon(hub.lat, hub.lon, 0.08 + rng() * 0.25, rng() * 2 * Math.PI);
+          if (_isClientLandUseCompatible(cla, clo, 'home', workObjs, storeObjs, sharedWp, null)) {
+            dLat = cla; dLon = clo; break;
+          }
+        }
+      }
       homePoisOut.push({ id: `drv_home_${String(i + 1).padStart(3, '0')}`, name: hub.name, lat: dLat, lon: dLon, kind: 'home', driver_id: drvId });
 
       const wSorted = workObjs.slice().sort((a, b) => _haversineKm(hub.lat, hub.lon, a.lat, a.lon) - _haversineKm(hub.lat, hub.lon, b.lat, b.lon));
@@ -3238,7 +3374,7 @@ async function runClientFleetDemo() {
         homePoisOut[i].lat = hub.lat;
         homePoisOut[i].lon = hub.lon;
       } else {
-        const [dLat, dLon] = _offsetLatLon(hub.lat, hub.lon, 0.25 + rng() * 0.9, rng() * 2 * Math.PI);
+        const [dLat, dLon] = _offsetLatLon(hub.lat, hub.lon, 0.08 + rng() * 0.22, rng() * 2 * Math.PI);
         homePoisOut[i].lat = dLat;
         homePoisOut[i].lon = dLon;
       }

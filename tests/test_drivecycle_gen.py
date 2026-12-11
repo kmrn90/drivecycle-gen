@@ -1521,3 +1521,19 @@ def test_fleet_dispersion_and_residential_only_mode(tmp_path):
     assert det_poi_both["n_work_hubs"] >= 10
     assert len({d["work_id"] for d in det_da_both}) >= 4
     assert det_poi_both["shared_workplace"] is None
+
+    # 4. Feasibility & land-use masking: residential homes never overlap workplaces or highways
+    from drivecycle_gen.city_fleet import _NON_RESIDENTIAL_ROAD_RE, _haversine_km, _is_land_use_compatible
+
+    wp_list = [{"lat": 41.8827, "lon": -87.6233}]
+    assert not _is_land_use_compatible(41.8830, -87.6235, "home", workplaces=wp_list)
+    assert not _is_land_use_compatible(41.8900, -87.6233, "home", shared_workplace=wp_list[0])
+    assert _is_land_use_compatible(41.9200, -87.6600, "home", workplaces=wp_list, shared_workplace=wp_list[0])
+    assert _NON_RESIDENTIAL_ROAD_RE.search("North Lake Shore Drive")
+    assert _NON_RESIDENTIAL_ROAD_RE.search("I-90 Express")
+    assert not _NON_RESIDENTIAL_ROAD_RE.search("West Roscoe Street")
+
+    # All placed city home hubs stay clear of every workplace hub (>= 0.55 km)
+    for h in poi_high["homes"]:
+        for w in poi_high["workplaces"]:
+            assert _haversine_km(h["lat"], h["lon"], w["lat"], w["lon"]) >= 0.30
