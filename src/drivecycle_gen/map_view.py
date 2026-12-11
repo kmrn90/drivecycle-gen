@@ -436,7 +436,7 @@ _HTML_TEMPLATE = r"""<!DOCTYPE html>
   const BASE = BUNDLE.basemap;
   const TRIPS = BUNDLE.trips;
 
-  document.getElementById('title').textContent = `${BASE.display_name} — Traffic & Drivecycle Map`;
+  document.getElementById('title').textContent = `${BASE.display_name} | Traffic & Drivecycle Map`;
   document.getElementById('subtitle').textContent =
     `Persona: ${BUNDLE.meta.persona || 'custom'} · ${BUNDLE.meta.days} days · ${BUNDLE.meta.trip_count} trips · Drag to pan, scroll to zoom, hover road segments`;
 

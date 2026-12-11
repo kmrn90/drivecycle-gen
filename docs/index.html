@@ -3,11 +3,11 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <meta name="description" content="Map-based synthetic vehicle drive cycle, road-trip, and multi-day fleet simulator with real OpenStreetMap routing, DEM elevation, weather friction, and EPA road-load modeling." />
-  <meta property="og:title" content="DriveCycle Studio — Map-Based Synthetic Drive Cycle & Fleet Simulator" />
-  <meta property="og:description" content="Explore real-world map-routed vehicle drive cycles with elevation grades, weather friction, towing derating, charging stops, and interactive telemetry plots." />
+  <meta name="description" content="Map-based synthetic vehicle drive cycle, road-trip, and fleet simulator." />
+  <meta property="og:title" content="DriveCycle Studio | Synthetic Drive Cycle Simulator" />
+  <meta property="og:description" content="Interactive map-based vehicle drive cycle simulator with elevation, weather friction, towing, and charging stops." />
   <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%232563eb'/%3E%3Cpath d='M8 22C8 15 14 15 16 11C18 7 24 8 24 10' fill='none' stroke='%23fff' stroke-width='2.6' stroke-linecap='round'/%3E%3Ccircle cx='8' cy='22' r='2.5' fill='%23fff'/%3E%3Ccircle cx='24' cy='10' r='2.5' fill='%23fff'/%3E%3C/svg%3E" />
-  <title>DriveCycle Studio — Map-Based Synthetic Drive Cycle &amp; Fleet Simulator</title>
+  <title>DriveCycle Studio | Synthetic Drive Cycle Simulator</title>
   <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/maplibre-gl@4.7.1/dist/maplibre-gl.css" />
   <script src="https://cdn.jsdelivr.net/npm/maplibre-gl@4.7.1/dist/maplibre-gl.js"></script>
   <style>
@@ -585,7 +585,7 @@
       </div>
       <div>
         <h1>DriveCycle Studio</h1>
-        <span>Map-Based Synthetic Drive Cycle &amp; Fleet Simulator</span>
+        <span>Synthetic Drive Cycle Simulator</span>
       </div>
     </div>
     <div class="top-actions">
@@ -634,16 +634,16 @@
           <!-- Google/Apple Maps-style Origin, Stops & Destination (Trip & Road-Trip) -->
           <div class="field full route-only">
             <label>
-              <span>Origin (Search place, address, or click map)</span>
+              <span>Origin</span>
               <button id="swapOdBtn" type="button" class="mini" title="Swap Origin and Destination">⇅ Swap</button>
             </label>
             <div class="place-row">
               <span class="pin-tag a">A</span>
               <div class="place-input-wrap">
-                <input id="originInput" type="text" placeholder="Search address, city, or lat,lon…" autocomplete="off" />
+                <input id="originInput" type="text" placeholder="Search place or lat,lon…" autocomplete="off" />
                 <div id="originAc" class="ac-list hidden"></div>
               </div>
-              <button id="pickOrigBtn" type="button" class="pick-btn" title="Click on map to place Origin A" aria-label="Pick Origin on map"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="7"/><line x1="12" y1="2" x2="12" y2="5"/><line x1="12" y1="19" x2="12" y2="22"/><line x1="2" y1="12" x2="5" y2="12"/><line x1="19" y1="12" x2="22" y2="12"/></svg></button>
+              <button id="pickOrigBtn" type="button" class="pick-btn" title="Pick Origin on map" aria-label="Pick Origin on map"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="7"/><line x1="12" y1="2" x2="12" y2="5"/><line x1="12" y1="19" x2="12" y2="22"/><line x1="2" y1="12" x2="5" y2="12"/><line x1="19" y1="12" x2="22" y2="12"/></svg></button>
             </div>
           </div>
 
@@ -655,20 +655,20 @@
             <div class="place-row">
               <span class="pin-tag b">B</span>
               <div class="place-input-wrap">
-                <input id="destInput" type="text" placeholder="Search address, city, or lat,lon…" autocomplete="off" />
+                <input id="destInput" type="text" placeholder="Search place or lat,lon…" autocomplete="off" />
                 <div id="destAc" class="ac-list hidden"></div>
               </div>
-              <button id="pickDestBtn" type="button" class="pick-btn" title="Click on map to place Destination B" aria-label="Pick Destination on map"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="7"/><line x1="12" y1="2" x2="12" y2="5"/><line x1="12" y1="19" x2="12" y2="22"/><line x1="2" y1="12" x2="5" y2="12"/><line x1="19" y1="12" x2="22" y2="12"/></svg></button>
+              <button id="pickDestBtn" type="button" class="pick-btn" title="Pick Destination on map" aria-label="Pick Destination on map"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="7"/><line x1="12" y1="2" x2="12" y2="5"/><line x1="12" y1="19" x2="12" y2="22"/><line x1="2" y1="12" x2="5" y2="12"/><line x1="19" y1="12" x2="22" y2="12"/></svg></button>
             </div>
           </div>
 
           <div id="stopsWrapField" class="field full route-only hidden">
-            <label><span>Intermediate Stops (0m = Pass-Through Via)</span></label>
+            <label><span>Stops (0m = pass-through)</span></label>
             <div id="stopsList" style="display:flex;flex-direction:column;gap:6px;"></div>
           </div>
 
           <div class="field full route-only">
-            <div id="mapHintBar" class="map-hint-bar">Tip: Click anywhere on the map to set A / Stop / B, or drag pins directly.</div>
+            <div id="mapHintBar" class="map-hint-bar">Click map to place pins, or drag them.</div>
           </div>
 
           <div class="field full route-only">
@@ -764,9 +764,9 @@
           </div>
 
           <div class="field full route-only">
-            <label class="check-row" title="For custom trips under 55 km outside cached Detroit, download a local OSMnx street graph for exact traffic lights &amp; stop signs (~15s first run, cached after)">
+            <label class="check-row" title="Download a local OSMnx street graph for custom trips under 55 km">
               <input id="highDetailOsmnx" type="checkbox" />
-              High-detail local OSMnx street graph (&lt; 55 km custom trips)
+              Local OSMnx street graph (&lt; 55 km)
             </label>
           </div>
 
@@ -799,7 +799,7 @@
           <div class="field full rt-only hidden">
             <label class="check-row">
               <input id="snapCheck" type="checkbox" checked />
-              Snap stops to real OSM / corridor charging &amp; fuel stations
+              Snap stops to charging &amp; fuel stations
             </label>
           </div>
 
@@ -837,8 +837,8 @@
       </div>
 
       <div id="routingInfoBox" class="box" style="font-size:12px;color:var(--muted);">
-        <div id="routingInfoTitle" style="font-weight:700;color:var(--fg);margin-bottom:4px;">Hybrid Map Routing</div>
-        <div id="routingInfoBody">Search any address or click/drag pins anywhere on Earth. Cached local OSMnx graphs power Metro Detroit &amp; curated corridors; anywhere else routes via cached OSRM + DEM elevation (with optional on-demand OSMnx street graphs under 55 km).</div>
+        <div id="routingInfoTitle" style="font-weight:700;color:var(--fg);margin-bottom:4px;">Hybrid Routing</div>
+        <div id="routingInfoBody">Uses cached OSMnx graphs locally and OSRM + DEM globally.</div>
       </div>
     </aside>
 
@@ -880,7 +880,7 @@
             <button id="panLeftBtn" type="button" class="mini" title="Pan left">◀</button>
             <button id="panRightBtn" type="button" class="mini" title="Pan right">▶</button>
             <button id="zoomResetBtn" type="button" class="mini" title="Reset zoom (or double-click chart)">Reset</button>
-            <span id="zoomStatus" class="zoom-hint">Drag on chart or scroll wheel to zoom</span>
+            <span id="zoomStatus" class="zoom-hint">Drag or scroll to zoom</span>
           </div>
           <div class="plot-toolbar-group">
             <span style="font-size:11px;font-weight:700;color:var(--muted);">PANEL 2</span>
@@ -910,7 +910,7 @@
             <span id="hudElev">0 ft</span>
             <span id="hudGrade">+0.0%</span>
             <span id="hudTemp">59.0°F</span>
-            <span id="hudRange" style="color:var(--ev-stroke);font-weight:700;">Range: —</span>
+            <span id="hudRange" style="color:var(--ev-stroke);font-weight:700;">Range: --</span>
             <span id="hudPlug" class="hud-pill hidden">PLUGGED IN</span>
           </div>
         </div>
@@ -918,13 +918,13 @@
 
       <!-- Snapped Real-World Stations / Legs Drawer -->
       <div id="stopsBox" class="box hidden">
-        <div style="font-size:11px;font-weight:700;color:var(--muted);margin-bottom:8px;text-transform:uppercase;">Snapped Real-World Charging, Hotel &amp; Refueling Stops (Click to Zoom Map)</div>
+        <div style="font-size:11px;font-weight:700;color:var(--muted);margin-bottom:8px;text-transform:uppercase;">Stops (Click to Zoom)</div>
         <div id="stopsGrid" class="cards-grid"></div>
       </div>
 
       <!-- Fleet Breakdown Panel -->
       <div id="fleetPanel" class="box hidden" style="display:flex;flex-direction:column;gap:10px;">
-        <div style="font-weight:700;font-size:14px;">Multi-Day Fleet Cohort Summary (25% Calm / 55% Moderate / 20% Aggressive)</div>
+        <div style="font-weight:700;font-size:14px;">Fleet Summary (25% Calm / 55% Moderate / 20% Aggressive)</div>
         <div id="fleetTableWrap" style="overflow-x:auto;"></div>
       </div>
 
@@ -1229,7 +1229,7 @@ function setPickingTarget(target) {
     bar.textContent = `Click anywhere on the map to place Stop #${target.stopIdx + 1}… (Esc to cancel)`;
     bar.classList.add('picking');
   } else {
-    bar.textContent = 'Tip: Click anywhere on the map to set A / Stop / B, or drag pins directly.';
+    bar.textContent = 'Click map to place pins, or drag them.';
     bar.classList.remove('picking');
   }
 }
@@ -1256,7 +1256,7 @@ function markPinsChanged(msg, panToPt = null) {
     }
   }
   noteInputChangedWhileRunning();
-  setStatus(msg || 'Route pins updated. Click Run Simulation to route & synthesize drive cycle.');
+  setStatus(msg || 'Pins updated. Click Run Simulation.');
 }
 
 async function assignMapPin(target, lat, lon, knownName = null) {
@@ -1835,7 +1835,7 @@ function loadPreset(pid) {
   hoverIdx = null;
   resetZoom(false);
   renderRoutePayload(currentPayload, true);
-  setStatus(isLive ? 'Loaded preset. Search any address, click/drag pins anywhere on the map, and click Run Simulation.' : 'Loaded real OSM/DEM preset. Run `drivecycle-gen ui` locally for free-map arbitrary routing.');
+  setStatus(isLive ? 'Preset loaded.' : 'Preset loaded (static demo). Run `drivecycle-gen ui` locally for custom routes.');
 }
 
 function updateLoadLabel() {
@@ -2027,7 +2027,7 @@ function resynthesizeClientDemo() {
 
   currentPayload = out;
   renderRoutePayload(currentPayload, false);
-  setStatus(`Re-synthesized live (static demo): ${vSeg.replace(/_/g, ' ')} (${vType.toUpperCase()}) · ${tgtStyle} · ${tgtCond}. Run \`drivecycle-gen ui\` locally for custom map routes.`);
+  setStatus(`Updated (static demo): ${vSeg.replace(/_/g, ' ')} (${vType.toUpperCase()}) · ${tgtStyle} · ${tgtCond}.`);
 }
 
 function setSimProgressUI(visible, pct = 0, stage = '', elapsedS = 0) {
@@ -2114,11 +2114,11 @@ async function runSimulation() {
   if (!isLive) {
     if (activeMode === 'fleet') {
       if (demoBundle && demoBundle.sample_fleet) renderFleet(demoBundle.sample_fleet);
-      setStatus('Showing pre-computed 6-driver Colorado fleet. Run `drivecycle-gen ui` locally to generate custom fleets.');
+      setStatus('Showing sample 6-driver fleet. Run `drivecycle-gen ui` locally for custom fleets.');
       return;
     }
     if (pinsDirty) {
-      setStatus('Custom pin routing requires the local Python server (`drivecycle-gen ui`). Re-synthesizing current preset physics instead.');
+      setStatus('Custom pin routing requires `drivecycle-gen ui` locally. Updating preset instead.');
     }
     resynthesizeClientDemo();
     return;
@@ -2142,7 +2142,7 @@ async function runSimulation() {
 
   const hiDetail = $('highDetailOsmnx').checked;
   setSimProgressUI(true, 0, hiDetail ? 'Starting (local OSMnx + DEM)…' : 'Starting simulation…', 0);
-  setStatus('Simulation running — you can modify inputs to re-run or click Cancel at any time.');
+  setStatus('Running. Edit inputs to re-run, or click Cancel.');
 
   jobRec.timerId = setInterval(() => {
     if (!activeSimJob || activeSimJob.seq !== runSeq) return;
@@ -3236,7 +3236,7 @@ $('addStopBtn').addEventListener('click', () => {
     dwell_min: activeMode === 'trip' ? 5 : 20,
     mode: activeMode === 'trip' ? 'park' : 'auto',
   });
-  markPinsChanged('Added stop — type a place name, drag the pin, or click the crosshair button to place it on the map.');
+  markPinsChanged('Stop added. Search, drag pin, or click crosshair to place.');
 });
 window.addEventListener('keydown', (ev) => {
   if (ev.key === 'Escape') {
@@ -3375,9 +3375,9 @@ async function boot() {
     badge.classList.add('live');
   } else {
     badge.textContent = 'GitHub Pages Demo';
-    if ($('routingInfoTitle')) $('routingInfoTitle').textContent = 'Interactive Static Demo';
+    if ($('routingInfoTitle')) $('routingInfoTitle').textContent = 'Static Demo';
     if ($('routingInfoBody')) {
-      $('routingInfoBody').innerHTML = 'Explore all 7 real OSM / DEM presets, adjust driver style, weather, towing load &amp; vehicle type in-browser, inspect cursor values, and export CSV/JSON. Run <code>drivecycle-gen ui</code> locally to unlock custom free-map routing anywhere on Earth.';
+      $('routingInfoBody').innerHTML = 'Explore presets, adjust parameters, and export CSV/JSON. Run <code>drivecycle-gen ui</code> locally for custom map routing.';
     }
   }
 

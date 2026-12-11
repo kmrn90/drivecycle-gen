@@ -507,7 +507,7 @@ COLORADO_I70_CORRIDOR = RegionSpec(
         ),
         "silverthorne_base": GeoPoint(
             id="silverthorne_base",
-            name="Silverthorne I-70 Exit 205 — Eisenhower Grade Base (2,670 m)",
+            name="Silverthorne I-70 Exit 205 (Eisenhower Grade Base, 2,670 m)",
             lat=39.6295,
             lon=-106.0715,
             location_type="highway_dest",
