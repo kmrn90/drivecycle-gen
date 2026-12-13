@@ -1093,7 +1093,7 @@
           <div class="plot-toolbar-group">
             <span style="font-size:11px;font-weight:700;color:var(--muted);">X-AXIS</span>
             <button id="xDistBtn" type="button" class="mini active">Distance</button>
-            <button id="xTimeBtn" type="button" class="mini">Time</button>
+            <button id="xTimeBtn" type="button" class="mini">Time (s)</button>
             <span style="color:var(--border);margin:0 2px;">|</span>
             <span style="font-size:11px;font-weight:700;color:var(--muted);">ZOOM</span>
             <button id="zoomInBtn" type="button" class="mini" title="Zoom in 2x">+</button>
@@ -1126,7 +1126,7 @@
           <button id="playBtn" type="button" style="min-width:68px;">Play</button>
           <input id="scrub" type="range" min="0" max="100" value="0" style="flex:1;min-width:120px;" />
           <div class="hud-mono">
-            <span id="hudTime">0.0 min</span>
+            <span id="hudTime">0 s</span>
             <span id="hudDist">0.0 mi</span>
             <span id="hudSpd" style="font-weight:700;">0.0 mph</span>
             <span id="hudElev">0 ft</span>
@@ -1284,8 +1284,8 @@ function fmtSpd(kph, dec = 1) { return `${convSpdKph(kph).toFixed(dec)} ${speedU
 function fmtElev(m) { return `${Math.round(convElevM(m))} ${elevUnit()}`; }
 function fmtTemp(c) { return `${convTempC(c).toFixed(1)}${tempUnit()}`; }
 function fmtTimeVal(sec, totalSec) {
-  if (totalSec >= 7200) return `${(sec / 3600).toFixed(1)} hr`;
-  return `${(sec / 60).toFixed(1)} min`;
+  const s = Math.max(0, Number(sec) || 0);
+  return totalSec < 100 ? `${s.toFixed(1)} s` : `${Math.round(s)} s`;
 }
 
 function setStatus(msg) { $('statusMsg').textContent = msg; }
