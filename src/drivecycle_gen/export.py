@@ -53,6 +53,8 @@ def export_cycle_npz(
     }
     if cycle.wheel_power_kw is not None:
         payload["wheel_power_kw"] = cycle.wheel_power_kw.astype(np.float64)
+    if cycle.aux_power_kw is not None:
+        payload["aux_power_kw"] = cycle.aux_power_kw.astype(np.float64)
     if cycle.est_range_mi is not None:
         payload["est_range_mi"] = cycle.est_range_mi.astype(np.float64)
     if cycle.energy_pct is not None:
@@ -78,6 +80,7 @@ def export_cycle_geo_json(cycle: DriveCycle, path: Path | str, trace_step_s: flo
         "g": [round(float(x), 2) for x in cycle.grade_pct[::stride]],
         "elev_m": [round(float(x), 1) for x in cycle.elevation_m[::stride]] if cycle.elevation_m is not None else [],
         "temp_c": [round(float(x), 1) for x in cycle.ambient_temp_c[::stride]],
+        "aux_kw": [round(float(x), 2) for x in cycle.aux_power_kw[::stride]] if cycle.aux_power_kw is not None else [],
         "plugged_in": [int(round(float(x))) for x in cycle.plugged_in[::stride]] if cycle.plugged_in is not None else [],
         "lat": [round(float(x), 5) for x in cycle.lat[::stride]] if cycle.lat is not None else [],
         "lon": [round(float(x), 5) for x in cycle.lon[::stride]] if cycle.lon is not None else [],
@@ -141,6 +144,8 @@ def export_cycle_mat(
     }
     if cycle.wheel_power_kw is not None:
         mat_payload["cyc_wheel_power_kw"] = cycle.wheel_power_kw.reshape(-1, 1).astype(np.float64)
+    if cycle.aux_power_kw is not None:
+        mat_payload["cyc_aux_power_kw"] = cycle.aux_power_kw.reshape(-1, 1).astype(np.float64)
     if cycle.est_range_mi is not None:
         mat_payload["cyc_est_range_mi"] = cycle.est_range_mi.reshape(-1, 1).astype(np.float64)
     if cycle.energy_pct is not None:
@@ -171,6 +176,7 @@ def stitch_continuous_cycle(
     chg_parts: list[np.ndarray] = []
     ref_parts: list[np.ndarray] = []
     wp_parts: list[np.ndarray] = []
+    aux_parts: list[np.ndarray] = []
     rng_parts: list[np.ndarray] = []
     en_parts: list[np.ndarray] = []
 
@@ -202,6 +208,7 @@ def stitch_continuous_cycle(
         chg_b: np.ndarray,
         ref_b: np.ndarray,
         wp_b: np.ndarray,
+        aux_b: np.ndarray,
         rng_b: np.ndarray,
         en_b: np.ndarray,
     ) -> None:
@@ -221,6 +228,7 @@ def stitch_continuous_cycle(
         chg_parts.append(chg_b[mask])
         ref_parts.append(ref_b[mask])
         wp_parts.append(wp_b[mask])
+        aux_parts.append(aux_b[mask])
         rng_parts.append(rng_b[mask])
         en_parts.append(en_b[mask])
         last_t = float(t_b[mask][-1])
@@ -236,9 +244,10 @@ def stitch_continuous_cycle(
             chg_b = cyc.charger_kw if cyc.charger_kw is not None else np.zeros(n, dtype=float)
             ref_b = cyc.refueling if cyc.refueling is not None else np.zeros(n, dtype=float)
             wp_b = cyc.wheel_power_kw if cyc.wheel_power_kw is not None else np.zeros(n, dtype=float)
+            aux_b = cyc.aux_power_kw if cyc.aux_power_kw is not None else np.zeros(n, dtype=float)
             rng_b = cyc.est_range_mi if cyc.est_range_mi is not None else np.full(n, last_range, dtype=float)
             en_b = cyc.energy_pct if cyc.energy_pct is not None else np.full(n, last_energy_pct, dtype=float)
-            _append_block(t_b, cyc.vel_mps, cyc.accel_mps2, cyc.grade_pct, e_b, cyc.ambient_temp_c, plug_b, chg_b, ref_b, wp_b, rng_b, en_b)
+            _append_block(t_b, cyc.vel_mps, cyc.accel_mps2, cyc.grade_pct, e_b, cyc.ambient_temp_c, plug_b, chg_b, ref_b, wp_b, aux_b, rng_b, en_b)
             if n > 0:
                 last_elev = float(e_b[-1])
                 last_range = float(rng_b[-1])
@@ -289,7 +298,7 @@ def stitch_continuous_cycle(
             rng_b = start_rng + ramp * (end_rng - start_rng)
 
             z = np.zeros(n, dtype=float)
-            _append_block(t_b, z, z, z, e_b, amb_b, plug_b, chg_b, ref_b, z, rng_b, en_b)
+            _append_block(t_b, z, z, z, e_b, amb_b, plug_b, chg_b, ref_b, z, z, rng_b, en_b)
             last_elev = soak_elev
             last_energy_pct = end_en
             last_range = end_rng
@@ -310,6 +319,7 @@ def stitch_continuous_cycle(
         charger_kw=np.concatenate(chg_parts),
         refueling=np.concatenate(ref_parts),
         wheel_power_kw=np.concatenate(wp_parts),
+        aux_power_kw=np.concatenate(aux_parts),
         est_range_mi=np.concatenate(rng_parts),
         energy_pct=np.concatenate(en_parts),
         metadata={

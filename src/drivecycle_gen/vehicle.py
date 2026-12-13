@@ -210,6 +210,11 @@ def build_vehicle_spec(
     regen_efficiency: float | None = None,
     rng: np.random.Generator | None = None,
     sample_spread: bool = False,
+    cold_idle_warmup_enabled: bool = True,
+    cold_idle_max_s: float = 120.0,
+    cold_road_load_scale: float = 1.0,
+    aux_cold_scale: float = 1.0,
+    aux_hot_scale: float = 1.0,
 ) -> VehicleSpec:
     """Create a VehicleSpec backed by MY2026 EPA segment road-load & test-weight statistics."""
     if segment not in EPA_VEHICLE_SEGMENTS:
@@ -282,6 +287,11 @@ def build_vehicle_spec(
         regen_soc_cutoff=reg_soc_cut,
         plug_in_cadence=cad,
         home_charger_kw=home_charger_kw,
+        cold_idle_warmup_enabled=bool(cold_idle_warmup_enabled),
+        cold_idle_max_s=float(np.clip(cold_idle_max_s, 0.0, 300.0)),
+        cold_road_load_scale=float(np.clip(cold_road_load_scale, 0.0, 2.0)),
+        aux_cold_scale=float(np.clip(aux_cold_scale, 0.25, 2.0)),
+        aux_hot_scale=float(np.clip(aux_hot_scale, 0.25, 2.0)),
     )
 
 
@@ -304,19 +314,95 @@ def propulsion_efficiency_vs_speed(v_mps: np.ndarray, mode: VehicleType) -> np.n
     return np.interp(v_kph, knots_v, knots_e)
 
 
-def hvac_aux_power_kw(ambient_temp_c: np.ndarray, electric_cabin_heat: bool) -> np.ndarray:
-    """Ambient-temperature cabin HVAC & auxiliary electrical/mechanical load (kW)."""
-    t_c = np.asarray(ambient_temp_c, dtype=float)
-    base_kw = np.full_like(t_c, 0.35, dtype=float)
-    # Summer A/C load ramps above 23 C up to ~2.2 kW at 40 C
-    ac_kw = np.clip((t_c - 23.0) / 17.0, 0.0, 1.2) * 2.1
-    if electric_cabin_heat:
-        # Winter cabin heating (heat-pump/PTC) ramps below 12 C up to ~3.6 kW at -12 C
-        heat_kw = np.clip((12.0 - t_c) / 24.0, 0.0, 1.35) * 3.5
+def cold_road_load_multiplier(
+    ambient_temp_c: np.ndarray | float,
+    cold_road_load_scale: float = 1.0,
+) -> np.ndarray:
+    """EPA cold-temperature road-load curve anchored at +10% at -7 degC and +25% max at -30 degC.
+
+    Follows EPA 40 CFR 1066.710 cold-FTP coastdown scaling relative to 20 degC nominal,
+    clamping ambient temperature at >= -30 degC.
+    """
+    t_eff = np.maximum(-30.0, np.asarray(ambient_temp_c, dtype=float))
+    dt_cold = np.clip(20.0 - t_eff, 0.0, 50.0)
+    extra = 0.00222 * dt_cold + 0.0000556 * (dt_cold ** 2)
+    return 1.0 + extra * max(0.0, float(cold_road_load_scale))
+
+
+def hvac_aux_power_kw(
+    ambient_temp_c: np.ndarray,
+    electric_cabin_heat: bool | None = None,
+    *,
+    vehicle_type: VehicleType | None = None,
+    elapsed_s: np.ndarray | None = None,
+    soak_cold_frac: float = 1.0,
+    solar_w_m2: float = 0.0,
+    grade_load_factor: float = 1.0,
+    cold_scale: float = 1.0,
+    hot_scale: float = 1.0,
+) -> np.ndarray:
+    """Time-varying cabin HVAC & thermal-management accessory power (kW).
+
+    - Cold (< 12 degC, clamped >= -30 degC): starts high after a cold soak and decays over several
+      minutes to a lower steady-state draw, strictly ordered Conv (ICE) < HEV < PHEV < BEV.
+    - Moderate hot (24-35 degC): initial pull-down levels out to a moderate steady AC draw.
+    - Extreme heat (> 35 degC): AC compressor, fans, pumps, and battery chiller stay continuously high.
+    """
+    t_eff = np.maximum(-30.0, np.asarray(ambient_temp_c, dtype=float))
+    if elapsed_s is None:
+        el_s = np.full_like(t_eff, 600.0, dtype=float)
     else:
-        # Engine waste heat warms cabin; only blower & small cold-start friction overhead
-        heat_kw = np.clip((10.0 - t_c) / 25.0, 0.0, 1.0) * 0.30
-    return base_kw + ac_kw + heat_kw
+        el_s = np.maximum(0.0, np.asarray(elapsed_s, dtype=float))
+
+    if vehicle_type is None:
+        vtype: VehicleType = "ice" if electric_cabin_heat is False else "bev"
+    else:
+        vtype = vehicle_type
+
+    base_kw = np.full_like(t_eff, 0.35, dtype=float)
+    soak_f = float(np.clip(soak_cold_frac, 0.0, 1.0))
+
+    # --- Cold cabin heating & battery/drivetrain thermal conditioning ---
+    # Strictly ordered: ice < hybrid < phev < bev
+    cold_sev = np.clip((12.0 - t_eff) / 42.0, 0.0, 1.0)
+    cold_ramp = np.clip((12.0 - t_eff) / 7.0, 0.0, 1.0)
+    if vtype == "bev":
+        peak_c = 2.65 + 4.00 * cold_sev    # ~3.8 kW @ 0 C, ~4.5 kW @ -7 C, ~7.0 kW total @ -30 C
+        steady_c = 0.75 + 1.15 * cold_sev  # ~1.4 kW total @ 0 C, ~2.25 kW total @ -30 C
+        tau_c = 270.0
+    elif vtype == "phev":
+        peak_c = 2.15 + 3.30 * cold_sev    # ~3.4 kW total @ 0 C, ~5.8 kW total @ -30 C
+        steady_c = 0.60 + 0.95 * cold_sev  # ~1.2 kW total @ 0 C, ~1.9 kW total @ -30 C
+        tau_c = 240.0
+    elif vtype == "hybrid":
+        peak_c = 1.05 + 1.80 * cold_sev    # ~1.9 kW total @ 0 C, ~3.2 kW total @ -30 C
+        steady_c = 0.25 + 0.55 * cold_sev  # ~0.75 kW total @ 0 C, ~1.15 kW total @ -30 C
+        tau_c = 180.0
+    else:  # conventional ice: waste heat warms cabin; minimal electrical blower/defrost load
+        peak_c = 0.10 + 0.30 * cold_sev    # ~0.55 kW total @ 0 C, ~0.75 kW total @ -30 C
+        steady_c = 0.05 + 0.20 * cold_sev  # ~0.46 kW total @ 0 C, ~0.60 kW total @ -30 C
+        tau_c = 120.0
+
+    decay_c = np.exp(-el_s / tau_c) * soak_f
+    heat_kw = cold_ramp * (steady_c + (peak_c - steady_c) * decay_c) * max(0.0, float(cold_scale))
+
+    # --- Hot climate A/C compressor, condenser fans, coolant pumps & battery chiller ---
+    sol_boost = 1.0 + 0.20 * float(np.clip(solar_w_m2 / 900.0, 0.0, 1.0))
+    mod_hot = np.clip((t_eff - 24.0) / 11.0, 0.0, 1.0)    # 24..35 C: pull-down then levels out
+    ext_hot = np.clip((t_eff - 35.0) / 10.0, 0.0, 1.0)    # > 35 C: sustained high cooling load
+    hot_ramp = np.clip((t_eff - 23.0) / 4.0, 0.0, 1.0)
+
+    peak_h = (1.65 * mod_hot + 1.85 * ext_hot + 0.85 * hot_ramp) * sol_boost
+    steady_h = (1.15 * mod_hot + 2.05 * ext_hot + 0.20 * hot_ramp) * sol_boost
+    # Moderate hot (28-35 C) decays in ~5 min and levels out; extreme heat (> 35 C) decays very slowly & stays high
+    tau_h = 300.0 + 1200.0 * ext_hot
+    decay_h = np.exp(-el_s / tau_h) * soak_f
+    tow_excess = max(0.0, float(grade_load_factor) - 1.0)
+    tow_fan_kw = 0.85 * min(1.0, tow_excess) * np.clip((t_eff - 26.0) / 12.0, 0.0, 1.0)
+    pt_hot_mult = 1.0 if vtype in ("bev", "phev") else (0.90 if vtype == "hybrid" else 0.80)
+    ac_kw = (steady_h + np.maximum(0.0, peak_h - steady_h) * decay_h + tow_fan_kw) * pt_hot_mult * max(0.0, float(hot_scale))
+
+    return np.round(base_kw + heat_kw + ac_kw, 3)
 
 
 def estimate_cycle_energy(
@@ -325,25 +411,28 @@ def estimate_cycle_energy(
     init_ev_frac: float = 1.0,
     init_fuel_frac: float = 1.0,
     grade_load_factor: float = 1.0,
+    soak_cold_frac: float = 1.0,
+    solar_w_m2: float = 0.0,
 ) -> dict[str, Any]:
-    """Compute instantaneous road-load power, regen capture, and remaining EV/fuel energy along `cycle`.
+    """Compute instantaneous road-load power, dynamic HVAC/aux power, regen, and remaining range along `cycle`.
 
-    - Uses MY2026 EPA coastdown road-load coefficients (A, B, C) & ETW with altitude/temp air density,
-      cold-tire rolling resistance, and trailer mass/aero scaling when `grade_load_factor > 1.0`.
+    - Uses MY2026 EPA coastdown road-load coefficients (A, B, C) & ETW with EPA cold-temp scaling
+      (+10% at -7 degC up to +25% at -30 degC), altitude air density, and trailer scaling.
     - BEV & PHEV share identical regen efficiency and disable regen when `ev_frac >= 0.90` (top-of-charge).
-    - Hybrid applies both a regen power cap (40 kW) and a rolling 60-second regen energy cap (0.5 kWh).
+    - Hybrid applies both a regen power cap (45 kW) and a rolling 60-second regen energy cap (0.5 kWh).
     - Conventional ICE gets zero regenerative braking and includes idle fuel burn when stopped.
     """
     t = cycle.time_s
     v = cycle.vel_mps
     a = cycle.accel_mps2
     g_pct = cycle.grade_pct
-    amb_c = cycle.ambient_temp_c
+    amb_c = np.maximum(-30.0, cycle.ambient_temp_c)
     elev_m = cycle.elevation_m if cycle.elevation_m is not None else np.full_like(t, 200.0)
     n = len(t)
     dt_arr = np.diff(t, prepend=t[0])
     if n > 1:
         dt_arr[0] = dt_arr[1]
+    elapsed_s = t - t[0] if n else np.zeros(0, dtype=float)
 
     tow_excess = max(0.0, float(grade_load_factor) - 1.0)
     mass_kg = vehicle.etw_lbs * LB_TO_KG * max(1.0, float(grade_load_factor)) * 1.04
@@ -351,23 +440,31 @@ def estimate_cycle_energy(
     b_lbf_mph = vehicle.road_load_b_lbf_per_mph * (1.0 + 0.40 * tow_excess)
     c_lbf_mph2 = vehicle.road_load_c_lbf_per_mph2 * (1.0 + 0.85 * tow_excess)
 
-    # Air density ratio rho(h, T) / rho_0 and cold-tire rolling resistance factor
-    rho_ratio = np.exp(-np.maximum(0.0, elev_m) / 8500.0) * (293.15 / np.maximum(220.0, amb_c + 273.15))
-    cold_roll = 1.0 + 0.008 * np.maximum(0.0, 15.0 - amb_c)
+    # EPA cold road-load multiplier (+10% at -7 C, +25% max at -30 C) + altitude air-density factor
+    cold_rl_mult = cold_road_load_multiplier(amb_c, cold_road_load_scale=vehicle.cold_road_load_scale)
+    alt_rho_ratio = np.exp(-np.maximum(0.0, elev_m) / 8500.0) * (293.15 / np.maximum(293.15, amb_c + 273.15))
 
     v_mph = v * MPS_TO_MPH
-    f_road_lbf = np.maximum(0.0, a_lbf * cold_roll + b_lbf_mph * v_mph + c_lbf_mph2 * rho_ratio * (v_mph ** 2))
+    f_road_lbf = np.maximum(0.0, (a_lbf + b_lbf_mph * v_mph + c_lbf_mph2 * alt_rho_ratio * (v_mph ** 2)) * cold_rl_mult)
     f_road_n = f_road_lbf * LBF_TO_N
     sin_theta = np.sin(np.arctan(g_pct / 100.0))
     f_wheel_n = f_road_n + mass_kg * (9.81 * sin_theta + a)
     p_wheel_kw = (f_wheel_n * v) / 1000.0
 
-    # Precompute efficiency and HVAC arrays
+    # Precompute efficiency and dynamic powertrain-specific HVAC / accessory power arrays
     ev_eff_arr = propulsion_efficiency_vs_speed(v, "bev")
     hyb_eff_arr = propulsion_efficiency_vs_speed(v, "hybrid")
     ice_eff_arr = propulsion_efficiency_vs_speed(v, "ice")
-    aux_ev_kw = hvac_aux_power_kw(amb_c, electric_cabin_heat=True)
-    aux_ice_kw = hvac_aux_power_kw(amb_c, electric_cabin_heat=False)
+    aux_kw_arr = hvac_aux_power_kw(
+        amb_c,
+        vehicle_type=vehicle.vehicle_type,
+        elapsed_s=elapsed_s,
+        soak_cold_frac=soak_cold_frac,
+        solar_w_m2=solar_w_m2,
+        grade_load_factor=grade_load_factor,
+        cold_scale=vehicle.aux_cold_scale,
+        hot_scale=vehicle.aux_hot_scale,
+    )
 
     # Integrate energy state chronologically (fast step loop at ~1 s stride or native dt)
     ev_cap_kwh = max(0.0, vehicle.usable_ev_kwh)
@@ -445,7 +542,7 @@ def estimate_cycle_energy(
 
         # Propulsion + auxiliary draw
         if vtype == "bev" or (vtype == "phev" and ev_rem_kwh > 0.0):
-            prop_kw = (max(0.0, pw) / float(ev_eff_arr[i])) + float(aux_ev_kw[i])
+            prop_kw = (max(0.0, pw) / float(ev_eff_arr[i])) + float(aux_kw_arr[i])
             step_kwh = prop_kw * dt_h
             ev_rem_kwh = max(0.0, ev_rem_kwh - step_kwh)
             total_ev_used_kwh += step_kwh
@@ -456,13 +553,13 @@ def estimate_cycle_energy(
                 assist = min(hybrid_buf_kwh * 0.85, wheel_kwh)
                 hybrid_buf_kwh = max(0.0, hybrid_buf_kwh - assist / 0.85)
                 wheel_kwh -= assist
-            fuel_kwh = (wheel_kwh / float(hyb_eff_arr[i])) + (float(aux_ice_kw[i]) / float(hyb_eff_arr[i])) * dt_h
+            fuel_kwh = (wheel_kwh / float(hyb_eff_arr[i])) + (float(aux_kw_arr[i]) / float(hyb_eff_arr[i])) * dt_h
             fuel_rem_kwh = max(0.0, fuel_rem_kwh - fuel_kwh)
             total_fuel_used_kwh += fuel_kwh
         else:
             # Conventional ICE: speed-dependent efficiency + ~0.8 L/hr (~7.1 kW fuel) idle burn when stopped
             idle_kw = 7.1 if vi < 0.3 else 0.0
-            prop_kw = (max(0.0, pw) / float(ice_eff_arr[i])) + (float(aux_ice_kw[i]) / max(0.20, float(ice_eff_arr[i]))) + idle_kw
+            prop_kw = (max(0.0, pw) / float(ice_eff_arr[i])) + (float(aux_kw_arr[i]) / max(0.20, float(ice_eff_arr[i]))) + idle_kw
             fuel_kwh = prop_kw * dt_h
             fuel_rem_kwh = max(0.0, fuel_rem_kwh - fuel_kwh)
             total_fuel_used_kwh += fuel_kwh
@@ -488,6 +585,10 @@ def estimate_cycle_energy(
 
     return {
         "wheel_power_kw": p_wheel_kw,
+        "aux_power_kw": aux_kw_arr,
+        "aux_power_mean_kw": round(float(np.mean(aux_kw_arr)), 2) if n else 0.0,
+        "aux_power_peak_kw": round(float(np.max(aux_kw_arr)), 2) if n else 0.0,
+        "cold_road_load_mean_mult": round(float(np.mean(cold_rl_mult)), 3) if n else 1.0,
         "ev_frac": ev_frac_arr,
         "fuel_frac": fuel_frac_arr,
         "energy_pct": energy_pct,
@@ -512,17 +613,22 @@ def apply_vehicle_energy_to_cycle(
     init_ev_frac: float = 1.0,
     init_fuel_frac: float = 1.0,
     grade_load_factor: float = 1.0,
+    soak_cold_frac: float = 1.0,
+    solar_w_m2: float = 0.0,
 ) -> dict[str, Any]:
-    """Attach wheel_power_kw, est_range_mi, energy_pct, and zeroed plug/refuel channels to `cycle`."""
+    """Attach wheel_power_kw, aux_power_kw, est_range_mi, energy_pct, and zeroed plug/refuel channels to `cycle`."""
     res = estimate_cycle_energy(
         cycle,
         vehicle,
         init_ev_frac=init_ev_frac,
         init_fuel_frac=init_fuel_frac,
         grade_load_factor=grade_load_factor,
+        soak_cold_frac=soak_cold_frac,
+        solar_w_m2=solar_w_m2,
     )
     n = len(cycle.time_s)
     cycle.wheel_power_kw = res["wheel_power_kw"]
+    cycle.aux_power_kw = res["aux_power_kw"]
     cycle.est_range_mi = res["est_range_mi"]
     cycle.ev_range_rem_mi = res["ev_range_rem_mi"]
     cycle.fuel_range_rem_mi = res["fuel_range_rem_mi"]
@@ -535,6 +641,9 @@ def apply_vehicle_energy_to_cycle(
             "vehicle_segment": vehicle.segment,
             "vehicle_type": vehicle.vehicle_type,
             "etw_lbs": vehicle.etw_lbs,
+            "aux_power_mean_kw": res["aux_power_mean_kw"],
+            "aux_power_peak_kw": res["aux_power_peak_kw"],
+            "cold_road_load_mean_mult": res["cold_road_load_mean_mult"],
             "trip_ev_kwh": res["trip_ev_kwh"],
             "trip_fuel_gal": res["trip_fuel_gal"],
             "trip_regen_kwh": res["trip_regen_kwh"],

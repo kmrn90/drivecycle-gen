@@ -307,6 +307,7 @@ def generate_schedule(
             lon=center_lon,
             cache_dir=cache_dir,
         )
+    temp_model.prefetch_window(start_date, start_date + timedelta(days=days + 1))
 
     rng = np.random.default_rng(seed)
     station_finder = StationFinder(cache_dir=cache_dir, use_overpass=use_overpass) if snap_stations else None
@@ -435,6 +436,7 @@ def generate_schedule(
 
             trip_num += 1
             trip_id = f"d{day_idx + 1:02d}_t{trip_num:03d}"
+            prior_soak_min = max(0.0, (depart_time - cur_time).total_seconds() / 60.0) if trip_num > 1 else 480.0
             cycle = synthesize_drive_cycle(
                 route=route,
                 trip_id=trip_id,
@@ -450,6 +452,7 @@ def generate_schedule(
                 vehicle=vspec,
                 init_ev_frac=cur_ev_frac,
                 init_fuel_frac=cur_fuel_frac,
+                prior_soak_min=prior_soak_min,
             )
             violations = cycle.validate()
             if violations:
@@ -1038,6 +1041,7 @@ def generate_road_trip(
             lon=mid_lon,
             cache_dir=cache_dir,
         )
+    temp_model.prefetch_window(start_time, start_time + timedelta(days=5))
 
     finder = StationFinder(cache_dir=cache_dir, use_overpass=use_overpass)
     station_by_wp_id: dict[str, StationRecord] = {}
@@ -1433,6 +1437,19 @@ def generate_fleet(
         raise ValueError(f"No built-in personas compatible with region {region.name!r}")
 
     rng = np.random.default_rng(seed)
+    fleet_start = start_date or datetime(2026, 4, 6, 0, 0, 0)
+    center_lat = 0.5 * (region.south + region.north)
+    center_lon = 0.5 * (region.west + region.east)
+    fleet_temp_model = get_temperature_model(
+        mode=weather or "climatology",
+        reference_elevation_m=region.reference_elevation_m,
+        seed=seed,
+        lat=center_lat,
+        lon=center_lon,
+        cache_dir=cache_dir,
+    )
+    # Single batch prefetch for the entire fleet window (at most 1 NASA POWER HTTP request for up to 200 drivers!)
+    fleet_temp_model.prefetch_window(fleet_start, fleet_start + timedelta(days=days + 1))
     arch_defaults = {k: float(v["default_pct"]) for k, v in FLEET_ARCHETYPES.items()}
     schedules: dict[str, GeneratedSchedule] = {}
     driver_records: list[dict[str, object]] = []
@@ -1518,6 +1535,11 @@ def generate_fleet(
                 regen_efficiency=vehicle.regen_efficiency,
                 rng=rng,
                 sample_spread=True,
+                cold_idle_warmup_enabled=vehicle.cold_idle_warmup_enabled,
+                cold_idle_max_s=vehicle.cold_idle_max_s,
+                cold_road_load_scale=vehicle.cold_road_load_scale,
+                aux_cold_scale=vehicle.aux_cold_scale,
+                aux_hot_scale=vehicle.aux_hot_scale,
             )
             cadence_counts[drv_cadence] = cadence_counts.get(drv_cadence, 0) + 1
         else:
@@ -1531,9 +1553,10 @@ def generate_fleet(
                 route_provider=route_provider,
                 persona=persona_obj,
                 days=days,
-                start_date=start_date,
+                start_date=fleet_start,
                 weather=weather,
                 weather_condition=weather_condition,
+                temp_model=fleet_temp_model,
                 driving_style_override=style_obj,
                 grade_load_factor=driver_load,
                 vehicle=driver_vehicle,

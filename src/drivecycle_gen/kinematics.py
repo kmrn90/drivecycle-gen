@@ -282,6 +282,7 @@ def synthesize_drive_cycle(
     vehicle: VehicleSpec | None = None,
     init_ev_frac: float = 1.0,
     init_fuel_frac: float = 1.0,
+    prior_soak_min: float = 480.0,
 ) -> DriveCycle:
     """Convert a spatial map Route into a physically consistent time-series DriveCycle.
 
@@ -314,13 +315,43 @@ def synthesize_drive_cycle(
     if total_len < 5.0:
         raise ValueError(f"Route {route.origin_id}->{route.destination_id} is too short ({total_len:.1f} m)")
 
-    # Resolve road-surface weather & friction physics (including 'auto' from start temp & date)
+    # Resolve road-surface weather & friction physics (coherent NASA POWER history or stochastic 'auto')
     start_seg = route.segments[0]
     start_amb_c = temp_model.temperature_at(
         start_time, elevation_m=start_seg.start_elevation_m, lat=start_seg.start_lat
     )
-    w_cond = resolve_weather_condition(weather_condition, ambient_temp_c=start_amb_c, dt=start_time, rng=rng)
+    w_cond = resolve_weather_condition(
+        weather_condition,
+        ambient_temp_c=start_amb_c,
+        dt=start_time,
+        rng=rng,
+        temp_model=temp_model,
+        elevation_m=start_seg.start_elevation_m,
+        lat=start_seg.start_lat,
+        lon=start_seg.start_lon,
+    )
     cold_soak_active = start_amb_c < 0.0
+
+    # Sample cold-weather pre-drive cabin warm-up idle upfront (before weather-dependent driving RNG draws)
+    pre_drive_idle_s = 0.0
+    idle_enabled = True if vehicle is None else bool(vehicle.cold_idle_warmup_enabled)
+    idle_max_s = 120.0 if vehicle is None else float(np.clip(vehicle.cold_idle_max_s, 0.0, 300.0))
+    if idle_enabled and idle_max_s >= 5.0 and start_amb_c < 5.0 and prior_soak_min >= 90.0:
+        cold_depth = float(np.clip((5.0 - start_amb_c) / 30.0, 0.0, 1.0))
+        idle_prob = min(0.85, 0.85 * cold_depth)
+        if float(rng.random()) < idle_prob:
+            hi_dur = min(idle_max_s, max(20.0, 35.0 + 3.5 * (5.0 - start_amb_c)))
+            lo_dur = min(hi_dur, max(12.0, 0.28 * hi_dur))
+            pre_drive_idle_s = round(float(rng.uniform(lo_dur, hi_dur)), 1)
+
+    # Drivers behave calmer overall in rain/snow/ice: compress speed-over-limit offsets as well as accel/headway
+    weather_calm_offset_scale = {
+        "dry": 1.00,
+        "rain": 0.70,
+        "heavy_rain": 0.42,
+        "snow": 0.18,
+        "ice": 0.00,
+    }.get(w_cond.name, 1.0)
 
     # Effective friction-bounded driving style parameters (mu * g physical tire grip limit)
     mu_g = w_cond.road_friction_mu * 9.81
@@ -332,6 +363,9 @@ def synthesize_drive_cycle(
     eff_lat_acc = max(0.75, min(style.max_lat_accel_mps2 * w_cond.lat_accel_scale, mu_g * 0.65))
     eff_style = style.model_copy(
         update={
+            "freeway_offset_mps": round(style.freeway_offset_mps * weather_calm_offset_scale, 3),
+            "arterial_offset_mps": round(style.arterial_offset_mps * weather_calm_offset_scale, 3),
+            "local_offset_mps": round(style.local_offset_mps * weather_calm_offset_scale, 3),
             "max_accel_mps2": round(eff_max_acc, 3),
             "nominal_accel_mps2": round(eff_nom_acc, 3),
             "max_decel_mps2": round(eff_max_dec, 3),
@@ -796,6 +830,23 @@ def synthesize_drive_cycle(
         )
         amb_arr = np.interp(t_arr, t_arr[t_idx], amb_sparse)
 
+    # Prepend sampled cold-weather pre-drive cabin warm-up idle segment if active
+    if pre_drive_idle_s > 0.0:
+        n_idle = int(round(pre_drive_idle_s / dt_sim))
+        if n_idle > 0:
+            t_idle = np.arange(n_idle, dtype=float) * dt_sim
+            shift_s = n_idle * dt_sim
+            t_arr = np.concatenate([t_idle, t_arr + shift_s])
+            v_arr = np.concatenate([np.zeros(n_idle, dtype=float), v_arr])
+            a_arr = np.concatenate([np.zeros(n_idle, dtype=float), a_arr])
+            s_arr = np.concatenate([np.zeros(n_idle, dtype=float), s_arr])
+            grade_arr = np.concatenate([np.full(n_idle, float(grade_arr[0]), dtype=float), grade_arr])
+            elev_arr = np.concatenate([np.full(n_idle, float(elev_arr[0]), dtype=float), elev_arr])
+            lat_arr = np.concatenate([np.full(n_idle, float(lat_arr[0]), dtype=float), lat_arr])
+            lon_arr = np.concatenate([np.full(n_idle, float(lon_arr[0]), dtype=float), lon_arr])
+            sl_arr = np.concatenate([np.full(n_idle, float(sl_arr[0]), dtype=float), sl_arr])
+            amb_arr = np.concatenate([np.full(n_idle, float(amb_arr[0]), dtype=float), amb_arr])
+
     seg_summaries: list[dict[str, object]] = []
     sub_step_m = max(300.0, total_len / 600.0)
     for seg, (s0, s1) in zip(route.segments, seg_s_bounds):
@@ -863,6 +914,7 @@ def synthesize_drive_cycle(
             "road_friction_mu": round(float(w_cond.road_friction_mu), 2),
             "weather_speed_factor": round(float(w_cond.highway_speed_factor), 2),
             "cold_soak_active": cold_soak_active,
+            "pre_drive_idle_s": pre_drive_idle_s,
             "elev_min_m": round(float(np.min(elev_arr)), 1),
             "elev_max_m": round(float(np.max(elev_arr)), 1),
             "elevation_gain_m": round(de_pos, 1),
@@ -885,12 +937,16 @@ def synthesize_drive_cycle(
     if vehicle is not None:
         from drivecycle_gen.vehicle import apply_vehicle_energy_to_cycle
 
+        soak_cold_frac = float(np.clip(prior_soak_min / 180.0, 0.15, 1.0))
+        solar_w_m2 = float(temp_model.solar_irradiance_at(start_time, lat=start_seg.start_lat, lon=start_seg.start_lon))
         apply_vehicle_energy_to_cycle(
             out,
             vehicle=vehicle,
             init_ev_frac=init_ev_frac,
             init_fuel_frac=init_fuel_frac,
             grade_load_factor=grade_load_factor,
+            soak_cold_frac=soak_cold_frac,
+            solar_w_m2=solar_w_m2,
         )
     if prog is not None:
         prog.report(100.0)

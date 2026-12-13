@@ -4,8 +4,9 @@ from __future__ import annotations
 
 import json
 import math
+import threading
 from abc import ABC, abstractmethod
-from datetime import datetime
+from datetime import date, datetime, timedelta
 from pathlib import Path
 
 import numpy as np
@@ -13,9 +14,15 @@ import requests
 
 from drivecycle_gen.models import WeatherCondition
 
+# Global physical temperature floor: never simulate colder than -30 degC
+MIN_AMBIENT_TEMP_C = -30.0
+
+_NASA_LOCK = threading.Lock()
+_NASA_MEM_CACHE: dict[str, dict[str, dict[str, float]]] = {}
+
 
 class TemperatureModel(ABC):
-    """Interface for ambient air temperature (degC) given wall-clock time and elevation."""
+    """Interface for ambient air temperature (degC) and optional historical weather/solar conditions."""
 
     @abstractmethod
     def temperature_at(
@@ -24,7 +31,41 @@ class TemperatureModel(ABC):
         elevation_m: float | None = None,
         lat: float | None = None,
     ) -> float:
-        """Return ambient temperature in degC."""
+        """Return ambient temperature in degC (clamped >= MIN_AMBIENT_TEMP_C)."""
+
+    def condition_at(
+        self,
+        dt: datetime,
+        elevation_m: float | None = None,
+        lat: float | None = None,
+        lon: float | None = None,
+    ) -> str | None:
+        """Optional coherent road-surface condition ('dry', 'rain', 'heavy_rain', 'snow', 'ice') or None."""
+        return None
+
+    def solar_irradiance_at(
+        self,
+        dt: datetime,
+        lat: float | None = None,
+        lon: float | None = None,
+    ) -> float:
+        """Estimated downwelling shortwave solar irradiance (W/m^2) for hot-weather AC load."""
+        hour = dt.hour + dt.minute / 60.0
+        if hour <= 6.5 or hour >= 19.5:
+            return 0.0
+        doy = dt.timetuple().tm_yday
+        season = 0.60 + 0.40 * math.sin(2.0 * math.pi * (doy - 80.0) / 365.0)
+        return round(max(0.0, 880.0 * season * math.sin(math.pi * (hour - 6.5) / 13.0)), 1)
+
+    def prefetch_window(
+        self,
+        start_dt: datetime,
+        end_dt: datetime,
+        lat: float | None = None,
+        lon: float | None = None,
+    ) -> None:
+        """Optional batch prefetch hook for multi-day simulations so remote APIs are called once."""
+        return None
 
 
 # NOAA 1991-2020 Detroit Metro monthly normal daily (min_c, max_c) for Jan..Dec (elev ~195 m)
@@ -137,7 +178,7 @@ class ClimatologyTemperatureModel(TemperatureModel):
                 diurnal *= max(0.62, 1.0 - 0.03 * (lat - 50.0))
             else:
                 lat_shift = g_mid * (lat - self.reference_lat)
-        return round(t_mean + diurnal + synoptic + lapse + lat_shift, 2)
+        return round(max(MIN_AMBIENT_TEMP_C, t_mean + diurnal + synoptic + lapse + lat_shift), 2)
 
 
 class DiurnalTemperatureModel(TemperatureModel):
@@ -178,7 +219,7 @@ class DiurnalTemperatureModel(TemperatureModel):
         lapse = 0.0
         if elevation_m is not None:
             lapse = -self.lapse_rate_c_per_km * ((elevation_m - self.reference_elevation_m) / 1000.0)
-        return round(self.mean_c + diurnal + synoptic + lapse, 2)
+        return round(max(MIN_AMBIENT_TEMP_C, self.mean_c + diurnal + synoptic + lapse), 2)
 
 
 class OpenMeteoTemperatureProvider(TemperatureModel):
@@ -256,7 +297,217 @@ class OpenMeteoTemperatureProvider(TemperatureModel):
         if elevation_m is not None:
             lapse = -6.5 * ((elevation_m - self.reference_elevation_m) / 1000.0)
         lat_shift = -0.75 * (lat - self.lat) if lat is not None else 0.0
-        return round(base_c + lapse + lat_shift, 2)
+        return round(max(MIN_AMBIENT_TEMP_C, base_c + lapse + lat_shift), 2)
+
+
+def _map_to_historical_date(d: date, historical_year: int = 2024) -> date:
+    """Map future or recent dates onto a guaranteed-complete historical year (<= 2024 for NASA POWER)."""
+    if 2001 <= d.year <= 2024:
+        return d
+    target_year = min(int(historical_year), 2024)
+    day = 28 if (d.month == 2 and d.day == 29) else d.day
+    return date(target_year, d.month, day)
+
+
+class NasaPowerWeatherProvider(TemperatureModel):
+    """Public-domain NASA POWER historical hourly climate provider (temp, precip, solar irradiance).
+
+    Anti-spam design:
+    - Snaps coordinates to NASA POWER's 0.5 deg grid (~50 km) so nearby trips share one cache.
+    - Prefetches an entire multi-day window in a single HTTP request (never per-driver or per-trip).
+    - Caches on disk under `cache_dir/weather/` and in process memory behind a thread lock.
+    - Automatically maps future/recent dates onto a completed historical year and clamps T >= -30 C.
+    """
+
+    def __init__(
+        self,
+        lat: float,
+        lon: float,
+        cache_dir: Path | str = "cache",
+        reference_elevation_m: float = 195.0,
+        fallback: TemperatureModel | None = None,
+        historical_year: int = 2024,
+        timeout_s: float = 9.0,
+    ) -> None:
+        self.name = "nasa_power"
+        # Snap to 0.5-deg grid matching NASA POWER MERRA-2 resolution
+        self.lat = round(float(lat) * 2.0) / 2.0
+        self.lon = round(float(lon) * 2.0) / 2.0
+        self.raw_lat = float(lat)
+        self.raw_lon = float(lon)
+        self.cache_dir = Path(cache_dir) / "weather"
+        self.cache_dir.mkdir(parents=True, exist_ok=True)
+        self.reference_elevation_m = reference_elevation_m
+        self.fallback = fallback or ClimatologyTemperatureModel(reference_elevation_m=reference_elevation_m)
+        self.historical_year = int(np.clip(historical_year, 2015, 2024))
+        self.timeout_s = timeout_s
+        # Hourly maps keyed by "YYYYMMDDHH" -> float
+        self._t2m: dict[str, float] = {}
+        self._precip: dict[str, float] = {}
+        self._solar: dict[str, float] = {}
+        self._fetched_days: set[str] = set()
+
+    def _hist_dt(self, dt: datetime) -> datetime:
+        hd = _map_to_historical_date(dt.date(), historical_year=self.historical_year)
+        return datetime(hd.year, hd.month, hd.day, dt.hour, dt.minute, dt.second)
+
+    def _load_range(self, start_d: date, end_d: date) -> None:
+        s_str = start_d.strftime("%Y%m%d")
+        e_str = end_d.strftime("%Y%m%d")
+        # Skip if every requested day is already loaded in memory
+        cur = start_d
+        all_loaded = True
+        while cur <= end_d:
+            if cur.strftime("%Y%m%d") not in self._fetched_days:
+                all_loaded = False
+                break
+            cur += timedelta(days=1)
+        if all_loaded:
+            return
+
+        cache_key = f"nasa_{self.lat:.1f}_{self.lon:.1f}_{s_str}_{e_str}"
+        cache_file = self.cache_dir / f"{cache_key}.json"
+
+        with _NASA_LOCK:
+            data = _NASA_MEM_CACHE.get(cache_key)
+            if data is None and cache_file.exists():
+                try:
+                    data = json.loads(cache_file.read_text())
+                    _NASA_MEM_CACHE[cache_key] = data
+                except Exception:
+                    data = None
+            if data is None:
+                url = "https://power.larc.nasa.gov/api/temporal/hourly/point"
+                params = {
+                    "parameters": "T2M,PRECTOTCORR,ALLSKY_SFC_SW_DWN",
+                    "community": "RE",
+                    "longitude": round(self.lon, 2),
+                    "latitude": round(self.lat, 2),
+                    "start": s_str,
+                    "end": e_str,
+                    "format": "JSON",
+                    "time-standard": "LST",
+                }
+                try:
+                    resp = requests.get(url, params=params, timeout=(3.5, self.timeout_s))
+                    resp.raise_for_status()
+                    param_block = resp.json().get("properties", {}).get("parameter", {})
+                    t2m_raw = param_block.get("T2M") or {}
+                    pr_raw = param_block.get("PRECTOTCORR") or {}
+                    sw_raw = param_block.get("ALLSKY_SFC_SW_DWN") or {}
+                    data = {
+                        "T2M": {k: float(v) for k, v in t2m_raw.items() if v is not None and float(v) > -900.0},
+                        "PRECTOTCORR": {k: max(0.0, float(v)) for k, v in pr_raw.items() if v is not None and float(v) > -900.0},
+                        "ALLSKY_SFC_SW_DWN": {k: max(0.0, float(v)) for k, v in sw_raw.items() if v is not None and float(v) > -900.0},
+                    }
+                    if data["T2M"]:
+                        try:
+                            cache_file.write_text(json.dumps(data))
+                        except Exception:
+                            pass
+                    _NASA_MEM_CACHE[cache_key] = data
+                except Exception:
+                    data = {"T2M": {}, "PRECTOTCORR": {}, "ALLSKY_SFC_SW_DWN": {}}
+                    _NASA_MEM_CACHE[cache_key] = data
+
+        self._t2m.update(data.get("T2M") or {})
+        self._precip.update(data.get("PRECTOTCORR") or {})
+        self._solar.update(data.get("ALLSKY_SFC_SW_DWN") or {})
+        cur = start_d
+        while cur <= end_d:
+            self._fetched_days.add(cur.strftime("%Y%m%d"))
+            cur += timedelta(days=1)
+
+    def prefetch_window(
+        self,
+        start_dt: datetime,
+        end_dt: datetime,
+        lat: float | None = None,
+        lon: float | None = None,
+    ) -> None:
+        h_start = _map_to_historical_date(start_dt.date(), historical_year=self.historical_year)
+        span_days = max(1, min(30, (end_dt.date() - start_dt.date()).days + 1))
+        h_end = h_start + timedelta(days=span_days)
+        self._load_range(h_start, h_end)
+
+    def _ensure_day(self, hdt: datetime) -> None:
+        d_str = hdt.strftime("%Y%m%d")
+        if d_str not in self._fetched_days:
+            # Fetch a compact 3-day block around un-prefetched single trips so nearby days are cached too
+            self._load_range(hdt.date(), hdt.date() + timedelta(days=2))
+
+    def temperature_at(
+        self,
+        dt: datetime,
+        elevation_m: float | None = None,
+        lat: float | None = None,
+    ) -> float:
+        hdt = self._hist_dt(dt)
+        self._ensure_day(hdt)
+        k0 = hdt.strftime("%Y%m%d%H")
+        hdt1 = hdt + timedelta(hours=1)
+        k1 = hdt1.strftime("%Y%m%d%H")
+        t0 = self._t2m.get(k0)
+        if t0 is None:
+            return self.fallback.temperature_at(dt, elevation_m=elevation_m, lat=lat)
+        t1 = self._t2m.get(k1, t0)
+        frac = (hdt.minute * 60.0 + hdt.second) / 3600.0
+        base_c = t0 + frac * (t1 - t0)
+        lapse = 0.0
+        if elevation_m is not None:
+            lapse = -6.5 * ((elevation_m - self.reference_elevation_m) / 1000.0)
+        lat_shift = -0.75 * (lat - self.raw_lat) if lat is not None else 0.0
+        return round(max(MIN_AMBIENT_TEMP_C, base_c + lapse + lat_shift), 2)
+
+    def solar_irradiance_at(
+        self,
+        dt: datetime,
+        lat: float | None = None,
+        lon: float | None = None,
+    ) -> float:
+        hdt = self._hist_dt(dt)
+        self._ensure_day(hdt)
+        k0 = hdt.strftime("%Y%m%d%H")
+        val = self._solar.get(k0)
+        if val is None:
+            return super().solar_irradiance_at(dt, lat=lat, lon=lon)
+        return round(max(0.0, float(val)), 1)
+
+    def condition_at(
+        self,
+        dt: datetime,
+        elevation_m: float | None = None,
+        lat: float | None = None,
+        lon: float | None = None,
+    ) -> str | None:
+        hdt = self._hist_dt(dt)
+        self._ensure_day(hdt)
+        k0 = hdt.strftime("%Y%m%d%H")
+        if k0 not in self._t2m:
+            return None
+        temp_c = self.temperature_at(dt, elevation_m=elevation_m, lat=lat)
+        p_now = float(self._precip.get(k0, 0.0))
+        # Carryover wetness/snowpack from the prior 2 hours so roads remain slick after a storm passes
+        p_prev1 = float(self._precip.get((hdt - timedelta(hours=1)).strftime("%Y%m%d%H"), 0.0))
+        p_prev2 = float(self._precip.get((hdt - timedelta(hours=2)).strftime("%Y%m%d%H"), 0.0))
+        eff_precip = max(p_now, 0.65 * p_prev1, 0.35 * p_prev2)
+
+        if temp_c <= 0.8:
+            if eff_precip >= 0.25:
+                # Near-freezing rain/sleet transitions to black ice; colder precip is snow
+                if -2.0 <= temp_c <= 0.5 and p_now >= 0.45:
+                    return "ice"
+                return "snow"
+            # Refreeze check: was it wet and warmer earlier?
+            t_prev2 = self._t2m.get((hdt - timedelta(hours=2)).strftime("%Y%m%d%H"))
+            if t_prev2 is not None and t_prev2 > 1.0 and max(p_prev1, p_prev2) >= 0.5:
+                return "ice"
+            return "dry"
+        if eff_precip >= 3.5:
+            return "heavy_rain"
+        if eff_precip >= 0.30:
+            return "rain"
+        return "dry"
 
 
 SEASON_PRESETS: dict[str, dict[str, float]] = {
@@ -301,6 +552,24 @@ def get_temperature_model(
             reference_elevation_m=reference_elevation_m,
             phase_offset_rad=phase,
             reference_lat=ref_lat,
+        )
+    if mode in ("nasa_power", "historical"):
+        fallback = ClimatologyTemperatureModel(
+            monthly_normals_c=normals,
+            name=clim_name,
+            reference_elevation_m=reference_elevation_m,
+            phase_offset_rad=phase,
+            reference_lat=ref_lat,
+        )
+        # Map seed deterministically to a completed historical year in 2019..2024
+        hist_year = 2019 + (int(seed) % 6)
+        return NasaPowerWeatherProvider(
+            lat=lat,
+            lon=lon,
+            cache_dir=cache_dir,
+            reference_elevation_m=reference_elevation_m,
+            fallback=fallback,
+            historical_year=hist_year,
         )
     if mode == "open-meteo":
         fallback = ClimatologyTemperatureModel(
@@ -411,17 +680,26 @@ def resolve_weather_condition(
     ambient_temp_c: float | None = None,
     dt: datetime | None = None,
     rng: np.random.Generator | None = None,
+    temp_model: TemperatureModel | None = None,
+    elevation_m: float | None = None,
+    lat: float | None = None,
+    lon: float | None = None,
 ) -> WeatherCondition:
     """Resolve a weather surface condition name ('dry', 'rain', 'heavy_rain', 'snow', 'ice', or 'auto').
 
-    When `condition == 'auto'`, stochastically draws realistic dry/rain/snow/ice road conditions
-    consistent with the trip's ambient temperature and calendar month.
+    When `condition == 'auto'`, uses coherent historical weather from `temp_model.condition_at(...)`
+    if available (e.g. NASA POWER), otherwise stochastically draws realistic dry/rain/snow/ice
+    conditions consistent with ambient temperature and calendar month.
     """
     if isinstance(condition, WeatherCondition):
         return condition
     if condition is None or condition == "dry":
         return WEATHER_CONDITIONS["dry"]
     if condition == "auto":
+        if temp_model is not None and dt is not None:
+            hist_cond = temp_model.condition_at(dt, elevation_m=elevation_m, lat=lat, lon=lon)
+            if hist_cond in WEATHER_CONDITIONS:
+                return WEATHER_CONDITIONS[hist_cond]
         if rng is None:
             rng = np.random.default_rng(0)
         temp_c = 12.0 if ambient_temp_c is None else float(ambient_temp_c)

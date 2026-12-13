@@ -96,6 +96,7 @@ def serialize_schedule_for_ui(
     lon_all: list[float] = []
     sl_all: list[float] = []
     wp_all: list[float] = []
+    aux_all: list[float] = []
     rng_all: list[float] = []
     ev_rng_all: list[float] = []
     fl_rng_all: list[float] = []
@@ -166,6 +167,7 @@ def serialize_schedule_for_ui(
             lon_all.append(round(float(cyc.lon[k]), 5) if cyc.lon is not None else 0.0)
             sl_all.append(round(float(cyc.speed_limit_mps[k] * 3.6), 1) if cyc.speed_limit_mps is not None else 90.0)
             wp_all.append(round(float(cyc.wheel_power_kw[k]), 1) if cyc.wheel_power_kw is not None else 0.0)
+            aux_all.append(round(float(cyc.aux_power_kw[k]), 2) if cyc.aux_power_kw is not None else 0.0)
             tot_r = round(float(cyc.est_range_mi[k]), 1) if cyc.est_range_mi is not None else 0.0
             rng_all.append(tot_r)
             if cyc.ev_range_rem_mi is not None:
@@ -253,6 +255,7 @@ def serialize_schedule_for_ui(
                         lon_all.append(round(s_lon, 5))
                         sl_all.append(0.0)
                         wp_all.append(0.0)
+                        aux_all.append(0.0)
                         rng_all.append(r_pt)
                         ev_rng_all.append(ev_pt)
                         fl_rng_all.append(fl_pt)
@@ -293,6 +296,10 @@ def serialize_schedule_for_ui(
         "a_rms_mps2": round(float(np.mean([t.summary_metrics["a_rms_mps2"] for t in trips])), 3) if trips else 0.0,
         "vehicle_segment": first_cyc.metadata.get("vehicle_segment", "midsize_suv") if first_cyc else "midsize_suv",
         "vehicle_type": first_cyc.metadata.get("vehicle_type", "bev") if first_cyc else "bev",
+        "aux_power_mean_kw": round(float(np.mean([sched.cycles[t.trip_id].metadata.get("aux_power_mean_kw", 0.0) for t in trips])), 2) if trips else 0.0,
+        "aux_power_peak_kw": round(max((float(sched.cycles[t.trip_id].metadata.get("aux_power_peak_kw", 0.0)) for t in trips), default=0.0), 2),
+        "pre_drive_idle_s": round(sum(float(sched.cycles[t.trip_id].metadata.get("pre_drive_idle_s", 0.0)) for t in trips), 1),
+        "cold_road_load_mean_mult": round(float(np.mean([sched.cycles[t.trip_id].metadata.get("cold_road_load_mean_mult", 1.0) for t in trips])), 3) if trips else 1.0,
         "trip_ev_kwh": total_ev_kwh,
         "trip_fuel_gal": total_fuel_gal,
         "trip_regen_kwh": total_regen_kwh,
@@ -331,6 +338,7 @@ def serialize_schedule_for_ui(
             "lon": lon_all,
             "speed_limit_kph": sl_all,
             "wheel_power_kw": wp_all,
+            "aux_power_kw": aux_all,
             "est_range_mi": rng_all,
             "ev_range_mi": ev_rng_all,
             "fuel_range_mi": fl_rng_all,
@@ -619,6 +627,11 @@ class _StudioState:
             vehicle_type=v_type,  # type: ignore[arg-type]
             ev_range_mi=ev_rng,
             plug_in_cadence=cadence,  # type: ignore[arg-type]
+            cold_idle_warmup_enabled=bool(body.get("cold_idle_warmup_enabled", True)),
+            cold_idle_max_s=float(body.get("cold_idle_max_s", 120.0)),
+            cold_road_load_scale=float(body.get("cold_road_load_scale", 1.0)),
+            aux_cold_scale=float(body.get("aux_cold_scale", 1.0)),
+            aux_hot_scale=float(body.get("aux_hot_scale", 1.0)),
         )
 
         rng = np.random.default_rng(seed)
@@ -722,6 +735,7 @@ class _StudioState:
             lon=0.5 * (orig.lon + dest.lon),
             cache_dir=self.cache_dir,
         )
+        temp_model.prefetch_window(dt, dt + timedelta(days=1))
         if progress is not None:
             progress.report(14.0, f"Routing via {router_used}…", force=True)
         try:
@@ -837,6 +851,11 @@ class _StudioState:
             vehicle_type=v_type,  # type: ignore[arg-type]
             ev_range_mi=ev_rng,
             plug_in_cadence=cadence,  # type: ignore[arg-type]
+            cold_idle_warmup_enabled=bool(body.get("cold_idle_warmup_enabled", True)),
+            cold_idle_max_s=float(body.get("cold_idle_max_s", 120.0)),
+            cold_road_load_scale=float(body.get("cold_road_load_scale", 1.0)),
+            aux_cold_scale=float(body.get("aux_cold_scale", 1.0)),
+            aux_hot_scale=float(body.get("aux_hot_scale", 1.0)),
         )
 
         if progress is not None:
@@ -921,6 +940,11 @@ class _StudioState:
             vehicle_type=v_type,  # type: ignore[arg-type]
             ev_range_mi=ev_rng,
             plug_in_cadence=cadence,  # type: ignore[arg-type]
+            cold_idle_warmup_enabled=bool(body.get("cold_idle_warmup_enabled", True)),
+            cold_idle_max_s=float(body.get("cold_idle_max_s", 120.0)),
+            cold_road_load_scale=float(body.get("cold_road_load_scale", 1.0)),
+            aux_cold_scale=float(body.get("aux_cold_scale", 1.0)),
+            aux_hot_scale=float(body.get("aux_hot_scale", 1.0)),
         )
 
         location_mode = str(body.get("location_mode", "region"))

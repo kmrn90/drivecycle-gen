@@ -1570,3 +1570,123 @@ def test_fleet_dispersion_and_residential_only_mode(tmp_path):
     )
     assert det_poi_ctc["shared_workplace"] == "Chrysler Technology Center"
     assert all(det_ctc.anchors[d["work_id"]].name == "Chrysler Technology Center" for d in det_da_ctc)
+
+
+def test_nasa_power_cold_road_load_aux_ordering_and_pre_drive_idle(tmp_path, monkeypatch):
+    """Verify -30 C floor, EPA cold road-load curve, Conv<HEV<PHEV<BEV cold aux, hot AC regimes, cold idle, and NASA POWER batch caching."""
+    import requests
+    from drivecycle_gen import (
+        DiurnalTemperatureModel,
+        MIN_AMBIENT_TEMP_C,
+        NasaPowerWeatherProvider,
+        build_vehicle_spec,
+        cold_road_load_multiplier,
+        hvac_aux_power_kw,
+    )
+    from drivecycle_gen.export import export_cycle_npz
+
+    # 1. Global -30 degC temperature floor
+    tm_arctic = DiurnalTemperatureModel("arctic", mean_c=-42.0, diurnal_half_amp_c=4.0)
+    assert tm_arctic.temperature_at(datetime(2026, 1, 15, 5, 0)) == MIN_AMBIENT_TEMP_C == -30.0
+
+    # 2. EPA cold road-load curve: +0% @ 20 C, +10% @ -7 C, +25% max @ -30 C (and clamped below -30 C)
+    assert abs(float(cold_road_load_multiplier(20.0)) - 1.00) < 1e-4
+    assert abs(float(cold_road_load_multiplier(-7.0)) - 1.10) < 0.005
+    assert abs(float(cold_road_load_multiplier(-30.0)) - 1.25) < 0.005
+    assert abs(float(cold_road_load_multiplier(-45.0)) - 1.25) < 0.005
+
+    # 3. Cold accessory power: strict ordering Conv < HEV < PHEV < BEV & high-to-low decay over time
+    t_grid = np.array([0.0, 120.0, 300.0, 900.0, 1800.0])
+    cold_t = np.full_like(t_grid, -20.0)
+    aux_ice = hvac_aux_power_kw(cold_t, vehicle_type="ice", elapsed_s=t_grid)
+    aux_hev = hvac_aux_power_kw(cold_t, vehicle_type="hybrid", elapsed_s=t_grid)
+    aux_phev = hvac_aux_power_kw(cold_t, vehicle_type="phev", elapsed_s=t_grid)
+    aux_bev = hvac_aux_power_kw(cold_t, vehicle_type="bev", elapsed_s=t_grid)
+    assert np.all(aux_ice < aux_hev)
+    assert np.all(aux_hev < aux_phev)
+    assert np.all(aux_phev < aux_bev)
+    assert 4.5 <= aux_bev[0] <= 7.1
+    assert 1.2 <= aux_bev[-1] <= 2.4
+    assert aux_bev[0] > aux_bev[-1] + 2.5
+
+    # 4. Hot climate regimes: 30 C levels out vs 42 C extreme heat stays continuously high
+    aux_30 = hvac_aux_power_kw(np.full_like(t_grid, 30.0), vehicle_type="bev", elapsed_s=t_grid, solar_w_m2=750.0)
+    aux_42 = hvac_aux_power_kw(np.full_like(t_grid, 42.0), vehicle_type="bev", elapsed_s=t_grid, solar_w_m2=850.0)
+    assert aux_30[0] > aux_30[-1] + 0.6
+    assert aux_30[-1] < 2.2
+    assert aux_42[-1] > 3.2 and aux_42[-1] > aux_30[-1] + 1.5
+
+    # 5. Cold pre-drive idle probability scales with cold severity, respects 120 s cap, and exports aux_power_kw
+    G = _build_synthetic_detroit_graph()
+    prov = OSMnxRouteProvider(graph=G)
+    route = prov.route(
+        METRO_DETROIT_NORTH.anchors["royal_oak_home"],
+        METRO_DETROIT_NORTH.anchors["auburn_hills_office"],
+        METRO_DETROIT_NORTH,
+    )
+    tm_warm = DiurnalTemperatureModel("warm", mean_c=20.0, diurnal_half_amp_c=1.0, synoptic_amp_c=0.0)
+    tm_mild = DiurnalTemperatureModel("mild_cold", mean_c=0.0, diurnal_half_amp_c=0.5, synoptic_amp_c=0.0)
+    tm_frigid = DiurnalTemperatureModel("frigid", mean_c=-22.0, diurnal_half_amp_c=0.5, synoptic_amp_c=0.0)
+    v_bev = build_vehicle_spec("midsize_suv", "bev", cold_idle_warmup_enabled=True, cold_idle_max_s=120.0)
+    v_no_idle = build_vehicle_spec("midsize_suv", "bev", cold_idle_warmup_enabled=False)
+
+    warm_idles = [
+        synthesize_drive_cycle(route, f"w{i}", datetime(2026, 7, 10, 8, 0), temp_model=tm_warm, vehicle=v_bev, dt_out_s=0.5, rng=np.random.default_rng(i)).metadata["pre_drive_idle_s"]
+        for i in range(12)
+    ]
+    mild_idles = [
+        synthesize_drive_cycle(route, f"m{i}", datetime(2026, 1, 10, 8, 0), temp_model=tm_mild, vehicle=v_bev, dt_out_s=0.5, rng=np.random.default_rng(i)).metadata["pre_drive_idle_s"]
+        for i in range(25)
+    ]
+    frigid_cycles = [
+        synthesize_drive_cycle(route, f"f{i}", datetime(2026, 1, 10, 8, 0), temp_model=tm_frigid, vehicle=v_bev, dt_out_s=0.5, rng=np.random.default_rng(i))
+        for i in range(25)
+    ]
+    frigid_idles = [c.metadata["pre_drive_idle_s"] for c in frigid_cycles]
+    off_idle = synthesize_drive_cycle(route, "off", datetime(2026, 1, 10, 8, 0), temp_model=tm_frigid, vehicle=v_no_idle, dt_out_s=0.5, rng=np.random.default_rng(1)).metadata["pre_drive_idle_s"]
+
+    assert all(x == 0.0 for x in warm_idles)
+    assert off_idle == 0.0
+    assert sum(x > 0 for x in frigid_idles) > sum(x > 0 for x in mild_idles)
+    assert all(0.0 <= x <= 120.0 for x in frigid_idles)
+    c0 = frigid_cycles[0]
+    assert c0.aux_power_kw is not None and len(c0.aux_power_kw) == len(c0.time_s)
+    assert float(c0.aux_power_kw[0]) > float(c0.aux_power_kw[-1]) + 1.0
+    npz_p = export_cycle_npz(c0, tmp_path / "cold.npz")
+    assert "aux_power_kw" in np.load(npz_p)
+
+    # 6. NASA POWER single-batch prefetch & anti-spam caching (1 HTTP call total for multi-day window)
+    call_count = {"n": 0}
+
+    class _FakeResp:
+        def raise_for_status(self):
+            return None
+
+        def json(self):
+            return {
+                "properties": {
+                    "parameter": {
+                        "T2M": {"2024011907": -8.0, "2024011908": -7.5, "2024012008": 4.0},
+                        "PRECTOTCORR": {"2024011907": 1.2, "2024011908": 1.5, "2024012008": 0.0},
+                        "ALLSKY_SFC_SW_DWN": {"2024011907": 20.0, "2024011908": 65.0, "2024012008": 180.0},
+                    }
+                }
+            }
+
+    def _fake_get(url, params=None, timeout=None):
+        call_count["n"] += 1
+        return _FakeResp()
+
+    monkeypatch.setattr(requests, "get", _fake_get)
+    nasa = NasaPowerWeatherProvider(lat=42.6875, lon=-83.2341, cache_dir=tmp_path / "nasa_cache", historical_year=2024)
+    assert nasa.lat == 42.5 and nasa.lon == -83.0  # Snapped to 0.5-deg grid
+    # Future date (2028-01-19) maps cleanly onto completed historical year 2024
+    nasa.prefetch_window(datetime(2028, 1, 19, 0, 0), datetime(2028, 1, 21, 0, 0))
+    assert call_count["n"] == 1
+    assert nasa.condition_at(datetime(2028, 1, 19, 8, 0)) == "snow"
+    assert nasa.condition_at(datetime(2028, 1, 20, 8, 0)) == "dry"
+    assert abs(nasa.temperature_at(datetime(2028, 1, 19, 8, 0)) - (-7.5)) < 1.0
+    # Second instance with same cache dir must hit disk/memory with 0 additional HTTP calls
+    nasa2 = NasaPowerWeatherProvider(lat=42.65, lon=-83.22, cache_dir=tmp_path / "nasa_cache", historical_year=2024)
+    nasa2.prefetch_window(datetime(2028, 1, 19, 0, 0), datetime(2028, 1, 21, 0, 0))
+    assert call_count["n"] == 1

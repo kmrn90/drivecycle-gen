@@ -224,6 +224,12 @@ class VehicleSpec(BaseModel):
     long_trip_ev_buffer_max_mi: float = Field(default=50.0, ge=10.0)
     long_trip_fuel_min_mi: float = Field(default=200.0, ge=50.0)
     long_trip_fuel_max_mi: float = Field(default=300.0, ge=80.0)
+    # User-configurable cold & hot thermal behavior
+    cold_idle_warmup_enabled: bool = True
+    cold_idle_max_s: float = Field(default=120.0, ge=0.0, le=300.0)
+    cold_road_load_scale: float = Field(default=1.0, ge=0.0, le=2.0)
+    aux_cold_scale: float = Field(default=1.0, ge=0.25, le=2.0)
+    aux_hot_scale: float = Field(default=1.0, ge=0.25, le=2.0)
 
 
 class StationRecord(BaseModel):
@@ -272,6 +278,7 @@ class DriveCycle:
     charger_kw: np.ndarray | None = None
     refueling: np.ndarray | None = None
     wheel_power_kw: np.ndarray | None = None
+    aux_power_kw: np.ndarray | None = None
     est_range_mi: np.ndarray | None = None
     ev_range_rem_mi: np.ndarray | None = None
     fuel_range_rem_mi: np.ndarray | None = None
@@ -307,6 +314,7 @@ class DriveCycle:
         chg_new = np.interp(t_new, self.time_s, self.charger_kw) if self.charger_kw is not None else None
         ref_new = np.round(np.interp(t_new, self.time_s, self.refueling)) if self.refueling is not None else None
         wp_new = np.interp(t_new, self.time_s, self.wheel_power_kw) if self.wheel_power_kw is not None else None
+        aux_new = np.interp(t_new, self.time_s, self.aux_power_kw) if self.aux_power_kw is not None else None
         rng_new = np.interp(t_new, self.time_s, self.est_range_mi) if self.est_range_mi is not None else None
         ev_rng_new = np.interp(t_new, self.time_s, self.ev_range_rem_mi) if self.ev_range_rem_mi is not None else None
         fl_rng_new = np.interp(t_new, self.time_s, self.fuel_range_rem_mi) if self.fuel_range_rem_mi is not None else None
@@ -330,6 +338,7 @@ class DriveCycle:
             charger_kw=chg_new,
             refueling=ref_new,
             wheel_power_kw=wp_new,
+            aux_power_kw=aux_new,
             est_range_mi=rng_new,
             ev_range_rem_mi=ev_rng_new,
             fuel_range_rem_mi=fl_rng_new,
