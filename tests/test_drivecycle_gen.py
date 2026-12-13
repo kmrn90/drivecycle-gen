@@ -1690,3 +1690,60 @@ def test_nasa_power_cold_road_load_aux_ordering_and_pre_drive_idle(tmp_path, mon
     nasa2 = NasaPowerWeatherProvider(lat=42.65, lon=-83.22, cache_dir=tmp_path / "nasa_cache", historical_year=2024)
     nasa2.prefetch_window(datetime(2028, 1, 19, 0, 0), datetime(2028, 1, 21, 0, 0))
     assert call_count["n"] == 1
+
+
+def test_crisp_low_speed_stop_decel_and_creep_behavior() -> None:
+    """Verify 3.5 mph -> 0 mph stop decel completes crisply (<= 2.5 s) and parking + traffic-queue creep work."""
+    # Build a synthetic 2.4 km urban arterial corridor with 5 signalized intersections & local start/end
+    segs = [
+        RouteSegment(length_m=300.0, speed_limit_mps=13.4, highway_type="residential", has_signal=True, start_lat=42.50, start_lon=-83.16, end_lat=42.503, end_lon=-83.16),
+        RouteSegment(length_m=450.0, speed_limit_mps=17.9, highway_type="primary", has_signal=True, start_lat=42.503, start_lon=-83.16, end_lat=42.507, end_lon=-83.16),
+        RouteSegment(length_m=450.0, speed_limit_mps=17.9, highway_type="primary", has_signal=True, start_lat=42.507, start_lon=-83.16, end_lat=42.511, end_lon=-83.16),
+        RouteSegment(length_m=450.0, speed_limit_mps=17.9, highway_type="primary", has_signal=True, start_lat=42.511, start_lon=-83.16, end_lat=42.515, end_lon=-83.16),
+        RouteSegment(length_m=450.0, speed_limit_mps=17.9, highway_type="primary", has_signal=True, start_lat=42.515, start_lon=-83.16, end_lat=42.519, end_lon=-83.16),
+        RouteSegment(length_m=300.0, speed_limit_mps=13.4, highway_type="residential", has_signal=False, start_lat=42.519, start_lon=-83.16, end_lat=42.522, end_lon=-83.16),
+    ]
+    urban_route = Route(
+        origin_id="res_start",
+        destination_id="res_end",
+        region="metro_detroit_north",
+        provider="test",
+        total_distance_m=sum(s.length_m for s in segs),
+        estimated_duration_s=240.0,
+        segments=segs,
+    )
+
+    low_spd_stop_durs: list[float] = []
+    total_queue_creeps = 0
+    for seed in range(8):
+        cyc = synthesize_drive_cycle(
+            urban_route,
+            trip_id=f"urb_{seed}",
+            start_time=datetime(2026, 4, 6, 8, 15),
+            style="moderate",
+            traffic="rush_hour",
+            dt_out_s=0.2,
+            rng=np.random.default_rng(seed),
+            weather_condition="dry",
+        )
+        assert cyc.validate() == []
+        assert cyc.metadata["parking_creep_events"] == 2
+        total_queue_creeps += int(cyc.metadata["queue_creep_events"])
+
+        # Measure duration of every final stop decel from crossing 3.5 mph (1.56 m/s) down to standstill (< 0.1 m/s)
+        v = cyc.vel_mps
+        t = cyc.time_s
+        stopped = v < 0.10
+        entries = np.flatnonzero((~stopped[:-1]) & stopped[1:]) + 1
+        for idx_stop in entries:
+            j = idx_stop - 1
+            while j > 0 and v[j] < 1.56 and v[j] > 0.05:
+                j -= 1
+            if v[j] >= 1.56:
+                dur = float(t[idx_stop] - t[j])
+                low_spd_stop_durs.append(dur)
+
+    assert len(low_spd_stop_durs) >= 10
+    assert float(np.median(low_spd_stop_durs)) <= 2.0, f"Low-speed stop decel too sluggish: median={np.median(low_spd_stop_durs):.2f}s"
+    assert max(low_spd_stop_durs) <= 3.0, f"Max 3.5->0 mph stop decel too long: {max(low_spd_stop_durs):.2f}s"
+    assert total_queue_creeps >= 1, "Expected at least one traffic-queue creep event across 8 rush-hour urban trips"

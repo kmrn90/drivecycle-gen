@@ -610,12 +610,54 @@ def synthesize_drive_cycle(
     # Destination stop at the end of the route
     stops.append((total_len, 3.0))
 
-    # 4. Backward braking envelope for stops and corners (bounded by friction-scaled braking)
-    v_env = v_cap.copy()
-    for s_stop, _ in stops:
-        idx = min(n_grid - 1, int(round(s_stop / ds)))
-        v_env[idx] = 0.0
+    # 3b. Intentional low-speed creep behavior:
+    #  - Parking / driveway pull-out & pull-in creep on non-highway origins/destinations
+    #  - Traffic-queue / red-light inch-up creep during long stops in congested corridors
+    parking_creep_events = 0
+    if total_len >= 250.0:
+        if route.segments[0].highway_type not in HIGHWAY_CLASSES:
+            pullout_m = float(rng.uniform(14.0, 26.0))
+            pullout_v = float(rng.uniform(2.3, 3.4))  # ~5.1-7.6 mph driveway/parking pull-out
+            p0_end = int(np.searchsorted(s_grid, pullout_m))
+            v_cap[: max(2, p0_end)] = np.minimum(v_cap[: max(2, p0_end)], pullout_v)
+            parking_creep_events += 1
+        if route.segments[-1].highway_type not in HIGHWAY_CLASSES:
+            pullin_m = float(rng.uniform(12.0, 24.0))
+            pullin_v = float(rng.uniform(2.0, 3.1))  # ~4.5-6.9 mph parking pull-in
+            p1_start = int(np.searchsorted(s_grid, max(0.0, total_len - pullin_m)))
+            v_cap[p1_start:] = np.minimum(v_cap[p1_start:], pullin_v)
+            parking_creep_events += 1
 
+    # Expand selected congested/long signal stops into a realistic 2-stage queue-compression creep:
+    # stop 5-12 m behind the stop line, wait, creep forward at 3.4-5.8 mph, then stop crisply at the line.
+    # Each entry in `stop_plan` is (s_stop_m, dwell_s, approach_v_cap_mps | None).
+    stop_plan: list[tuple[float, float, float | None]] = []
+    queue_creep_events = 0
+    prev_stop_s = 0.0
+    for idx_st, (s_stop, dwell_s) in enumerate(stops):
+        is_dest = idx_st == len(stops) - 1
+        st_cong = float(np.interp(s_stop, s_grid, cong_grid))
+        can_queue_creep = (
+            (not is_dest)
+            and dwell_s >= 11.0
+            and (st_cong >= 0.18 or dwell_s >= 22.0)
+            and (s_stop - prev_stop_s) >= 45.0
+        )
+        creep_prob = min(0.60, 0.15 + 0.45 * st_cong) if can_queue_creep else 0.0
+        if can_queue_creep and float(rng.random()) < creep_prob:
+            creep_gap = float(rng.uniform(5.5, 11.5))
+            creep_v_cap = float(rng.uniform(1.5, 2.55))  # ~3.4-5.7 mph traffic-queue creep
+            wait_1 = round(dwell_s * float(rng.uniform(0.35, 0.58)), 1)
+            wait_2 = round(max(3.0, dwell_s - wait_1 - (creep_gap / max(creep_v_cap * 0.65, 0.8))), 1)
+            stop_plan.append((s_stop - creep_gap, wait_1, None))
+            stop_plan.append((s_stop, wait_2, creep_v_cap))
+            queue_creep_events += 1
+        else:
+            stop_plan.append((s_stop, dwell_s, None))
+        prev_stop_s = s_stop
+
+    # 4. Backward corner & speed-drop braking envelope (stops are handled cleanly by exact stop-line kinematics)
+    v_env = v_cap.copy()
     a_brake_plan = eff_style.nominal_decel_mps2 * 0.85
     for k in range(n_grid - 2, -1, -1):
         v_max_here = math.sqrt(v_env[k + 1] ** 2 + 2.0 * a_brake_plan * ds)
@@ -624,7 +666,7 @@ def synthesize_drive_cycle(
 
     # 5. Forward time-stepping integration with virtual lead-vehicle IDM car-following
     dt_sim = 0.25 if dt_out_s >= 0.5 else 0.2
-    max_steps = int(max(4800.0, total_len / 1.0 + sum(d for _, d in stops) + 1200.0) / dt_sim)
+    max_steps = int(max(4800.0, total_len / 1.0 + sum(d for _, d, _ in stop_plan) + 1200.0) / dt_sim)
 
     t_list: list[float] = []
     v_list: list[float] = []
@@ -660,10 +702,10 @@ def synthesize_drive_cycle(
         v_list.append(v)
         s_list.append(s)
 
-        if stop_ptr >= len(stops):
+        if stop_ptr >= len(stop_plan):
             break
 
-        next_stop_s, next_dwell = stops[stop_ptr]
+        next_stop_s, next_dwell, creep_approach_cap = stop_plan[stop_ptr]
 
         if dwell_rem > 0.0:
             v = 0.0
@@ -674,7 +716,7 @@ def synthesize_drive_cycle(
             continue
 
         dist_to_stop = next_stop_s - s
-        if dist_to_stop <= 1.5 and v <= eff_style.max_decel_mps2 * dt_sim:
+        if (dist_to_stop <= 0.65 and v <= 0.45) or (dist_to_stop <= 1.3 and v <= eff_style.max_decel_mps2 * dt_sim):
             s = min(total_len, max(s, next_stop_s))
             v = 0.0
             a = 0.0
@@ -688,8 +730,6 @@ def synthesize_drive_cycle(
 
         v_lim_here = float(np.interp(s, s_grid, v_env))
         lookahead_s = min(total_len, s + max(6.0, v * (1.1 + 1.1 * calm_w)))
-        if next_stop_s > s + 1.0:
-            lookahead_s = min(lookahead_s, next_stop_s - 0.5)
         v_lim_ahead = float(np.interp(lookahead_s, s_grid, v_env))
         v_cap_here = float(np.interp(s, s_grid, v_cap))
         v_limit_here = float(np.interp(s, s_grid, v_limit_grid))
@@ -698,33 +738,45 @@ def synthesize_drive_cycle(
         local_therm = float(np.interp(s, s_grid, thermal_derate_grid))
         local_is_hwy = bool(is_hwy_grid[min(n_grid - 1, max(0, int(round(s / ds))))])
 
-        # Step virtual lead vehicle when inside a congested bottleneck or busy corridor
-        has_lead, gap_m, v_lead, v_stream_smooth = lead.step(
-            dt=dt_sim,
-            ego_s=s,
-            ego_v=v,
-            local_cong=local_cong,
-            v_limit_mps=v_limit_here,
-            ego_style=eff_style,
-            rng=rng,
-            weather=w_cond,
-            is_highway=local_is_hwy,
-        )
+        # Step virtual lead vehicle when inside a congested bottleneck or busy corridor (not during queue creep)
+        if creep_approach_cap is None:
+            has_lead, gap_m, v_lead, v_stream_smooth = lead.step(
+                dt=dt_sim,
+                ego_s=s,
+                ego_v=v,
+                local_cong=local_cong,
+                v_limit_mps=v_limit_here,
+                ego_style=eff_style,
+                rng=rng,
+                weather=w_cond,
+                is_highway=local_is_hwy,
+            )
+        else:
+            has_lead = False
+            gap_m, v_lead, v_stream_smooth = 1e6, 0.0, 0.0
 
         v_stop_curve = math.sqrt(2.0 * a_brake_plan * max(dist_to_stop, 0.0))
 
-        free_cruise = (not has_lead) and (v > 4.0) and (dist_to_stop > max(35.0, v * v / (2.0 * a_brake_plan) + 15.0))
+        free_cruise = (not has_lead) and (creep_approach_cap is None) and (v > 4.0) and (dist_to_stop > max(35.0, v * v / (2.0 * a_brake_plan) + 15.0))
         v_target = min(v_lim_here, v_lim_ahead, v_stop_curve)
-        if free_cruise:
+        if creep_approach_cap is not None:
+            v_target = min(v_target, creep_approach_cap)
+        elif free_cruise:
             v_target = float(np.clip(v_target + eta, 3.0, min(44.0, v_cap_here + 2.5 * w_cond.highway_speed_factor)))
-        elif dist_to_stop > 1.5:
-            v_target = max(v_target, min(1.8, v_stop_curve))
 
-        # Free-road / stop-line desired acceleration (with friction, grade, and cold-soak warm-up)
+        # Free-road / stop-line desired acceleration (with crisp low-speed stop capture & comfort feathering)
         cold_fac = cold_soak_accel_factor(start_amb_c, t) if cold_soak_active else 1.0
-        a_req_stop = -(v * v) / (2.0 * max(dist_to_stop, 0.5)) if dist_to_stop > 0.0 else -eff_style.max_decel_mps2
-        if dist_to_stop <= 0.0 or (v > 0.05 and a_req_stop <= -a_brake_plan * 0.80):
-            a_des = max(-eff_style.max_decel_mps2, min(-0.2, a_req_stop * 1.10))
+        a_req_stop = -(v * v) / (2.0 * max(dist_to_stop, 0.25)) if dist_to_stop > 0.0 else -eff_style.max_decel_mps2
+        d_stop_trigger = max(3.5, (v * v) / (2.0 * max(a_brake_plan, 0.4)) * 1.18)
+        in_stop_capture = (dist_to_stop <= 0.0) or (
+            v > 0.05 and (dist_to_stop <= d_stop_trigger or a_req_stop <= -a_brake_plan * 0.72)
+        )
+        if in_stop_capture:
+            # Maintain firm braking all the way to standstill with gentle comfort feathering below ~4 mph
+            # so 3 mph -> 0 mph completes cleanly in ~1.2-1.6 s instead of dragging for 5+ seconds.
+            a_min_firm = -max(0.68, (0.78 + 0.42 * min(1.0, v / 2.2)) * w_cond.decel_scale)
+            a_cmd = min(a_min_firm, a_req_stop * 1.08)
+            a_des = max(-eff_style.max_decel_mps2, a_cmd)
             jerk_cap = eff_style.max_jerk_mps3 * 1.8
         elif v < v_target:
             ratio = min(1.0, v / max(v_target, 0.5))
@@ -732,6 +784,8 @@ def synthesize_drive_cycle(
             g_pull = 9.81 * max(0.0, local_grade_pct / 100.0)
             therm_acc_mult = (1.0 + 0.55 * local_therm) if tow_frac > 0.02 else 1.0
             a_nom_eff = max(0.30, eff_style.nominal_accel_mps2 * cold_fac - g_pull * 0.45 * max(1.0, grade_load_factor) * tow_climb_var * therm_acc_mult)
+            if creep_approach_cap is not None:
+                a_nom_eff = min(a_nom_eff, 0.85)
             a_free = a_nom_eff * (1.0 - ratio**4)
             if v < 3.0 and v_target > 6.0:
                 a_free = min(eff_style.max_accel_mps2 * cold_fac, a_free * 1.15)
@@ -784,8 +838,8 @@ def synthesize_drive_cycle(
         v_next = max(0.0, v + a * dt_sim)
         s_next = min(total_len, s + 0.5 * (v + v_next) * dt_sim)
 
-        if s_next >= next_stop_s:
-            if v_next <= eff_style.max_decel_mps2 * dt_sim:
+        if s_next >= next_stop_s or (in_stop_capture and v_next <= 0.05 and dist_to_stop <= 2.0):
+            if v_next <= max(0.45, eff_style.max_decel_mps2 * dt_sim):
                 s_next = min(total_len, max(s_next, next_stop_s))
                 v_next = 0.0
                 a = 0.0
@@ -906,6 +960,8 @@ def synthesize_drive_cycle(
             "signal_delay_s": round(signal_delay_s, 1),
             "turn_stops": turn_stops,
             "turn_delay_s": round(turn_delay_s, 1),
+            "parking_creep_events": parking_creep_events,
+            "queue_creep_events": queue_creep_events,
             "grade_load_factor": round(float(grade_load_factor), 2),
             "tow_climb_variability": round(float(tow_climb_var), 3),
             "tow_thermal_variability": round(float(tow_thermal_var), 3),

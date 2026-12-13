@@ -45,7 +45,7 @@ from drivecycle_gen.stations import CURATED_STATIONS, StationFinder
 from drivecycle_gen.vehicle import EPA_VEHICLE_SEGMENTS, build_vehicle_spec
 from drivecycle_gen.weather import SEASON_PRESETS, WEATHER_CONDITIONS, get_temperature_model
 
-_MAX_PROFILE_POINTS = 480
+_MAX_PROFILE_POINTS = 850
 
 
 def _locate_docs_dir() -> Path:
@@ -154,7 +154,24 @@ def serialize_schedule_for_ui(
             e_max_meta = float(cyc.metadata.get("elev_max_m", 0.0))
             elev_arr = (elev_rel - float(np.min(elev_rel)) + e_min_meta) if e_max_meta > e_min_meta + 1.0 else np.full_like(cyc.time_s, elev_start)
 
-        idx_sample = np.linspace(0, len(cyc.time_s) - 1, min(pts_per_leg, len(cyc.time_s))).astype(int)
+        n_cyc = len(cyc.time_s)
+        base_idx = np.linspace(0, n_cyc - 1, min(pts_per_leg, n_cyc)).astype(int)
+        # Preserve exact stop-entry/exit and low-speed creep transitions so zoomed-in plots show true decel ramps
+        if n_cyc > 4 and not dedupe_map_legs:
+            stopped = cyc.vel_mps < 0.15
+            edges = np.flatnonzero(stopped[1:] != stopped[:-1])
+            dt_step = max(float(cyc.dt_s), 0.1)
+            one_s = max(1, int(round(1.0 / dt_step)))
+            two_s = max(2, int(round(2.0 / dt_step)))
+            extra: list[int] = []
+            for e in edges[:60]:
+                for off in (-two_s, -one_s, 0, 1, one_s, two_s):
+                    j = int(e) + off
+                    if 0 <= j < n_cyc:
+                        extra.append(j)
+            idx_sample = np.unique(np.concatenate([base_idx, np.asarray(extra, dtype=int)])) if extra else base_idx
+        else:
+            idx_sample = base_idx
         vtype_leg = str(cyc.metadata.get("vehicle_type", "bev"))
         for k in idx_sample:
             dist_all.append(round(cum_dist_km + float(s_m[k]) / 1000.0, 2))
