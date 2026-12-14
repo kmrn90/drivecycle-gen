@@ -5,7 +5,9 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+import threading
 import time
+import warnings
 from abc import ABC, abstractmethod
 from pathlib import Path
 
@@ -49,8 +51,46 @@ class MetroDetroitTerrainProvider(ElevationProvider):
         return elevs
 
 
+class ElevationFallbackWarning(UserWarning):
+    """Real elevation data could not be fetched and substitute terrain was used instead."""
+
+
+class FlatTerrainProvider(ElevationProvider):
+    """Constant-elevation terrain: zero grade everywhere, at a known altitude."""
+
+    def __init__(self, elevation_m: float) -> None:
+        self.elevation_m = float(elevation_m)
+
+    def get_elevations(self, coords: list[tuple[float, float]]) -> np.ndarray:
+        return np.full(len(coords), self.elevation_m, dtype=float)
+
+
+class _NoCoverage(Exception):
+    """The dataset answered but has no data for these points (try the next dataset)."""
+
+
+class _ServiceUnavailable(Exception):
+    """The elevation service is rate-limiting, failing, or unreachable (other datasets will not help)."""
+
+
+# One request slot per host at a time: the public OpenTopoData API allows 1 request/second per client, and
+# fleet pre-routing queries it from several threads at once.
+_REQUEST_SLOT_LOCK = threading.Lock()
+_NEXT_REQUEST_SLOT: dict[str, float] = {}
+
+# Rough extent over which the analytic Metro Detroit terrain model is meaningful
+_METRO_DETROIT_BOUNDS = (41.9, 43.1, -84.1, -82.4)  # lat_min, lat_max, lon_min, lon_max
+
+
 class OpenTopoDataProvider(ElevationProvider):
-    """SRTM/NED elevation queries via OpenTopoData with local JSON disk caching."""
+    """SRTM/NED elevation queries via OpenTopoData with local JSON disk caching.
+
+    Rate limits and server errors are retried with backoff; if the service stays unavailable the provider backs
+    off for `unavailable_cooldown_s` and returns substitute terrain WITHOUT caching it, emits an
+    `ElevationFallbackWarning`, and counts it in `lookup_stats`. The substitute is the explicit `fallback` if one
+    was given, the analytic Metro Detroit model for points in that area, and otherwise flat terrain at the
+    caller's `reference_elevation_m`: Detroit terrain is never used for somewhere else.
+    """
 
     def __init__(
         self,
@@ -59,27 +99,136 @@ class OpenTopoDataProvider(ElevationProvider):
         base_url: str = "https://api.opentopodata.org/v1",
         timeout_s: float = 15.0,
         fallback: ElevationProvider | None = None,
+        min_request_interval_s: float | None = None,
+        retry_delays_s: tuple[float, ...] = (2.0, 5.0),
+        unavailable_cooldown_s: float = 60.0,
     ) -> None:
         self.cache_dir = Path(cache_dir) / "elevation"
         self.cache_dir.mkdir(parents=True, exist_ok=True)
         self.dataset = dataset
         self.base_url = base_url.rstrip("/")
         self.timeout_s = timeout_s
-        self.fallback = fallback or MetroDetroitTerrainProvider()
+        self.fallback = fallback
+        if min_request_interval_s is None:
+            min_request_interval_s = 1.05 if "opentopodata.org" in self.base_url else 0.0
+        self.min_request_interval_s = float(min_request_interval_s)
+        self.retry_delays_s = tuple(float(d) for d in retry_delays_s)
+        self.unavailable_cooldown_s = float(unavailable_cooldown_s)
+        self._unavailable_until = 0.0
+        self._state_lock = threading.Lock()
+        self._warned: set[str] = set()
+        # How each lookup was answered: disk cache, the requested dataset, another dataset (no coverage in the
+        # requested one), or substitute terrain because the service was unavailable.
+        self.lookup_stats: dict[str, int] = {"cached": 0, "primary": 0, "other_dataset": 0, "fallback": 0}
+        self.last_failure: str = ""
 
     def _cache_key(self, coords: list[tuple[float, float]]) -> str:
         rounded = [(round(lat, 5), round(lon, 5)) for lat, lon in coords]
         payload = json.dumps({"dataset": self.dataset, "coords": rounded}, separators=(",", ":"))
         return hashlib.sha256(payload.encode()).hexdigest()[:20]
 
-    def get_elevations(self, coords: list[tuple[float, float]]) -> np.ndarray:
+    def _count(self, kind: str) -> None:
+        with self._state_lock:
+            self.lookup_stats[kind] = self.lookup_stats.get(kind, 0) + 1
+
+    def _wait_for_request_slot(self) -> None:
+        if self.min_request_interval_s <= 0.0:
+            return
+        with _REQUEST_SLOT_LOCK:
+            now = time.monotonic()
+            slot = max(now, _NEXT_REQUEST_SLOT.get(self.base_url, 0.0))
+            _NEXT_REQUEST_SLOT[self.base_url] = slot + self.min_request_interval_s
+        if slot > now:
+            sleep_or_cancel(slot - now)
+
+    def _request_batch(self, ds: str, chunk: list[tuple[float, float]]) -> list[float]:
+        """Fetch one batch, retrying rate limits / server errors / network errors with backoff."""
+        url = f"{self.base_url}/{ds}"
+        locations = "|".join(f"{lat:.5f},{lon:.5f}" for lat, lon in chunk)
+        attempt = 0
+        while True:
+            check_active_cancelled()
+            self._wait_for_request_slot()
+            reason = ""
+            retry_after_s: float | None = None
+            try:
+                resp = requests.post(url, json={"locations": locations}, timeout=(5.0, self.timeout_s))
+                if resp.status_code == 405:
+                    resp = requests.get(url, params={"locations": locations}, timeout=(5.0, self.timeout_s))
+                status = int(resp.status_code)
+                if status == 429 or status >= 500:
+                    reason = f"HTTP {status} from {ds}"
+                    try:
+                        retry_after_s = float((getattr(resp, "headers", None) or {}).get("Retry-After", ""))
+                    except (TypeError, ValueError):
+                        retry_after_s = None
+                elif status >= 400:
+                    raise _NoCoverage(f"HTTP {status} from {ds}")
+                else:
+                    raw = [r.get("elevation") for r in resp.json().get("results", [])]
+                    if len(raw) != len(chunk) or any(v is None for v in raw):
+                        raise _NoCoverage(f"incomplete elevation response from {ds}")
+                    return [float(v) for v in raw]
+            except (requests.exceptions.ConnectionError, requests.exceptions.Timeout) as exc:
+                reason = f"{type(exc).__name__} from {ds}"
+            if attempt >= len(self.retry_delays_s):
+                raise _ServiceUnavailable(reason)
+            delay_s = self.retry_delays_s[attempt]
+            if retry_after_s is not None and retry_after_s > 0.0:
+                delay_s = max(delay_s, min(retry_after_s, 30.0))
+            attempt += 1
+            if delay_s > 0.0:
+                sleep_or_cancel(delay_s)
+
+    def _substitute_terrain(self, coords: list[tuple[float, float]], reference_elevation_m: float | None) -> np.ndarray:
+        """Terrain to use when no real elevation data could be fetched (never cached)."""
+        if self.fallback is not None:
+            kind, described = "explicit", f"the configured fallback ({type(self.fallback).__name__})"
+            elevs = self.fallback.get_elevations(coords)
+        else:
+            lat_min, lat_max, lon_min, lon_max = _METRO_DETROIT_BOUNDS
+            if all(lat_min <= lat <= lat_max and lon_min <= lon <= lon_max for lat, lon in coords):
+                kind, described = "detroit", "the built-in Metro Detroit terrain model"
+                elevs = MetroDetroitTerrainProvider().get_elevations(coords)
+            elif reference_elevation_m is not None:
+                kind = "flat"
+                described = f"flat terrain at {float(reference_elevation_m):.0f} m (road grades are zero)"
+                elevs = FlatTerrainProvider(float(reference_elevation_m)).get_elevations(coords)
+            else:
+                raise RuntimeError(
+                    f"OpenTopoData elevation lookup failed ({self.last_failure or 'service unavailable'}) and no "
+                    "substitute terrain applies outside Metro Detroit; retry later, pass a fallback provider, "
+                    "or give a reference elevation."
+                )
+        self._count("fallback")
+        with self._state_lock:
+            first = kind not in self._warned
+            self._warned.add(kind)
+        if first:
+            warnings.warn(
+                f"Elevation service unavailable ({self.last_failure or 'cooling down after a failure'}); "
+                f"using {described}. Results are not cached and will be fetched again on a later run.",
+                ElevationFallbackWarning,
+                stacklevel=3,
+            )
+        return np.asarray(elevs, dtype=float)
+
+    def get_elevations(
+        self,
+        coords: list[tuple[float, float]],
+        reference_elevation_m: float | None = None,
+    ) -> np.ndarray:
         if not coords:
             return np.zeros(0, dtype=float)
 
         cache_file = self.cache_dir / f"{self.dataset}_{self._cache_key(coords)}.json"
         if cache_file.exists():
             data = json.loads(cache_file.read_text())
+            self._count("cached")
             return np.asarray(data["elevations"], dtype=float)
+
+        if time.monotonic() < self._unavailable_until:
+            return self._substitute_terrain(coords, reference_elevation_m)
 
         # OpenTopoData allows up to 100 locations/request (1 req/s public limit).
         # Sample up to 380 points across at most 4 chunked batches for crisp mountain DEM resolution.
@@ -103,33 +252,31 @@ class OpenTopoDataProvider(ElevationProvider):
         batch_size = 95
         for ds in datasets_to_try:
             check_active_cancelled()
-            url = f"{self.base_url}/{ds}"
             queried_all: list[float] = []
             try:
                 for b_start in range(0, len(query_coords), batch_size):
-                    check_active_cancelled()
-                    if b_start > 0:
-                        sleep_or_cancel(1.05)
-                    chunk = query_coords[b_start : b_start + batch_size]
-                    locations = "|".join(f"{lat:.5f},{lon:.5f}" for lat, lon in chunk)
-                    resp = requests.post(url, json={"locations": locations}, timeout=(5.0, self.timeout_s))
-                    if resp.status_code == 405:
-                        resp = requests.get(url, params={"locations": locations}, timeout=(5.0, self.timeout_s))
-                    resp.raise_for_status()
-                    payload = resp.json()
-                    raw = [r.get("elevation") for r in payload.get("results", [])]
-                    if len(raw) != len(chunk) or any(v is None for v in raw):
-                        raise ValueError(f"Incomplete elevation response from OpenTopoData ({ds})")
-                    queried_all.extend(float(v) for v in raw)
-                queried = np.asarray(queried_all, dtype=float)
-                elevs = np.interp(np.arange(len(coords)), idx, queried)
-                cache_file.write_text(json.dumps({"elevations": elevs.tolist()}))
-                return elevs
+                    queried_all.extend(self._request_batch(ds, query_coords[b_start : b_start + batch_size]))
             except SimulationCancelled:
                 raise
-            except Exception:
+            except _ServiceUnavailable as exc:
+                # Rate limit / outage: the other datasets live on the same server, and a coarser dataset must
+                # not be stored in place of the one that was asked for. Back off and use substitute terrain.
+                self.last_failure = str(exc)
+                self._unavailable_until = time.monotonic() + self.unavailable_cooldown_s
+                break
+            except _NoCoverage as exc:
+                # This dataset has no data here (e.g. NED outside the US): a permanent answer, try the next one
+                self.last_failure = str(exc)
                 continue
-        return self.fallback.get_elevations(coords)
+            except Exception as exc:
+                self.last_failure = f"{type(exc).__name__} from {ds}"
+                continue
+            queried = np.asarray(queried_all, dtype=float)
+            elevs = np.interp(np.arange(len(coords)), idx, queried)
+            cache_file.write_text(json.dumps({"elevations": elevs.tolist(), "dataset": ds}))
+            self._count("primary" if ds == self.dataset else "other_dataset")
+            return elevs
+        return self._substitute_terrain(coords, reference_elevation_m)
 
 
 _MOTORWAY_CLASSES = {"motorway"}

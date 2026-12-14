@@ -3759,3 +3759,140 @@ def test_regression_bridge_and_tunnel_names_need_a_real_structure_name(tmp_path:
         for route in (_graph_route(name), _osrm_route(name)):
             assert all(s.is_tunnel == is_tunnel and s.is_bridge == is_bridge for s in route.segments), name
         assert max(abs(s.grade_pct) for s in _graph_route(name).segments) < 0.01, name
+
+
+class _FakeElevationResponse:
+    def __init__(self, status: int, results: list | None = None, headers: dict | None = None) -> None:
+        self.status_code = status
+        self._results = results or []
+        self.headers = headers or {}
+
+    def json(self) -> dict:
+        return {"results": self._results}
+
+
+def _patch_elevation_service(monkeypatch, behaviour) -> tuple[list[str], list[float]]:
+    """Route OpenTopoData requests to `behaviour(dataset, n_points, call_no)`; returns (datasets hit, sleeps)."""
+    import drivecycle_gen.elevation as elevation_mod
+
+    calls: list[str] = []
+    sleeps: list[float] = []
+
+    def _post(url, json=None, timeout=None, **kwargs):
+        dataset = url.rsplit("/", 1)[-1]
+        calls.append(dataset)
+        return behaviour(dataset, len(json["locations"].split("|")), len(calls))
+
+    monkeypatch.setattr(elevation_mod.requests, "post", _post)
+    monkeypatch.setattr(elevation_mod, "sleep_or_cancel", lambda s: sleeps.append(round(float(s), 2)))
+    return calls, sleeps
+
+
+def _dem_ok(dataset: str, n: int) -> _FakeElevationResponse:
+    base = {"ned10m": 1609.0, "srtm90m": 1500.0, "aster30m": 1400.0, "etopo1": 1300.0}[dataset]
+    return _FakeElevationResponse(200, [{"elevation": base + i} for i in range(n)])
+
+
+def test_regression_elevation_outage_never_substitutes_detroit_terrain_elsewhere(tmp_path: Path, monkeypatch) -> None:
+    """A failing elevation service is retried, then warned about; Denver never gets Detroit's ~200 m terrain."""
+    import pytest
+
+    from drivecycle_gen.elevation import ElevationFallbackWarning, OpenTopoDataProvider
+
+    denver = [(39.74 + 0.001 * i, -104.99 - 0.002 * i) for i in range(30)]
+    detroit = [(42.40 + 0.001 * i, -83.10 - 0.001 * i) for i in range(30)]
+
+    # 1. Service rate-limited throughout: retried with backoff on the SAME dataset, then flat terrain at the
+    #    region's altitude with a warning, nothing cached, and no further requests while cooling down.
+    calls, sleeps = _patch_elevation_service(monkeypatch, lambda ds, n, k: _FakeElevationResponse(429))
+    prov = OpenTopoDataProvider(cache_dir=tmp_path / "out", min_request_interval_s=0.0)
+    with pytest.warns(ElevationFallbackWarning, match="flat terrain at 1609 m"):
+        elevs = prov.get_elevations(denver, reference_elevation_m=1609.0)
+    assert np.allclose(elevs, 1609.0)
+    assert calls == ["ned10m"] * 3 and sleeps == [2.0, 5.0]
+    assert np.allclose(prov.get_elevations(denver, reference_elevation_m=1609.0), 1609.0)
+    assert len(calls) == 3  # cooling down: no new requests
+    assert prov.lookup_stats["fallback"] == 2 and not list((tmp_path / "out" / "elevation").glob("*.json"))
+
+    # 2. Inside Metro Detroit the analytic Detroit model is still the substitute
+    prov_det = OpenTopoDataProvider(cache_dir=tmp_path / "det", min_request_interval_s=0.0, retry_delays_s=())
+    with pytest.warns(ElevationFallbackWarning, match="Metro Detroit terrain model"):
+        det = prov_det.get_elevations(detroit, reference_elevation_m=190.0)
+    assert 170.0 < float(det.min()) and float(det.max()) < 320.0 and float(np.ptp(det)) > 1.0
+
+    # 3. With no altitude to fall back on, the lookup fails loudly instead of inventing terrain
+    prov_raw = OpenTopoDataProvider(cache_dir=tmp_path / "raw", min_request_interval_s=0.0, retry_delays_s=())
+    with pytest.raises(RuntimeError, match="elevation lookup failed"):
+        prov_raw.get_elevations(denver)
+
+    # 4. Through the router: a Colorado route gets the region's altitude, not ~200 m
+    G = nx.MultiDiGraph()
+    for i in range(6):
+        G.add_node(i, y=39.70, x=-105.00 - i * 0.01, highway="")
+    for i in range(5):
+        for a, b in ((i, i + 1), (i + 1, i)):
+            G.add_edge(a, b, length=850.0, highway="primary", maxspeed="45 mph", name="Colfax Avenue")
+    router = OSMnxRouteProvider(
+        graph=G, cache_dir=tmp_path / "cache",
+        elevation_provider=OpenTopoDataProvider(cache_dir=tmp_path / "rt", min_request_interval_s=0.0, retry_delays_s=()),
+    )
+    with pytest.warns(ElevationFallbackWarning):
+        route = router.route(
+            GeoPoint(id="a", name="a", lat=39.70, lon=-105.00), GeoPoint(id="b", name="b", lat=39.70, lon=-105.05),
+            COLORADO_I70_CORRIDOR,
+        )
+    ref_m = COLORADO_I70_CORRIDOR.reference_elevation_m
+    assert ref_m > 1000.0
+    assert all(abs(s.start_elevation_m - ref_m) < 1.0 and abs(s.grade_pct) < 1e-6 for s in route.segments)
+
+
+def test_regression_elevation_cache_is_not_poisoned_by_a_transient_failure(tmp_path: Path, monkeypatch) -> None:
+    """One 429 must not store a coarser dataset under the requested dataset's cache key."""
+    import json
+    import time
+
+    import pytest
+
+    from drivecycle_gen.elevation import OpenTopoDataProvider
+
+    denver = [(39.74 + 0.001 * i, -104.99 - 0.002 * i) for i in range(30)]
+
+    # 1. A single 429 (with Retry-After) is retried and the REQUESTED dataset is what gets cached
+    calls, sleeps = _patch_elevation_service(
+        monkeypatch,
+        lambda ds, n, k: _FakeElevationResponse(429, headers={"Retry-After": "3"}) if k == 1 else _dem_ok(ds, n),
+    )
+    prov = OpenTopoDataProvider(cache_dir=tmp_path / "a", min_request_interval_s=0.0)
+    first = prov.get_elevations(denver, reference_elevation_m=1609.0)
+    assert calls == ["ned10m", "ned10m"] and sleeps == [3.0]
+    assert float(first[0]) == 1609.0  # ned10m values, not srtm90m's 1500
+    cache_files = list((tmp_path / "a" / "elevation").glob("*.json"))
+    assert len(cache_files) == 1 and json.loads(cache_files[0].read_text())["dataset"] == "ned10m"
+    assert np.array_equal(prov.get_elevations(denver), first) and len(calls) == 2
+    assert prov.lookup_stats == {"cached": 1, "primary": 1, "other_dataset": 0, "fallback": 0}
+
+    # 2. A dataset that genuinely has no data here falls through to the next one, and that IS cached (labelled)
+    calls2, _ = _patch_elevation_service(
+        monkeypatch,
+        lambda ds, n, k: _FakeElevationResponse(200, [{"elevation": None}] * n) if ds == "ned10m" else _dem_ok(ds, n),
+    )
+    prov2 = OpenTopoDataProvider(cache_dir=tmp_path / "b", min_request_interval_s=0.0)
+    other = prov2.get_elevations(denver, reference_elevation_m=1609.0)
+    assert calls2 == ["ned10m", "srtm90m"] and float(other[0]) == 1500.0
+    cache_files2 = list((tmp_path / "b" / "elevation").glob("*.json"))
+    assert len(cache_files2) == 1 and json.loads(cache_files2[0].read_text())["dataset"] == "srtm90m"
+
+    # 3. After the cooldown the real data is fetched and cached; the substitute never was
+    state = {"down": True}
+    calls3, _ = _patch_elevation_service(
+        monkeypatch, lambda ds, n, k: _FakeElevationResponse(503) if state["down"] else _dem_ok(ds, n)
+    )
+    prov3 = OpenTopoDataProvider(
+        cache_dir=tmp_path / "c", min_request_interval_s=0.0, retry_delays_s=(), unavailable_cooldown_s=0.05
+    )
+    with pytest.warns(UserWarning):
+        assert float(prov3.get_elevations(denver, reference_elevation_m=1609.0).max()) == 1609.0
+    state["down"] = False
+    time.sleep(0.08)
+    assert float(prov3.get_elevations(denver, reference_elevation_m=1609.0).max()) == 1638.0
+    assert calls3 == ["ned10m", "ned10m"]

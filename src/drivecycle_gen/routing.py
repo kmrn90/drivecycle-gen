@@ -20,6 +20,7 @@ import requests
 from drivecycle_gen.elevation import (
     ElevationProvider,
     MetroDetroitTerrainProvider,
+    OpenTopoDataProvider,
     compute_smoothed_grades,
 )
 from drivecycle_gen.models import GeoPoint, RegionSpec, Route, RouteSegment, RoutingCostConfig
@@ -233,6 +234,13 @@ def _turn_and_signal_penalty_s(
         signed_turn_deg, has_signal, has_stop_sign, in_hw, out_hw, cfg, rng=rng
     )
     return sig_p + turn_p
+
+
+def _route_elevations(provider: ElevationProvider, coords: list[tuple[float, float]], region: RegionSpec) -> np.ndarray:
+    """Node elevations for a route; tells a DEM provider the region's altitude in case it must substitute terrain."""
+    if isinstance(provider, OpenTopoDataProvider):
+        return provider.get_elevations(coords, reference_elevation_m=region.reference_elevation_m)
+    return provider.get_elevations(coords)
 
 
 class RouteProvider(ABC):
@@ -642,7 +650,7 @@ class OSMnxRouteProvider(RouteProvider):
             entry_bearings.append(b_in)
             exit_bearings.append(b_out)
 
-        node_elevs = self.elevation_provider.get_elevations(coords)
+        node_elevs = _route_elevations(self.elevation_provider, coords, region)
         tunnel_flags: list[bool] = []
         bridge_flags: list[bool] = []
         struct_flags: list[bool] = []
@@ -972,7 +980,7 @@ class OSRMRouteProvider(RouteProvider):
         struct_flags = [bool(rec["is_struct"]) for rec in sub_records]
         hw_types = [str(rec["hw"]) for rec in sub_records]
 
-        raw_elevs = self.elevation_provider.get_elevations(node_coords)
+        raw_elevs = _route_elevations(self.elevation_provider, node_coords, region)
         smooth_elevs, grades_pct = compute_smoothed_grades(
             seg_lengths,
             raw_elevs,

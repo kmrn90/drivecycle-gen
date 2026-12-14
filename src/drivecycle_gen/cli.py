@@ -6,12 +6,13 @@ import argparse
 import json
 import math
 import sys
+import warnings
 from datetime import datetime, timedelta
 from pathlib import Path
 
 import numpy as np
 
-from drivecycle_gen.elevation import MetroDetroitTerrainProvider, OpenTopoDataProvider
+from drivecycle_gen.elevation import ElevationFallbackWarning, MetroDetroitTerrainProvider, OpenTopoDataProvider
 from drivecycle_gen.export import VALID_EXPORT_FORMATS, export_schedule
 from drivecycle_gen.kinematics import (
     TRAFFIC_PROFILES,
@@ -1031,10 +1032,18 @@ def _dispatch(args: argparse.Namespace) -> int:
     return 1
 
 
+def _show_cli_warning(message, category, filename, lineno, file=None, line=None) -> None:
+    """Print library warnings as one plain `warning:` line instead of Python's file/line format."""
+    print(f"warning: {message}", file=sys.stderr)
+
+
 def main(argv: list[str] | None = None) -> int:
     args = _build_parser().parse_args(argv)
     try:
-        return _dispatch(args)
+        with warnings.catch_warnings():
+            warnings.simplefilter("always", ElevationFallbackWarning)
+            warnings.showwarning = _show_cli_warning
+            return _dispatch(args)
     except (ValueError, KeyError, FileNotFoundError, json.JSONDecodeError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2
