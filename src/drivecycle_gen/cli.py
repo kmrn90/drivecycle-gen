@@ -33,7 +33,14 @@ from drivecycle_gen.models import (
 from drivecycle_gen.personas import PERSONAS
 from drivecycle_gen.regions import REGIONS, get_region, point_in_region
 from drivecycle_gen.routing import OSMnxRouteProvider, OSRMRouteProvider, RouteProvider
-from drivecycle_gen.scheduler import GeneratedFleet, GeneratedSchedule, generate_fleet, generate_road_trip, generate_schedule
+from drivecycle_gen.scheduler import (
+    GeneratedFleet,
+    GeneratedSchedule,
+    _depletion_ground_truth,
+    generate_fleet,
+    generate_road_trip,
+    generate_schedule,
+)
 from drivecycle_gen.vehicle import EPA_VEHICLE_SEGMENTS, build_vehicle_spec
 from drivecycle_gen.weather import SEASON_PRESETS, get_corridor_temperature_model, get_temperature_model
 
@@ -88,6 +95,23 @@ def _build_route_provider(
     if use_osrm:
         return OSRMRouteProvider(cache_dir=cache_dir, elevation_provider=elev)
     return OSMnxRouteProvider(cache_dir=cache_dir, elevation_provider=elev)
+
+
+def _warn_stopped_on_empty(events: list, label: str = "") -> int:
+    """Print a stderr warning for every trip that ran out of battery/fuel before its destination."""
+    n = 0
+    for ev in events:
+        gt = getattr(ev, "ground_truth", None) or {}
+        if not gt.get("stopped_on_empty"):
+            continue
+        n += 1
+        print(
+            f"warning: {label}{getattr(ev, 'trip_id', 'trip')} ran out of energy after {gt.get('driven_km', 0.0):.1f} km "
+            f"of a {gt.get('planned_route_km', 0.0):.1f} km route ({gt.get('origin_id')} -> {gt.get('destination_id')}); "
+            "the vehicle stops there and does not reach its destination.",
+            file=sys.stderr,
+        )
+    return n
 
 
 def _parse_formats(raw: str) -> tuple[str, ...]:
@@ -416,7 +440,7 @@ def _build_parser() -> argparse.ArgumentParser:
     tr.add_argument("--router", default="auto", choices=["auto", "osmnx", "osrm"], help="Routing engine ('auto' switches to cached OSRM for cross-country or out-of-region coords).")
     tr.add_argument("--datetime", dest="start_dt", default="2026-04-06T07:45", help="Departure ISO datetime (YYYY-MM-DDTHH:MM).")
     tr.add_argument("--region", default="metro_detroit_north", help="Region name.")
-    tr.add_argument("--style", default="moderate", choices=STYLE_CHOICES, help="Driver style or 'sample' (25/55/20% mix).")
+    tr.add_argument("--style", default="moderate", choices=STYLE_CHOICES, help="Driver style or 'sample' (25/55/20%% mix).")
     tr.add_argument("--traffic", default=None, choices=sorted(TRAFFIC_PROFILES), help="Traffic override (default: auto from time of day).")
     tr.add_argument("--weather", default="climatology", choices=WEATHER_CHOICES, help="Ambient temperature source.")
     tr.add_argument("--condition", default="dry", choices=CONDITION_CHOICES, help="Road-surface weather/friction condition (dry, rain, heavy_rain, snow, ice, auto).")
@@ -463,7 +487,7 @@ def _build_parser() -> argparse.ArgumentParser:
     rt.add_argument("--map", dest="make_map", action="store_true", help="Also generate offline map_view.html.")
     _add_vehicle_args(rt, default_vtype=None)
 
-    fl = sub.add_parser("fleet", help="Generate a multi-driver synthetic customer fleet (25/55/20% behavior mix).")
+    fl = sub.add_parser("fleet", help="Generate a multi-driver synthetic customer fleet (25/55/20%% behavior mix).")
     fl.add_argument("--region", default="metro_detroit_north", help="Region name.")
     fl.add_argument("--drivers", type=int, default=10, help="Number of drivers to generate.")
     fl.add_argument("--days", type=int, default=7, help="Number of days per driver.")
@@ -489,7 +513,7 @@ def _build_parser() -> argparse.ArgumentParser:
     gen.add_argument("--weather", default=None, choices=WEATHER_CHOICES, help="Ambient temp mode (default: date-driven climatology).")
     gen.add_argument("--condition", default="dry", choices=CONDITION_CHOICES, help="Road-surface weather/friction condition.")
     gen.add_argument("--season", default=None, choices=sorted(SEASON_PRESETS), help="Optional fixed season preset override.")
-    gen.add_argument("--style", default=None, choices=STYLE_CHOICES, help="Override style or 'sample' from 25/55/20% fleet mix.")
+    gen.add_argument("--style", default=None, choices=STYLE_CHOICES, help="Override style or 'sample' from 25/55/20%% fleet mix.")
     gen.add_argument("--dt", type=float, default=0.05, help="Output sample step in seconds (default 0.05 = 50 ms).")
     gen.add_argument("--grade-unit", default="percent", choices=["percent", "fraction"], help="Grade unit in exported files.")
     gen.add_argument("--seed", type=int, default=83, help="Deterministic RNG seed.")
@@ -630,6 +654,7 @@ def _dispatch(args: argparse.Namespace) -> int:
                 f"Generated multi-stop trip ({' -> '.join(generated.manifest.ground_truth['waypoints'])}) via {provider.provider_name} | "
                 f"{len(trips)} legs ({sum(t.distance_km for t in trips):.1f} km) + {len(soaks)} stops"
             )
+            _warn_stopped_on_empty(generated.manifest.events)
             print(f"Manifest written to {manifest_path}")
             if args.make_map:
                 map_prov = provider if isinstance(provider, OSMnxRouteProvider) else None
@@ -691,6 +716,7 @@ def _dispatch(args: argparse.Namespace) -> int:
                 "weather_condition": cycle.metadata["weather_condition"],
                 "road_friction_mu": cycle.metadata["road_friction_mu"],
                 "cold_soak_active": cycle.metadata["cold_soak_active"],
+                **_depletion_ground_truth(cycle),
             },
         )
         manifest = ScheduleManifest(
@@ -732,6 +758,7 @@ def _dispatch(args: argparse.Namespace) -> int:
             f"max {metrics['max_speed_kph']:.1f} kph | stops {int(metrics['stop_count'])} | "
             f"T={metrics['amb_temp_mean_c']:.1f} C{range_str}"
         )
+        _warn_stopped_on_empty(generated.manifest.events)
         print(f"Manifest written to {manifest_path}")
         if args.make_map:
             map_prov = provider if isinstance(provider, OSMnxRouteProvider) else None
@@ -787,6 +814,8 @@ def _dispatch(args: argparse.Namespace) -> int:
             f"{sm['total_trips']} trips ({sm['total_distance_km']:.1f} km) | "
             f"charge stops={sm['total_charge_stops']} refuel stops={sm['total_refuel_stops']}"
         )
+        for did, sched in fleet.schedules.items():
+            _warn_stopped_on_empty(sched.manifest.events, label=f"{did} ")
         print(f"Fleet manifest written to {fm_path}")
         return 0
 
@@ -877,6 +906,7 @@ def _dispatch(args: argparse.Namespace) -> int:
                 + (f" | {s.charger_kw:.0f} kW" if s.plugged_in else "")
                 + (f" | source={sgt['station_source']}" if "station_source" in sgt else "")
             )
+        _warn_stopped_on_empty(generated.manifest.events)
         print(f"Manifest written to {manifest_path}")
         if args.make_map:
             map_prov = provider if isinstance(provider, OSMnxRouteProvider) else None
@@ -923,6 +953,7 @@ def _dispatch(args: argparse.Namespace) -> int:
         plug_soaks = [s for s in soaks if s.plugged_in]
         total_km = sum(t.distance_km for t in trips)
         print(f"Generated {len(trips)} trips ({total_km:.1f} km total) and {len(soaks)} soaks ({len(plug_soaks)} plugged in)")
+        _warn_stopped_on_empty(generated.manifest.events)
         print(f"Manifest written to {manifest_path}")
         return 0
 
@@ -1007,6 +1038,10 @@ def main(argv: list[str] | None = None) -> int:
     except (ValueError, KeyError, FileNotFoundError, json.JSONDecodeError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2
+    except RuntimeError as exc:
+        # Internal failure (e.g. a generated cycle failed its own validation): report it without a traceback.
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
 
 
 if __name__ == "__main__":

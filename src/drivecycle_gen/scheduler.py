@@ -361,6 +361,7 @@ def generate_schedule(
 
     events: list[TripEventRecord | SoakEventRecord] = []
     cycles: dict[str, DriveCycle] = {}
+    stranded_trip_ids: list[str] = []
 
     cur_time = start_date
     cur_loc_id = persona.home_id
@@ -508,6 +509,8 @@ def generate_schedule(
             end_time = depart_time + timedelta(seconds=cycle.duration_s)
             metrics = cycle.summary_metrics()
             cycles[trip_id] = cycle
+            if cycle.metadata.get("stopped_on_empty"):
+                stranded_trip_ids.append(trip_id)
 
             cur_ev_frac = float(cycle.metadata.get("end_ev_frac", cur_ev_frac))
             cur_fuel_frac = float(cycle.metadata.get("end_fuel_frac", cur_fuel_frac))
@@ -548,6 +551,7 @@ def generate_schedule(
                         "trip_fuel_gal": cycle.metadata.get("trip_fuel_gal", 0.0),
                         "trip_regen_kwh": cycle.metadata.get("trip_regen_kwh", 0.0),
                         "end_range_mi": cycle.metadata.get("end_range_mi", 0.0),
+                        **_depletion_ground_truth(cycle),
                     },
                 )
             )
@@ -805,6 +809,7 @@ def generate_schedule(
         ground_truth={
             "persona": persona.name,
             "persona_description": persona.description,
+            "stranded_trips": stranded_trip_ids,
             "home_id": persona.home_id,
             "work_id": persona.work_id,
             "weather": temp_model.effective_source,
@@ -1193,6 +1198,7 @@ def generate_road_trip(
 
     events: list[TripEventRecord | SoakEventRecord] = []
     cycles: dict[str, DriveCycle] = {}
+    stranded: dict[str, Any] | None = None
     cur_time = start_time
     event_idx = 0
     leg_idx = 0
@@ -1355,7 +1361,13 @@ def generate_road_trip(
                 last_elev_m = float(cycle.elevation_m[-1])
             daily_drive_s += cycle.duration_s
             miles_since_refuel += metrics["distance_km"] * 1000.0 * M_TO_MI
-            visited_waypoint_ids.append(stop_spec.point.id)
+            depletion_gt = _depletion_ground_truth(cycle)
+            if depletion_gt:
+                # Out of battery/fuel before the next stop: the vehicle is stranded on the shoulder, so the
+                # road trip ends here rather than resuming from a waypoint it never reached.
+                stranded = {"trip_id": trip_id, "intended_destination_id": sub_pts[-1].id, **depletion_gt}
+            else:
+                visited_waypoint_ids.append(stop_spec.point.id)
 
             events.append(
                 TripEventRecord(
@@ -1394,12 +1406,15 @@ def generate_road_trip(
                         "trip_fuel_gal": cycle.metadata.get("trip_fuel_gal", 0.0),
                         "trip_regen_kwh": cycle.metadata.get("trip_regen_kwh", 0.0),
                         "end_range_mi": cycle.metadata.get("end_range_mi", 0.0),
+                        **depletion_gt,
                     },
                 )
             )
             event_idx += 1
             cur_time = end_time
 
+            if stranded is not None:
+                break
             if is_trip_end:
                 continue
 
@@ -1571,6 +1586,9 @@ def generate_road_trip(
             event_idx += 1
             cur_time = soak_end
 
+        if stranded is not None:
+            break
+
     total_days = max(1, (cur_time.date() - start_time.date()).days + 1)
     manifest = ScheduleManifest(
         region=region.name,
@@ -1582,6 +1600,8 @@ def generate_road_trip(
         events=events,
         ground_truth={
             "mode": "road_trip",
+            "completed": stranded is None,
+            "stranded": stranded,
             "waypoints": visited_waypoint_ids,
             "snapped_stations": [st.model_dump() for st in station_by_wp_id.values()],
             "route_provider": route_provider.provider_name,
@@ -1596,6 +1616,24 @@ def generate_road_trip(
         },
     )
     return GeneratedSchedule(manifest=manifest, cycles=cycles)
+
+
+def _depletion_ground_truth(cycle: DriveCycle) -> dict[str, Any]:
+    """Describe a trip that ran out of battery/fuel before its destination (empty dict when it arrived)."""
+    if not cycle.metadata.get("stopped_on_empty"):
+        return {}
+    info: dict[str, Any] = {
+        "stopped_on_empty": True,
+        "reached_destination": False,
+        "planned_route_km": round(float(cycle.metadata.get("route_distance_m", 0.0)) / 1000.0, 3),
+        "driven_km": round(cycle.distance_m / 1000.0, 3),
+        "energy_shortfall_kwh": cycle.metadata.get("energy_shortfall_kwh", 0.0),
+        "fuel_shortfall_gal": cycle.metadata.get("fuel_shortfall_gal", 0.0),
+    }
+    if cycle.lat is not None and cycle.lon is not None and len(cycle.lat):
+        info["stopped_lat"] = round(float(cycle.lat[-1]), 6)
+        info["stopped_lon"] = round(float(cycle.lon[-1]), 6)
+    return info
 
 
 def _compatible_personas_for_region(region: RegionSpec) -> list[str]:
@@ -1974,8 +2012,6 @@ def generate_fleet(
                         )
             ran_parallel = True
         except BaseException as exc:
-            from drivecycle_gen.progress import SimulationCancelled
-
             if isinstance(exc, (SimulationCancelled, KeyboardInterrupt)):
                 cancelled = True
                 raise

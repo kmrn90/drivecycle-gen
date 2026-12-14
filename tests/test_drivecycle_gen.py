@@ -3150,3 +3150,180 @@ def test_physics_weather_continuity_global_climatology_prefetch_and_validate(tmp
         with pytest.raises(ValueError):
             bad_dt.resample(invalid_dt)
 
+
+
+def test_regression_fleet_survives_failed_preroute(tmp_path: Path) -> None:
+    """One transient routing failure during fleet pre-routing must not abort the fleet (no UnboundLocalError)."""
+    provider = OSMnxRouteProvider(graph=_build_synthetic_detroit_graph(), cache_dir=tmp_path / "cache")
+    real_route = provider.route
+    calls = {"n": 0}
+
+    def _flaky_route(*args, **kwargs):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise ConnectionError("transient routing outage")
+        return real_route(*args, **kwargs)
+
+    provider.route = _flaky_route  # type: ignore[method-assign]
+    fleet = generate_fleet(
+        METRO_DETROIT_NORTH,
+        provider,
+        n_drivers=2,
+        days=1,
+        personas=["nightly_commuter"],
+        dt_s=0.5,
+        seed=5,
+        workers=1,
+        cache_dir=str(tmp_path / "cache"),
+    )
+    assert calls["n"] > 1
+    assert len(fleet.schedules) == 2
+    assert fleet.fleet_manifest["summary"]["total_trips"] >= 2
+
+
+def test_regression_cli_help_renders_for_every_subcommand(capsys) -> None:
+    """Help text must format without errors (argparse %-interpolates help strings)."""
+    import pytest
+    from drivecycle_gen import cli
+
+    for argv in (["--help"], *[[cmd, "--help"] for cmd in ("trip", "road-trip", "fleet", "generate", "inspect", "map-view", "ui")]):
+        with pytest.raises(SystemExit) as exc:
+            cli.main(argv)
+        assert exc.value.code == 0, argv
+        assert "usage:" in capsys.readouterr().out
+
+
+def test_regression_stop_on_empty_is_smooth_flagged_and_ends_road_trip(tmp_path: Path, monkeypatch, capsys) -> None:
+    """Running dry mid-acceleration must not trip the jerk check; road trips end at the stranded leg with a warning."""
+    import json
+    from drivecycle_gen import cli
+    from drivecycle_gen.vehicle import build_vehicle_spec
+
+    # 1. Depletion while pulling away hard (nearly empty pack at departure) still validates at every output rate
+    rt = Route(
+        origin_id="a", destination_id="b", region="test", provider="synthetic",
+        total_distance_m=30_000.0, estimated_duration_s=1200.0,
+        segments=[RouteSegment(length_m=30_000.0, speed_limit_mps=31.3, highway_type="motorway", start_lat=42.5, start_lon=-83.0, end_lat=42.5, end_lon=-83.36)],
+    )
+    veh = build_vehicle_spec("midsize_suv", "bev", ev_range_mi=100.0)
+    for dt in (0.05, 0.2, 1.0):
+        for frac in (0.0005, 0.002, 0.01):
+            for style in ("moderate", "aggressive"):
+                cyc = synthesize_drive_cycle(
+                    rt, "dry", datetime(2026, 7, 10, 12, 0), style=style, traffic="free_flow",
+                    vehicle=veh, init_ev_frac=frac, dt_out_s=dt, rng=np.random.default_rng(3),
+                )
+                assert cyc.metadata["stopped_on_empty"] is True
+                assert cyc.validate() == [], (dt, frac, style, cyc.validate())
+                assert cyc.vel_mps[-1] == 0.0
+                assert cyc.distance_m < 30_000.0
+                # Position keeps advancing along the route while the vehicle coasts to a halt
+                assert cyc.lon is not None and cyc.lon[-1] <= cyc.lon[0]
+
+    # 2. Road trip: a 100-mile BEV that cannot charge strands on leg 1; the trip ends there instead of teleporting on
+    G_long = nx.MultiDiGraph()
+    n_nodes = 9
+    for i in range(n_nodes):
+        G_long.add_node(i, y=41.5, x=-83.0 - i * 0.66, highway="")
+    for i in range(n_nodes - 1):
+        G_long.add_edge(i, i + 1, length=55_000.0, highway="motorway", maxspeed="70 mph", name="I-80")
+    prov = OSMnxRouteProvider(graph=G_long, cache_dir=tmp_path / "cache")
+    monkeypatch.setattr(cli, "_build_route_provider", lambda **kwargs: prov)
+    out_dir = tmp_path / "rt_dry"
+    rc = cli.main([
+        "road-trip",
+        "--region", "great_lakes_corridor",
+        "--from", "41.5,-83.0",
+        "--to", f"41.5,{-83.0 - (n_nodes - 1) * 0.66:.3f}",
+        "--stops", f"41.5,{-83.0 - 5 * 0.66:.3f}:10m:park",
+        "--vehicle-type", "bev",
+        "--ev-range-mi", "100",
+        "--no-auto-stops",
+        "--no-plug",
+        "--no-overpass",
+        "--dt", "0.5",
+        "--formats", "csv",
+        "--out", str(out_dir),
+        "--cache-dir", str(tmp_path / "cache"),
+    ])
+    captured = capsys.readouterr()
+    assert rc == 0
+    assert "ran out of energy" in captured.err
+    manifest = json.loads((out_dir / "schedule.json").read_text())
+    gt = manifest["ground_truth"]
+    assert gt["completed"] is False
+    assert gt["stranded"]["trip_id"] == "rt_leg01"
+    assert gt["stranded"]["driven_km"] < gt["stranded"]["planned_route_km"]
+    assert len(gt["waypoints"]) == 1  # only the origin was reached
+    assert [e["event_type"] for e in manifest["events"]] == ["trip"]
+    leg_gt = manifest["events"][0]["ground_truth"]
+    assert leg_gt["stopped_on_empty"] is True and leg_gt["reached_destination"] is False
+
+    # 3. The same trip with charging allowed completes and is marked as such
+    out_ok = tmp_path / "rt_ok"
+    rc_ok = cli.main([
+        "road-trip",
+        "--region", "great_lakes_corridor",
+        "--from", "41.5,-83.0",
+        "--to", f"41.5,{-83.0 - (n_nodes - 1) * 0.66:.3f}",
+        "--no-overpass",
+        "--dt", "0.5",
+        "--formats", "csv",
+        "--out", str(out_ok),
+        "--cache-dir", str(tmp_path / "cache"),
+    ])
+    assert rc_ok == 0
+    assert "ran out of energy" not in capsys.readouterr().err
+    gt_ok = json.loads((out_ok / "schedule.json").read_text())["ground_truth"]
+    assert gt_ok["completed"] is True and gt_ok["stranded"] is None
+
+
+def test_regression_nasa_outage_backs_off_instead_of_retrying_every_lookup(tmp_path: Path, monkeypatch) -> None:
+    """During an outage a NASA POWER provider asks once, then waits out a cooldown before asking again."""
+    import requests
+    import drivecycle_gen.weather as weather
+    from drivecycle_gen.weather import _NASA_MEM_CACHE, NasaPowerWeatherProvider
+
+    _NASA_MEM_CACHE.clear()
+    calls = {"n": 0}
+
+    def _fail_get(*args, **kwargs):
+        calls["n"] += 1
+        raise requests.exceptions.ConnectionError("offline")
+
+    monkeypatch.setattr(requests, "get", _fail_get)
+    prov = NasaPowerWeatherProvider(lat=42.5, lon=-83.1, cache_dir=tmp_path / "cache")
+    t0 = datetime(2024, 4, 6, 8, 0)
+    temps = [prov.temperature_at(t0.replace(minute=m), elevation_m=200.0) for m in range(60)]
+    assert calls["n"] == 1
+    assert prov.used_fallback is True
+    assert all(-40.0 < t < 50.0 for t in temps)
+
+    # Once the cooldown has passed the same provider asks again (failures are not cached forever)
+    monkeypatch.setattr(weather.time, "monotonic", lambda: 1e12)
+    prov.temperature_at(t0, elevation_m=200.0)
+    assert calls["n"] == 2
+    _NASA_MEM_CACHE.clear()
+
+
+def test_regression_trip_time_budget_is_independent_of_time_step() -> None:
+    """The stuck-trip guard is a simulated-time budget, so fine output rates do not truncate long legs."""
+    from drivecycle_gen.kinematics import _sim_time_budget_s
+
+    # A 1,000 km leg needs ~8.5 h at highway speed; the budget must comfortably exceed that at any dt
+    assert _sim_time_budget_s(1_000_000.0, 0.0) > 24 * 3600.0
+    # Short routes may still crawl at ~0.2 m/s through a severe jam
+    assert _sim_time_budget_s(8_000.0, 0.0) >= 8_000.0 / 0.20
+    assert _sim_time_budget_s(500.0, 0.0) == 12_000.0
+
+    # 420 km motorway leg at 20 Hz (previously capped at 300,000 steps regardless of route length)
+    rt = Route(
+        origin_id="a", destination_id="b", region="test", provider="synthetic",
+        total_distance_m=420_000.0, estimated_duration_s=14_000.0,
+        segments=[RouteSegment(length_m=420_000.0, speed_limit_mps=10.0, highway_type="motorway", start_lat=42.5, start_lon=-83.0, end_lat=42.5, end_lon=-88.0)],
+    )
+    cyc = synthesize_drive_cycle(rt, "long", datetime(2026, 7, 10, 3, 0), style="calm", traffic="free_flow", dt_out_s=0.1, rng=np.random.default_rng(1))
+    assert cyc.metadata["truncated"] is False
+    assert cyc.validate() == []
+    assert abs(cyc.distance_m - 420_000.0) < 50.0
+    assert cyc.duration_s > 30_000.0  # longer than the old 300,000-step x 0.1 s cap

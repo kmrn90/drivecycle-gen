@@ -354,6 +354,17 @@ def _segment_freeflow_speed_mps(highway_type: str, speed_limit_mps: float, style
     return speed_limit_mps + style.local_offset_mps * low_scale
 
 
+def _sim_time_budget_s(total_len_m: float, planned_dwell_s: float) -> float:
+    """Upper bound on simulated trip time before a trip is declared stuck and flagged `truncated`.
+
+    Expressed in seconds of simulated time so it does not depend on the integration step: short routes may
+    crawl at ~0.2 m/s through a severe ice jam, while long corridors are bounded by a ~2 m/s sustained average
+    (a 1,000 km leg gets ~150 h) so a multi-hour highway leg is never cut short at fine output rates.
+    """
+    crawl_budget_s = min(total_len_m / 0.20, 40_000.0 + total_len_m / 2.0)
+    return max(12_000.0, crawl_budget_s + planned_dwell_s + 3600.0)
+
+
 def synthesize_drive_cycle(
     route: Route,
     trip_id: str,
@@ -825,8 +836,7 @@ def synthesize_drive_cycle(
         dt_sim = 0.20
     else:
         dt_sim = 0.25
-    # Generous step budget (down to ~0.2 m/s sustained crawl in severe ice jams) to avoid silent truncation
-    max_steps = int(min(300_000, max(12_000.0, total_len / 0.20 + sum(d for _, d, _ in stop_plan) + 3600.0) / dt_sim))
+    max_steps = int(math.ceil(_sim_time_budget_s(total_len, sum(d for _, d, _ in stop_plan)) / dt_sim))
 
     t_list: list[float] = []
     v_list: list[float] = []

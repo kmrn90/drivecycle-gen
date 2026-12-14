@@ -1024,13 +1024,26 @@ def stop_cycle_on_depletion(
     dt_s = float(cycle.dt_s)
     v_at_empty = float(cycle.vel_mps[idx])
 
-    # Build smooth coast-and-brake pull-over tail from v_at_empty -> 0.0 m/s + 2.0 s standstill
+    # Build a jerk-limited coast-and-brake pull-over tail from v_at_empty -> 0.0 m/s + 2.0 s standstill.
+    # Start from the acceleration the vehicle had when it ran dry (it may have been pulling away hard) and
+    # blend into a gentle shoulder decel, then ease the decel out as speed approaches zero, so the splice
+    # never produces an acceleration step.
+    dec_rate = 1.25  # Gentle shoulder pull-over decel (m/s^2)
+    jerk_in = 4.0  # Limit on how fast accel may change (m/s^3)
+    jerk_out = 2.0  # Ease-out rate as speed approaches zero (m/s^3)
     coast_v: list[float] = []
     v_cur = v_at_empty
-    dec_rate = 1.25  # Gentle shoulder pull-over decel (m/s^2)
-    while v_cur > 1e-4:
-        v_cur = max(0.0, v_cur - dec_rate * dt_s)
+    a_cur = float(np.clip(cycle.accel_mps2[idx], -3.0, 3.0))
+    max_tail_steps = int(600.0 / dt_s) + 1
+    while v_cur > 0.01 and len(coast_v) < max_tail_steps:
+        a_target = -min(dec_rate, math.sqrt(2.0 * jerk_out * v_cur))
+        a_cur += float(np.clip(a_target - a_cur, -jerk_in * dt_s, jerk_in * dt_s))
+        v_cur = v_cur + a_cur * dt_s
+        if v_cur <= 0.01:
+            v_cur = 0.0
         coast_v.append(v_cur)
+    if not coast_v or coast_v[-1] > 0.0:
+        coast_v.append(0.0)
     n_dwell = max(1, int(round(2.0 / dt_s)))
     coast_v.extend([0.0] * n_dwell)
     n_tail = len(coast_v)
@@ -1038,14 +1051,22 @@ def stop_cycle_on_depletion(
     t_prefix = cycle.time_s[: idx + 1]
     t_tail = t_prefix[-1] + np.arange(1, n_tail + 1, dtype=float) * dt_s
     t_new = np.concatenate([t_prefix, t_tail])
-    v_new = np.concatenate([cycle.vel_mps[: idx + 1], np.asarray(coast_v, dtype=float)])
+    tail_v = np.asarray(coast_v, dtype=float)
+    v_new = np.concatenate([cycle.vel_mps[: idx + 1], tail_v])
     a_new = np.gradient(v_new, dt_s) if len(v_new) > 1 else np.zeros_like(v_new)
+
+    # The vehicle keeps rolling along the planned route while it coasts down, so sample position-dependent
+    # channels (lat/lon, grade, elevation, speed limit, temperature) at the distance actually covered.
+    d_orig = np.concatenate([[0.0], np.cumsum(0.5 * (cycle.vel_mps[1:] + cycle.vel_mps[:-1]) * np.diff(cycle.time_s))])
+    tail_prev_v = np.concatenate([[v_at_empty], tail_v[:-1]])
+    d_tail = d_orig[idx] + np.cumsum(0.5 * (tail_prev_v + tail_v) * dt_s)
+    tail_src_idx = np.clip(idx + np.searchsorted(d_orig[idx:], d_tail, side="left"), idx, n_orig - 1)
 
     def _extend(arr: np.ndarray | None, tail_val: float | None = None) -> np.ndarray | None:
         if arr is None:
             return None
-        fill = float(arr[idx]) if tail_val is None else tail_val
-        return np.concatenate([arr[: idx + 1], np.full(n_tail, fill, dtype=float)])
+        tail = np.asarray(arr, dtype=float)[tail_src_idx] if tail_val is None else np.full(n_tail, tail_val, dtype=float)
+        return np.concatenate([arr[: idx + 1], tail])
 
     stopped = DriveCycle(
         trip_id=cycle.trip_id,

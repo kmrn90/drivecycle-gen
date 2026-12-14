@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import math
 import threading
+import time
 from abc import ABC, abstractmethod
 from concurrent.futures import ThreadPoolExecutor
 from datetime import date, datetime, timedelta
@@ -21,6 +22,9 @@ MAX_CLIMATOLOGY_TEMP_C = 48.0
 _EPOCH_2000 = datetime(2000, 1, 1, 0, 0, 0)
 
 _NASA_LOCK = threading.Lock()
+# After a failed NASA POWER request a provider waits this long before asking again. Failures are still never
+# cached permanently, but an outage no longer turns every temperature lookup into a fresh HTTP attempt.
+NASA_RETRY_COOLDOWN_S = 60.0
 _NASA_MEM_CACHE: dict[str, dict[str, dict[str, float]]] = {}
 
 
@@ -460,6 +464,9 @@ class NasaPowerWeatherProvider(TemperatureModel):
         self._used_fallback = False
         self._used_live_data = False
         self._fetch_failed = False
+        # Monotonic deadlines: per request key after any failure, and provider-wide after a connection failure
+        self._retry_after: dict[str, float] = {}
+        self._offline_until = 0.0
 
     @property
     def used_fallback(self) -> bool:
@@ -501,6 +508,12 @@ class NasaPowerWeatherProvider(TemperatureModel):
                 except Exception:
                     data = None
 
+        # Skip the remote request while this provider is cooling down after a recent failure
+        now = time.monotonic()
+        if data is None and (now < self._offline_until or now < self._retry_after.get(cache_key, 0.0)):
+            self._fetch_failed = True
+            return
+
         # Perform remote HTTP request outside _NASA_LOCK so CorridorWeatherModel prefetches stations in parallel
         if data is None:
             url = "https://power.larc.nasa.gov/api/temporal/hourly/point"
@@ -534,6 +547,8 @@ class NasaPowerWeatherProvider(TemperatureModel):
                     "WS10M": {k: max(0.0, float(v)) for k, v in ws_raw.items() if v is not None and float(v) > -900.0},
                     "WD10M": {k: float(v) % 360.0 for k, v in wd_raw.items() if v is not None and float(v) > -900.0},
                 }
+                if not data["T2M"]:
+                    self._retry_after[cache_key] = time.monotonic() + NASA_RETRY_COOLDOWN_S
                 if data["T2M"]:
                     with _NASA_LOCK:
                         try:
@@ -541,8 +556,12 @@ class NasaPowerWeatherProvider(TemperatureModel):
                         except Exception:
                             pass
                         _NASA_MEM_CACHE[cache_key] = data
-            except Exception:
-                # Do not permanently poison _NASA_MEM_CACHE on transient network failures
+            except Exception as exc:
+                # Do not permanently poison _NASA_MEM_CACHE on transient network failures; back off instead
+                retry_at = time.monotonic() + NASA_RETRY_COOLDOWN_S
+                self._retry_after[cache_key] = retry_at
+                if isinstance(exc, (requests.exceptions.ConnectionError, requests.exceptions.Timeout)):
+                    self._offline_until = retry_at
                 data = {"T2M": {}, "PRECTOTCORR": {}, "ALLSKY_SFC_SW_DWN": {}, "WS10M": {}, "WD10M": {}}
 
         if data.get("ELEV_M") is not None:
