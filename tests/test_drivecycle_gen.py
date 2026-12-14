@@ -1760,11 +1760,18 @@ def test_towing_weight_and_kw_aux_bounds() -> None:
     assert trailer_lbs_to_load_factor(12000.0, 5500.0) == round(1.0 + 12000.0 / 5500.0, 3)
     assert trailer_lbs_to_load_factor(12000.0, 4750.0) <= 3.6
 
-    # Setting aux scales to 0.0 (0 kW) or up to 12 kW cold / 10 kW hot on any powertrain (even ICE) must validate cleanly
+    # Powertrain-specific minimum accessory power floors: 0.7 kW for HEV/PHEV, 0.3 kW for ICE/BEV
     vspec_zero = build_vehicle_spec(segment="midsize_suv", vehicle_type="bev", aux_cold_scale=0.0, aux_hot_scale=0.0)
     assert vspec_zero.aux_cold_scale == 0.0 and vspec_zero.aux_hot_scale == 0.0
-    aux_zero = hvac_aux_power_kw(np.array([-20.0, 40.0]), vehicle_type="bev", cold_scale=0.0, hot_scale=0.0)
-    assert np.allclose(aux_zero, 0.35)
+    assert np.allclose(hvac_aux_power_kw(np.array([-20.0, 20.0, 40.0]), vehicle_type="bev", cold_scale=0.0, hot_scale=0.0), 0.30)
+    assert np.allclose(hvac_aux_power_kw(np.array([-20.0, 20.0, 40.0]), vehicle_type="ice", cold_scale=0.0, hot_scale=0.0), 0.30)
+    assert np.allclose(hvac_aux_power_kw(np.array([-20.0, 20.0, 40.0]), vehicle_type="hybrid", cold_scale=0.0, hot_scale=0.0), 0.70)
+    assert np.allclose(hvac_aux_power_kw(np.array([-20.0, 20.0, 40.0]), vehicle_type="phev", cold_scale=0.0, hot_scale=0.0), 0.70)
+    # Mild 20 C ambient also respects exact minimum cap
+    assert float(hvac_aux_power_kw(np.array([20.0]), vehicle_type="hybrid")[0]) == 0.70
+    assert float(hvac_aux_power_kw(np.array([20.0]), vehicle_type="phev")[0]) == 0.70
+    assert float(hvac_aux_power_kw(np.array([20.0]), vehicle_type="bev")[0]) == 0.30
+    assert float(hvac_aux_power_kw(np.array([20.0]), vehicle_type="ice")[0]) == 0.30
 
     vspec_max = build_vehicle_spec(segment="midsize_suv", vehicle_type="ice", aux_cold_scale=30.0, aux_hot_scale=12.0)
     assert vspec_max.aux_cold_scale == 30.0 and vspec_max.aux_hot_scale == 12.0
@@ -1970,3 +1977,47 @@ def test_sae_j2807_towing_road_load_wind_aero_and_corridor_climate() -> None:
     short_m = get_corridor_temperature_model([(42.33, -83.05), (42.45, -83.14)], mode="climatology")
     assert isinstance(long_m, CorridorWeatherModel) and len(long_m.stations) >= 3
     assert not isinstance(short_m, CorridorWeatherModel)
+
+
+def test_multicore_fleet_spawn_determinism() -> None:
+    """Verify multi-core spawn ProcessPoolExecutor produces bit-for-bit identical fleet output to 1-core sequential."""
+    from drivecycle_gen.vehicle import build_vehicle_spec
+
+    G = _build_synthetic_detroit_graph()
+    provider = OSMnxRouteProvider(graph=G)
+    veh = build_vehicle_spec(segment="midsize_suv", vehicle_type="bev")
+
+    f1 = generate_fleet(
+        METRO_DETROIT_NORTH,
+        provider,
+        n_drivers=6,
+        days=3,
+        vehicle=veh,
+        weather="detroit_winter",
+        weather_condition="dry",
+        dt_s=0.5,
+        seed=83,
+        workers=1,
+    )
+    f4 = generate_fleet(
+        METRO_DETROIT_NORTH,
+        provider,
+        n_drivers=6,
+        days=3,
+        vehicle=veh,
+        weather="detroit_winter",
+        weather_condition="dry",
+        dt_s=0.5,
+        seed=83,
+        workers=4,
+    )
+    assert f1.fleet_manifest["workers_used"] == 1
+    assert f4.fleet_manifest["workers_used"] == 4
+    assert f1.fleet_manifest["summary"] == f4.fleet_manifest["summary"]
+    assert f1.fleet_manifest["drivers"] == f4.fleet_manifest["drivers"]
+    for did in f1.schedules:
+        assert list(f1.schedules[did].cycles.keys()) == list(f4.schedules[did].cycles.keys())
+        for tid, cyc1 in f1.schedules[did].cycles.items():
+            cyc4 = f4.schedules[did].cycles[tid]
+            assert np.allclose(cyc1.vel_mps, cyc4.vel_mps)
+            assert np.allclose(cyc1.aux_power_kw, cyc4.aux_power_kw)

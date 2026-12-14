@@ -251,6 +251,31 @@ class RouteProvider(ABC):
         )
 
 
+class CachedRouteProvider(RouteProvider):
+    """Lightweight, pickleable RouteProvider backed by pre-routed (origin_id, dest_id) pairs.
+
+    Used by multi-core fleet simulation so worker processes never serialize large OSMnx graphs
+    or duplicate OSRM network requests.
+    """
+
+    def __init__(self, routes: dict[tuple[str, str], Route], provider_name: str = "cached") -> None:
+        self.routes = routes
+        self.provider_name = provider_name
+
+    def route(
+        self,
+        origin: GeoPoint,
+        destination: GeoPoint,
+        region: RegionSpec,
+        weight: str = "travel_time",
+        rng: np.random.Generator | None = None,
+    ) -> Route:
+        rt = self.routes.get((origin.id, destination.id))
+        if rt is None:
+            raise KeyError(f"Route ({origin.id!r} -> {destination.id!r}) not found in precomputed fleet cache")
+        return rt
+
+
 class OSMnxRouteProvider(RouteProvider):
     """Local OpenStreetMap routing backed by cached OSMnx GraphML files.
 

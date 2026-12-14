@@ -310,6 +310,7 @@ def _build_parser() -> argparse.ArgumentParser:
     fl.add_argument("--dt", type=float, default=0.05, help="Output sample step in seconds.")
     fl.add_argument("--grade-unit", default="percent", choices=["percent", "fraction"], help="Grade unit.")
     fl.add_argument("--seed", type=int, default=83, help="Deterministic RNG seed.")
+    fl.add_argument("--workers", type=int, default=None, help="CPU worker processes (default: auto multi-core).")
     fl.add_argument("--start-date", default="2026-04-06", help="Start date YYYY-MM-DD.")
     fl.add_argument("--formats", default="npz", help="Comma-separated export formats (default: npz).")
     fl.add_argument("--cache-dir", default="cache", help="Local cache directory.")
@@ -595,6 +596,7 @@ def main(argv: list[str] | None = None) -> int:
             grade_unit=args.grade_unit,
             seed=args.seed,
             cache_dir=args.cache_dir,
+            workers=args.workers,
         )
         out_root = Path(args.out)
         out_root.mkdir(parents=True, exist_ok=True)
@@ -797,4 +799,7 @@ def main(argv: list[str] | None = None) -> int:
 
 
 if __name__ == "__main__":
+    import multiprocessing
+
+    multiprocessing.freeze_support()
     raise SystemExit(main())

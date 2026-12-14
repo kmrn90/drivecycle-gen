@@ -1061,12 +1061,12 @@
                 <input id="coldRlRange" type="range" min="0" max="15" step="1" value="10" />
               </div>
               <div class="field">
-                <label>Cold Acc Peak Load <span id="auxColdVal" style="color:var(--accent)">Auto (7.0 kW)</span></label>
-                <input id="auxColdRange" type="range" min="0" max="12" step="0.2" value="7.0" />
+                <label>Cold Acc Peak Load <span id="auxColdVal" style="color:var(--accent)">Auto (7.2 kW)</span></label>
+                <input id="auxColdRange" type="range" min="0.3" max="12" step="0.1" value="7.2" />
               </div>
               <div class="field">
                 <label>Hot Acc Peak Load <span id="auxHotVal" style="color:var(--accent)">Auto (4.2 kW)</span></label>
-                <input id="auxHotRange" type="range" min="0" max="10" step="0.2" value="4.2" />
+                <input id="auxHotRange" type="range" min="0.3" max="10" step="0.1" value="4.2" />
               </div>
             </div>
           </div>
@@ -2916,7 +2916,8 @@ const SEGMENT_DEFAULT_ETW_LBS = {
   compact_suv: 3875, midsize_suv: 4750, three_row_suv: 5000,
   minivan: 5125, large_suv: 6000, light_duty_truck: 5500,
 };
-const DEFAULT_AUX_COLD_PEAK_KW = { bev: 7.0, phev: 5.8, hybrid: 3.2, ice: 0.8 };
+const MIN_AUX_POWER_KW = { bev: 0.3, ice: 0.3, hybrid: 0.7, phev: 0.7 };
+const DEFAULT_AUX_COLD_PEAK_KW = { bev: 7.2, phev: 5.8, hybrid: 3.2, ice: 0.8 };
 const DEFAULT_AUX_HOT_PEAK_KW = { bev: 4.2, phev: 4.2, hybrid: 3.8, ice: 3.4 };
 let auxColdCustom = false;
 let auxHotCustom = false;
@@ -2985,9 +2986,14 @@ function updateLoadLabel() {
   }
 }
 
+function getMinAuxPowerKw() {
+  const vt = ($('vehTypeSel') && $('vehTypeSel').value) || 'bev';
+  return MIN_AUX_POWER_KW[vt] ?? 0.3;
+}
+
 function getDefaultAuxColdPeakKw() {
   const vt = ($('vehTypeSel') && $('vehTypeSel').value) || 'bev';
-  return DEFAULT_AUX_COLD_PEAK_KW[vt] ?? 7.0;
+  return DEFAULT_AUX_COLD_PEAK_KW[vt] ?? 7.2;
 }
 
 function getDefaultAuxHotPeakKw() {
@@ -2997,8 +3003,17 @@ function getDefaultAuxHotPeakKw() {
 
 function syncDefaultAuxSlidersForPowertrain(forceReset = false) {
   if (forceReset) { auxColdCustom = false; auxHotCustom = false; }
-  if (!auxColdCustom && $('auxColdRange')) $('auxColdRange').value = String(getDefaultAuxColdPeakKw().toFixed(1));
-  if (!auxHotCustom && $('auxHotRange')) $('auxHotRange').value = String(getDefaultAuxHotPeakKw().toFixed(1));
+  const minKw = getMinAuxPowerKw();
+  if ($('auxColdRange')) {
+    $('auxColdRange').min = String(minKw.toFixed(1));
+    if (!auxColdCustom) $('auxColdRange').value = String(getDefaultAuxColdPeakKw().toFixed(1));
+    else if (parseFloat($('auxColdRange').value) < minKw) $('auxColdRange').value = String(minKw.toFixed(1));
+  }
+  if ($('auxHotRange')) {
+    $('auxHotRange').min = String(minKw.toFixed(1));
+    if (!auxHotCustom) $('auxHotRange').value = String(getDefaultAuxHotPeakKw().toFixed(1));
+    else if (parseFloat($('auxHotRange').value) < minKw) $('auxHotRange').value = String(minKw.toFixed(1));
+  }
 }
 
 function buildCliCommand() {
@@ -3047,15 +3062,16 @@ const WEATHER_BASE_TEMP = {
 
 function getVehicleThermalSettings() {
   const rlPct = Math.max(0, Math.min(20, parseFloat(($('coldRlRange') && $('coldRlRange').value) || '10')));
+  const minKw = getMinAuxPowerKw();
   const defCold = getDefaultAuxColdPeakKw();
   const defHot = getDefaultAuxHotPeakKw();
-  const coldKw = Math.max(0, parseFloat(($('auxColdRange') && $('auxColdRange').value) || String(defCold)));
-  const hotKw = Math.max(0, parseFloat(($('auxHotRange') && $('auxHotRange').value) || String(defHot)));
+  const coldKw = Math.max(minKw, parseFloat(($('auxColdRange') && $('auxColdRange').value) || String(defCold)));
+  const hotKw = Math.max(minKw, parseFloat(($('auxHotRange') && $('auxHotRange').value) || String(defHot)));
   const coldScale = auxColdCustom
-    ? Math.max(0, Math.min(40, (coldKw - 0.35) / Math.max(0.15, defCold - 0.35)))
+    ? Math.max(0, Math.min(40, (coldKw - minKw) / Math.max(0.15, defCold - minKw)))
     : 1.0;
   const hotScale = auxHotCustom
-    ? Math.max(0, Math.min(15, (hotKw - 0.35) / Math.max(0.15, defHot - 0.35)))
+    ? Math.max(0, Math.min(15, (hotKw - minKw) / Math.max(0.15, defHot - minKw)))
     : 1.0;
   return {
     cold_idle_warmup_enabled: $('coldIdleCheck') ? $('coldIdleCheck').checked : true,
@@ -3093,15 +3109,15 @@ function clientHvacAuxPowerKw(tempC, vtype = 'bev', elapsedS = 300, soakColdFrac
   const tEff = Math.max(-30.0, Number(tempC) || 20.0);
   const el = Math.max(0.0, Number(elapsedS) || 0.0);
   const soakF = Math.max(0.0, Math.min(1.0, soakColdFrac));
-  const baseKw = 0.35;
+  const baseKw = MIN_AUX_POWER_KW[vtype] ?? 0.3;
 
   const coldSev = Math.max(0.0, Math.min(1.0, (12.0 - tEff) / 42.0));
   const coldRamp = Math.max(0.0, Math.min(1.0, (12.0 - tEff) / 7.0));
   let peakC, steadyC, tauC;
-  if (vtype === 'bev') { peakC = 2.65 + 4.00 * coldSev; steadyC = 0.75 + 1.15 * coldSev; tauC = 270; }
-  else if (vtype === 'phev') { peakC = 2.15 + 3.30 * coldSev; steadyC = 0.60 + 0.95 * coldSev; tauC = 240; }
-  else if (vtype === 'hybrid') { peakC = 1.05 + 1.80 * coldSev; steadyC = 0.25 + 0.55 * coldSev; tauC = 180; }
-  else { peakC = 0.10 + 0.30 * coldSev; steadyC = 0.05 + 0.20 * coldSev; tauC = 120; }
+  if (vtype === 'bev') { peakC = 2.90 + 4.00 * coldSev; steadyC = 1.05 + 1.25 * coldSev; tauC = 270; }
+  else if (vtype === 'phev') { peakC = 2.00 + 3.10 * coldSev; steadyC = 0.45 + 0.90 * coldSev; tauC = 240; }
+  else if (vtype === 'hybrid') { peakC = 0.90 + 1.60 * coldSev; steadyC = 0.20 + 0.50 * coldSev; tauC = 180; }
+  else { peakC = 0.15 + 0.30 * coldSev; steadyC = 0.05 + 0.20 * coldSev; tauC = 120; }
   const heatKw = coldRamp * (steadyC + (peakC - steadyC) * Math.exp(-el / tauC) * soakF) * Math.max(0, coldScale);
 
   const modHot = Math.max(0.0, Math.min(1.0, (tEff - 24.0) / 11.0));
@@ -3113,7 +3129,7 @@ function clientHvacAuxPowerKw(tempC, vtype = 'bev', elapsedS = 300, soakColdFrac
   const towFan = 0.85 * Math.min(1.0, Math.max(0, gradeLoad - 1.0)) * Math.max(0, Math.min(1, (tEff - 26) / 12));
   const ptHot = (vtype === 'bev' || vtype === 'phev') ? 1.0 : (vtype === 'hybrid' ? 0.90 : 0.80);
   const acKw = (steadyH + Math.max(0, peakH - steadyH) * Math.exp(-el / tauH) * soakF + towFan) * ptHot * Math.max(0, hotScale);
-  return Math.round((baseKw + heatKw + acKw) * 100) / 100;
+  return Math.round(Math.max(baseKw, baseKw + heatKw + acKw) * 100) / 100;
 }
 
 function _towGradeTrimKph(gPct, elevM, ambC, loadFactor) {

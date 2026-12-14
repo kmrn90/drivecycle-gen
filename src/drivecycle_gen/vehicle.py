@@ -21,10 +21,17 @@ MPS_TO_MPH = 2.23693629
 M_TO_MI = 1.0 / 1609.344
 GASOLINE_KWH_PER_GAL = 33.7
 
-BASE_AUX_KW = 0.35
-# Nominal peak total HVAC + 12V accessory draw (kW) at extreme cold (-30 C) and extreme heat (+40 C)
+BASE_AUX_KW = 0.30
+# Minimum baseline accessory power floor (kW) per powertrain
+MIN_AUX_POWER_KW: dict[VehicleType, float] = {
+    "bev": 0.30,
+    "ice": 0.30,
+    "hybrid": 0.70,
+    "phev": 0.70,
+}
+# Nominal peak total HVAC + accessory draw (kW) at extreme cold (-30 C) and extreme heat (+40 C)
 DEFAULT_AUX_COLD_PEAK_KW: dict[VehicleType, float] = {
-    "bev": 7.0,
+    "bev": 7.2,
     "phev": 5.8,
     "hybrid": 3.2,
     "ice": 0.75,
@@ -448,28 +455,29 @@ def hvac_aux_power_kw(
     else:
         vtype = vehicle_type
 
-    base_kw = np.full_like(t_eff, 0.35, dtype=float)
+    min_kw = MIN_AUX_POWER_KW.get(vtype, BASE_AUX_KW)
+    base_kw = np.full_like(t_eff, min_kw, dtype=float)
     soak_f = float(np.clip(soak_cold_frac, 0.0, 1.0))
 
     # --- Cold cabin heating & battery/drivetrain thermal conditioning ---
-    # Strictly ordered: ice < hybrid < phev < bev
+    # Strictly ordered: ice < hybrid < phev < bev (both peak and steady-state)
     cold_sev = np.clip((12.0 - t_eff) / 42.0, 0.0, 1.0)
     cold_ramp = np.clip((12.0 - t_eff) / 7.0, 0.0, 1.0)
     if vtype == "bev":
-        peak_c = 2.65 + 4.00 * cold_sev    # ~3.8 kW @ 0 C, ~4.5 kW @ -7 C, ~7.0 kW total @ -30 C
-        steady_c = 0.75 + 1.15 * cold_sev  # ~1.4 kW total @ 0 C, ~2.25 kW total @ -30 C
+        peak_c = 2.90 + 4.00 * cold_sev    # ~4.3 kW @ 0 C, ~5.0 kW @ -7 C, ~7.2 kW total @ -30 C
+        steady_c = 1.05 + 1.25 * cold_sev  # ~1.7 kW total @ 0 C, ~2.6 kW total @ -30 C
         tau_c = 270.0
     elif vtype == "phev":
-        peak_c = 2.15 + 3.30 * cold_sev    # ~3.4 kW total @ 0 C, ~5.8 kW total @ -30 C
-        steady_c = 0.60 + 0.95 * cold_sev  # ~1.2 kW total @ 0 C, ~1.9 kW total @ -30 C
+        peak_c = 2.00 + 3.10 * cold_sev    # ~3.6 kW total @ 0 C, ~5.8 kW total @ -30 C
+        steady_c = 0.45 + 0.90 * cold_sev  # ~1.4 kW total @ 0 C, ~2.05 kW total @ -30 C
         tau_c = 240.0
     elif vtype == "hybrid":
-        peak_c = 1.05 + 1.80 * cold_sev    # ~1.9 kW total @ 0 C, ~3.2 kW total @ -30 C
-        steady_c = 0.25 + 0.55 * cold_sev  # ~0.75 kW total @ 0 C, ~1.15 kW total @ -30 C
+        peak_c = 0.90 + 1.60 * cold_sev    # ~2.05 kW total @ 0 C, ~3.2 kW total @ -30 C
+        steady_c = 0.20 + 0.50 * cold_sev  # ~1.04 kW total @ 0 C, ~1.40 kW total @ -30 C
         tau_c = 180.0
     else:  # conventional ice: waste heat warms cabin; minimal electrical blower/defrost load
-        peak_c = 0.10 + 0.30 * cold_sev    # ~0.55 kW total @ 0 C, ~0.75 kW total @ -30 C
-        steady_c = 0.05 + 0.20 * cold_sev  # ~0.46 kW total @ 0 C, ~0.60 kW total @ -30 C
+        peak_c = 0.15 + 0.30 * cold_sev    # ~0.54 kW total @ 0 C, ~0.75 kW total @ -30 C
+        steady_c = 0.05 + 0.20 * cold_sev  # ~0.41 kW total @ 0 C, ~0.55 kW total @ -30 C
         tau_c = 120.0
 
     decay_c = np.exp(-el_s / tau_c) * soak_f
@@ -491,7 +499,7 @@ def hvac_aux_power_kw(
     pt_hot_mult = 1.0 if vtype in ("bev", "phev") else (0.90 if vtype == "hybrid" else 0.80)
     ac_kw = (steady_h + np.maximum(0.0, peak_h - steady_h) * decay_h + tow_fan_kw) * pt_hot_mult * max(0.0, float(hot_scale))
 
-    return np.round(base_kw + heat_kw + ac_kw, 3)
+    return np.round(np.maximum(min_kw, base_kw + heat_kw + ac_kw), 3)
 
 
 def estimate_cycle_energy(

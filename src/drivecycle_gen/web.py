@@ -1072,6 +1072,7 @@ class _StudioState:
                 dt_s=flt_dt,
                 seed=seed,
                 cache_dir=self.cache_dir,
+                workers=(int(body["workers"]) if body.get("workers") not in (None, "") else None),
             )
         if progress is not None:
             progress.report(90.0, "Aggregating fleet stats & corridor volume map…", force=True)
@@ -1370,4 +1371,7 @@ def serve_ui(
 
 
 if __name__ == "__main__":
+    import multiprocessing
+
+    multiprocessing.freeze_support()
     serve_ui()

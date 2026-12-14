@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import multiprocessing
+import os
+from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
 from datetime import datetime, timedelta
-from typing import Literal
+from typing import Any, Literal
 
 import numpy as np
 
@@ -37,8 +40,8 @@ from drivecycle_gen.personas import (
     get_persona,
     sample_weighted_key,
 )
-from drivecycle_gen.progress import activate_progress, get_active_progress
-from drivecycle_gen.routing import RouteProvider
+from drivecycle_gen.progress import activate_progress, check_active_cancelled, get_active_progress
+from drivecycle_gen.routing import CachedRouteProvider, RouteProvider
 from drivecycle_gen.stations import StationFinder, StationKind
 from drivecycle_gen.vehicle import (
     M_TO_MI,
@@ -1428,6 +1431,99 @@ def _compatible_personas_for_region(region: RegionSpec) -> list[str]:
     return compatible
 
 
+_FLEET_WORKER_CTX: dict[str, Any] = {}
+
+
+def _fleet_worker_init(
+    region: RegionSpec,
+    cached_provider: CachedRouteProvider,
+    temp_model: TemperatureModel,
+    fleet_start: datetime,
+    days: int,
+    weather: str | None,
+    weather_condition: WeatherCondition | str,
+    dt_s: float,
+    grade_unit: Literal["percent", "fraction"],
+    cache_dir: str,
+) -> None:
+    """Initialize shared read-only fleet context once per worker process."""
+    _FLEET_WORKER_CTX.clear()
+    _FLEET_WORKER_CTX.update(
+        {
+            "region": region,
+            "route_provider": cached_provider,
+            "temp_model": temp_model,
+            "fleet_start": fleet_start,
+            "days": days,
+            "weather": weather,
+            "weather_condition": weather_condition,
+            "dt_s": dt_s,
+            "grade_unit": grade_unit,
+            "cache_dir": cache_dir,
+        }
+    )
+
+
+def _fleet_worker_exec(
+    task: tuple[int, str, PersonaSpec, DrivingStyle, VehicleSpec | None, float, int],
+) -> tuple[int, str, GeneratedSchedule]:
+    """Execute one driver's full multi-day schedule inside a worker process."""
+    idx, driver_id, persona_obj, style_obj, driver_vehicle, driver_load, driver_seed = task
+    ctx = _FLEET_WORKER_CTX
+    sched = generate_schedule(
+        region=ctx["region"],
+        route_provider=ctx["route_provider"],
+        persona=persona_obj,
+        days=ctx["days"],
+        start_date=ctx["fleet_start"],
+        weather=ctx["weather"],
+        weather_condition=ctx["weather_condition"],
+        temp_model=ctx["temp_model"],
+        driving_style_override=style_obj,
+        grade_load_factor=driver_load,
+        vehicle=driver_vehicle,
+        dt_s=ctx["dt_s"],
+        grade_unit=ctx["grade_unit"],
+        seed=driver_seed,
+        cache_dir=ctx["cache_dir"],
+    )
+    return idx, driver_id, sched
+
+
+def _collect_fleet_route_pairs(
+    personas_list: list[PersonaSpec],
+    region: RegionSpec,
+) -> list[tuple[str, str]]:
+    """Collect every unique directed (orig_id, dest_id) pair reachable by any driver in the fleet."""
+    pairs: set[tuple[str, str]] = set()
+    anchors = region.anchors
+
+    def _add(a: str | None, b: str | None) -> None:
+        if a and b and a != b and a in anchors and b in anchors:
+            pairs.add((a, b))
+
+    for per in personas_list:
+        h = per.home_id
+        works = [per.work_id] + ([per.shift_work_id] if per.shift_work_id else [])
+        for w in works:
+            _add(h, w)
+            _add(w, h)
+        for e in per.errand_ids:
+            _add(h, e)
+            _add(e, h)
+            for w in works:
+                _add(w, e)
+            for e2 in per.errand_ids:
+                _add(e, e2)
+        if per.road_trip_legs:
+            prev = h
+            for leg_id in per.road_trip_legs:
+                _add(prev, leg_id)
+                prev = leg_id
+            _add(prev, h)
+    return sorted(pairs)
+
+
 def generate_fleet(
     region: RegionSpec,
     route_provider: RouteProvider,
@@ -1446,8 +1542,14 @@ def generate_fleet(
     grade_unit: Literal["percent", "fraction"] = "percent",
     seed: int = 83,
     cache_dir: str = "cache",
+    workers: int | None = None,
 ) -> GeneratedFleet:
-    """Generate a multi-driver synthetic customer fleet sampled from the 25/55/20% behavior mix."""
+    """Generate a multi-driver synthetic customer fleet sampled from the 25/55/20% behavior mix.
+
+    Pre-routes all unique anchor pairs once (deduplicated across drivers & days) and executes
+    driver schedules across multiple CPU cores via ProcessPoolExecutor when `n_drivers >= 4`.
+    Deterministic: identical `seed` produces identical schedules regardless of worker count.
+    """
     if n_drivers < 1:
         raise ValueError("n_drivers must be >= 1")
     pool = personas or _compatible_personas_for_region(region)
@@ -1469,30 +1571,21 @@ def generate_fleet(
     # Single batch prefetch for the entire fleet window (at most 1 NASA POWER HTTP request for up to 200 drivers!)
     fleet_temp_model.prefetch_window(fleet_start, fleet_start + timedelta(days=days + 1))
     arch_defaults = {k: float(v["default_pct"]) for k, v in FLEET_ARCHETYPES.items()}
-    schedules: dict[str, GeneratedSchedule] = {}
-    driver_records: list[dict[str, object]] = []
     tier_counts = {"calm": 0, "moderate": 0, "aggressive": 0}
     archetype_counts: dict[str, int] = {}
     cadence_counts: dict[str, int] = {}
-    total_trips = 0
-    total_km = 0.0
-    total_plug_stops = 0
-    total_refuel_stops = 0
 
     prog_fleet = get_active_progress()
-    for idx in range(1, n_drivers + 1):
-        drv_lo = 5.0 + 90.0 * ((idx - 1) / max(1, n_drivers))
-        drv_hi = 5.0 + 90.0 * (idx / max(1, n_drivers))
-        if prog_fleet is not None:
-            prog_fleet.report(drv_lo, f"Simulating fleet driver {idx}/{n_drivers} ({days}d)…", force=True)
-        driver_id = f"driver_{idx:03d}"
 
+    # Phase 1: Sample all driver specifications upfront deterministically (independent of worker count)
+    driver_specs: list[dict[str, Any]] = []
+    for idx in range(1, n_drivers + 1):
+        driver_id = f"driver_{idx:03d}"
         style_obj = sample_driver_style(rng)
         tier_counts[style_obj.tier] += 1
         driver_seed = int(rng.integers(0, 2**31 - 1))
         driver_load = round(float(rng.uniform(1.35, 2.0)), 2) if (towing_share > 0.0 and rng.random() < towing_share) else 1.0
 
-        # Resolve per-driver persona (dynamic city anchors or custom archetype mix or built-in pool)
         if driver_anchors and idx - 1 < len(driver_anchors):
             da = driver_anchors[idx - 1]
             arch_name = str(da.get("archetype") or sample_weighted_key(archetype_mix, arch_defaults, rng))
@@ -1509,7 +1602,6 @@ def generate_fleet(
         elif archetype_mix:
             base_per = get_persona(str(pool[int(rng.integers(0, len(pool)))]))
             arch_name = sample_weighted_key(archetype_mix, arch_defaults, rng)
-            # Pick road trip legs from any compatible persona in the region if base has none
             rt_legs = list(base_per.road_trip_legs)
             if not rt_legs:
                 for p_nm in pool:
@@ -1534,7 +1626,6 @@ def generate_fleet(
 
         archetype_counts[arch_name] = archetype_counts.get(arch_name, 0) + 1
 
-        # Resolve per-driver plug-in cadence (custom percentage mix or uniform vehicle cadence)
         if vehicle is not None:
             if plug_in_mix and vehicle.vehicle_type in ("bev", "phev"):
                 drv_cadence = sample_weighted_key(plug_in_mix, DEFAULT_PLUG_IN_MIX, rng)
@@ -1564,25 +1655,184 @@ def generate_fleet(
             drv_cadence = "persona"
             driver_vehicle = None
 
-        drv_rep = prog_fleet.subrange(drv_lo, drv_hi) if prog_fleet is not None else None
-        with activate_progress(drv_rep):
-            sched = generate_schedule(
-                region=region,
-                route_provider=route_provider,
-                persona=persona_obj,
-                days=days,
-                start_date=fleet_start,
-                weather=weather,
-                weather_condition=weather_condition,
-                temp_model=fleet_temp_model,
-                driving_style_override=style_obj,
-                grade_load_factor=driver_load,
-                vehicle=driver_vehicle,
-                dt_s=dt_s,
-                grade_unit=grade_unit,
-                seed=driver_seed,
-                cache_dir=cache_dir,
+        driver_specs.append(
+            {
+                "idx": idx,
+                "driver_id": driver_id,
+                "style_obj": style_obj,
+                "driver_seed": driver_seed,
+                "driver_load": driver_load,
+                "persona_obj": persona_obj,
+                "persona_label": persona_label,
+                "arch_name": arch_name,
+                "drv_cadence": drv_cadence,
+                "driver_vehicle": driver_vehicle,
+            }
+        )
+
+    # Phase 2: Pre-route every unique (orig_id, dest_id) pair ONCE (deduplicated across drivers & days)
+    unique_pairs = _collect_fleet_route_pairs([d["persona_obj"] for d in driver_specs], region)
+    if prog_fleet is not None:
+        prog_fleet.report(6.0, f"Pre-routing {len(unique_pairs)} unique fleet corridors…", force=True)
+
+    precomputed_routes: dict[tuple[str, str], Any] = {}
+    if route_provider.provider_name == "osrm" and len(unique_pairs) > 2:
+        def _route_one(pair: tuple[str, str]) -> tuple[tuple[str, str], Any]:
+            check_active_cancelled()
+            a, b = pair
+            return pair, route_provider.route(region.anchors[a], region.anchors[b], region)
+
+        with ThreadPoolExecutor(max_workers=min(8, len(unique_pairs))) as rt_pool:
+            futs = [rt_pool.submit(_route_one, pair) for pair in unique_pairs]
+            done_r = 0
+            for fut in as_completed(futs):
+                check_active_cancelled()
+                try:
+                    pair, rt_obj = fut.result()
+                    precomputed_routes[pair] = rt_obj
+                except Exception:
+                    pass
+                done_r += 1
+                if prog_fleet is not None and (done_r == len(unique_pairs) or done_r % max(1, len(unique_pairs) // 8) == 0):
+                    pct = 6.0 + 14.0 * (done_r / max(1, len(unique_pairs)))
+                    prog_fleet.report(pct, f"Pre-routing corridors ({done_r}/{len(unique_pairs)})…", force=True)
+    else:
+        for r_i, (a, b) in enumerate(unique_pairs, start=1):
+            check_active_cancelled()
+            try:
+                precomputed_routes[(a, b)] = route_provider.route(region.anchors[a], region.anchors[b], region)
+            except Exception:
+                pass
+            if prog_fleet is not None and (r_i == len(unique_pairs) or r_i % max(1, len(unique_pairs) // 6) == 0):
+                pct = 6.0 + 14.0 * (r_i / max(1, len(unique_pairs)))
+                prog_fleet.report(pct, f"Pre-routing corridors ({r_i}/{len(unique_pairs)})…", force=True)
+
+    cached_provider = CachedRouteProvider(precomputed_routes, provider_name=route_provider.provider_name)
+
+    # Phase 3: Simulate drivers across multiple CPU cores (or in-process when tiny / workers == 1)
+    cpu_cnt = os.cpu_count() or 2
+    if workers is None:
+        eff_workers = min(n_drivers, max(1, cpu_cnt - 1), 8) if n_drivers >= 4 else 1
+    else:
+        eff_workers = max(1, min(int(workers), n_drivers, 16))
+
+    schedules_by_idx: dict[int, GeneratedSchedule] = {}
+    worker_tasks = [
+        (
+            d["idx"],
+            d["driver_id"],
+            d["persona_obj"],
+            d["style_obj"],
+            d["driver_vehicle"],
+            d["driver_load"],
+            d["driver_seed"],
+        )
+        for d in driver_specs
+    ]
+
+    ran_parallel = False
+    if eff_workers > 1 and len(precomputed_routes) == len(unique_pairs):
+        if prog_fleet is not None:
+            prog_fleet.report(22.0, f"Simulating {n_drivers} drivers across {eff_workers} CPU cores…", force=True)
+        # Always use explicit 'spawn' context: identical behavior on Windows & macOS,
+        # and avoids fork-after-threads deadlocks on Linux/Unix (e.g. inside ThreadingHTTPServer).
+        mp_ctx = multiprocessing.get_context("spawn")
+        proc_pool: ProcessPoolExecutor | None = None
+        cancelled = False
+        try:
+            proc_pool = ProcessPoolExecutor(
+                max_workers=eff_workers,
+                mp_context=mp_ctx,
+                initializer=_fleet_worker_init,
+                initargs=(
+                    region,
+                    cached_provider,
+                    fleet_temp_model,
+                    fleet_start,
+                    days,
+                    weather,
+                    weather_condition,
+                    dt_s,
+                    grade_unit,
+                    str(cache_dir),
+                ),
             )
+            futs = [proc_pool.submit(_fleet_worker_exec, t) for t in worker_tasks]
+            done_n = 0
+            for fut in as_completed(futs):
+                check_active_cancelled()
+                d_idx, _did, sched = fut.result()
+                schedules_by_idx[d_idx] = sched
+                done_n += 1
+                if prog_fleet is not None:
+                    pct = 22.0 + 73.0 * (done_n / max(1, n_drivers))
+                    prog_fleet.report(
+                        pct,
+                        f"Simulated {done_n}/{n_drivers} drivers ({eff_workers} cores)…",
+                        force=(done_n == n_drivers or done_n % max(1, n_drivers // 20) == 0),
+                    )
+            ran_parallel = True
+        except BaseException as exc:
+            from drivecycle_gen.progress import SimulationCancelled
+
+            if isinstance(exc, (SimulationCancelled, KeyboardInterrupt)):
+                cancelled = True
+                raise
+            # Graceful fallback on Windows missing __main__ guard, restricted sandboxes, or unpickleable custom providers
+            schedules_by_idx.clear()
+            eff_workers = 1
+        finally:
+            if proc_pool is not None:
+                proc_pool.shutdown(wait=not cancelled, cancel_futures=cancelled)
+
+    if not ran_parallel:
+        seq_provider: RouteProvider = cached_provider if len(precomputed_routes) == len(unique_pairs) else route_provider
+        for d in driver_specs:
+            idx = d["idx"]
+            drv_lo = 22.0 + 73.0 * ((idx - 1) / max(1, n_drivers))
+            drv_hi = 22.0 + 73.0 * (idx / max(1, n_drivers))
+            if prog_fleet is not None:
+                prog_fleet.report(drv_lo, f"Simulating fleet driver {idx}/{n_drivers} ({days}d)…", force=True)
+            drv_rep = prog_fleet.subrange(drv_lo, drv_hi) if prog_fleet is not None else None
+            with activate_progress(drv_rep):
+                sched = generate_schedule(
+                    region=region,
+                    route_provider=seq_provider,
+                    persona=d["persona_obj"],
+                    days=days,
+                    start_date=fleet_start,
+                    weather=weather,
+                    weather_condition=weather_condition,
+                    temp_model=fleet_temp_model,
+                    driving_style_override=d["style_obj"],
+                    grade_load_factor=d["driver_load"],
+                    vehicle=d["driver_vehicle"],
+                    dt_s=dt_s,
+                    grade_unit=grade_unit,
+                    seed=d["driver_seed"],
+                    cache_dir=cache_dir,
+                )
+            schedules_by_idx[idx] = sched
+
+    # Phase 4: Assemble schedules and summary records in deterministic driver_001..driver_NNN order
+    schedules: dict[str, GeneratedSchedule] = {}
+    driver_records: list[dict[str, object]] = []
+    total_trips = 0
+    total_km = 0.0
+    total_plug_stops = 0
+    total_refuel_stops = 0
+
+    for d in driver_specs:
+        idx = d["idx"]
+        driver_id = d["driver_id"]
+        persona_obj = d["persona_obj"]
+        persona_label = d["persona_label"]
+        arch_name = d["arch_name"]
+        drv_cadence = d["drv_cadence"]
+        driver_load = d["driver_load"]
+        style_obj = d["style_obj"]
+        driver_seed = d["driver_seed"]
+        sched = schedules_by_idx[idx]
         schedules[driver_id] = sched
 
         trips = [e for e in sched.manifest.events if isinstance(e, TripEventRecord)]
@@ -1640,6 +1890,8 @@ def generate_fleet(
         "seed": seed,
         "days": days,
         "n_drivers": n_drivers,
+        "workers_used": eff_workers,
+        "unique_routes_cached": len(precomputed_routes),
         "towing_share": round(float(towing_share), 3),
         "route_provider": route_provider.provider_name,
         "weather": weather or "climatology",
