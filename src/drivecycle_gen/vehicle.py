@@ -13,7 +13,7 @@ from typing import Any
 
 import numpy as np
 
-from drivecycle_gen.models import DriveCycle, PlugInCadence, VehicleSegment, VehicleSpec, VehicleType
+from drivecycle_gen.models import DriveCycle, PlugInCadence, TrailerType, VehicleSegment, VehicleSpec, VehicleType
 
 LBF_TO_N = 4.4482216
 LB_TO_KG = 0.45359237
@@ -42,6 +42,73 @@ def trailer_lbs_to_load_factor(trailer_weight_lbs: float, vehicle_etw_lbs: float
     t_lbs = max(0.0, min(12000.0, float(trailer_weight_lbs)))
     etw = max(2000.0, float(vehicle_etw_lbs))
     return round(min(3.6, 1.0 + t_lbs / etw), 3)
+
+
+# SAE J2807 Table 1 standard trailer frontal area (sq ft) vs trailer weight (lb)
+_SAE_J2807_WEIGHT_KNOTS_LBS = np.array([0.0, 2000.0, 5000.0, 10000.0, 12000.0], dtype=float)
+_SAE_J2807_AREA_KNOTS_SQFT = np.array([0.0, 20.0, 40.0, 60.0, 75.0], dtype=float)
+
+# Empirical aerodynamic drag-area multipliers by trailer profile relative to SAE J2807 standard box/camper
+TRAILER_AERO_PROFILE_MULT: dict[TrailerType, float] = {
+    "auto": 1.00,
+    "flatbed": 0.50,
+    "boat_utility": 0.78,
+    "enclosed_camper": 1.08,
+    "tall_rv": 1.28,
+}
+
+
+def sae_j2807_trailer_frontal_area_sqft(trailer_weight_lbs: float) -> float:
+    """Return SAE J2807 Table 1 standard trailer frontal area (sq ft) for a given trailer weight (lb)."""
+    w = max(0.0, min(12000.0, float(trailer_weight_lbs)))
+    return round(float(np.interp(w, _SAE_J2807_WEIGHT_KNOTS_LBS, _SAE_J2807_AREA_KNOTS_SQFT)), 2)
+
+
+def towing_road_load_coeffs(
+    vehicle: VehicleSpec,
+    trailer_weight_lbs: float = 0.0,
+    trailer_type: TrailerType = "auto",
+) -> dict[str, float]:
+    """Compute effective EPA coastdown coefficients (A, B, C), yaw sensitivity, and 70 mph road-load ratio.
+
+    Grounded in SAE J2807 Table 1 frontal areas and trailer tire rolling resistance (C_rr ~ 0.009):
+    - Delta A (lbf) = 0.009 * trailer_weight_lbs
+    - B_eff = B * (1 + 0.45 * trailer_weight_lbs / ETW)
+    - Delta C (lbf/mph^2) = 0.00085 * SAE_J2807_frontal_area_sqft * trailer_profile_mult
+    """
+    w_t = max(0.0, min(12000.0, float(trailer_weight_lbs)))
+    prof_mult = TRAILER_AERO_PROFILE_MULT.get(trailer_type, 1.00)
+    base_a = float(vehicle.road_load_a_lbf)
+    base_b = float(vehicle.road_load_b_lbf_per_mph)
+    base_c = float(vehicle.road_load_c_lbf_per_mph2)
+    base_f70 = max(1.0, base_a + base_b * 70.0 + base_c * 4900.0)
+
+    if w_t <= 1.0:
+        return {
+            "a_lbf": base_a,
+            "b_lbf_per_mph": base_b,
+            "c_lbf_per_mph2": base_c,
+            "k_yaw": 0.35,
+            "frontal_area_sqft": 0.0,
+            "road_load_mult_70mph": 1.0,
+        }
+
+    mass_ratio = w_t / max(2000.0, float(vehicle.etw_lbs))
+    area_sqft = sae_j2807_trailer_frontal_area_sqft(w_t)
+    a_eff = base_a + 0.009 * w_t
+    b_eff = base_b * (1.0 + 0.45 * mass_ratio)
+    c_eff = base_c + 0.00085 * area_sqft * prof_mult
+    # Taller / enclosed trailers expose large lateral area to crosswinds (higher yaw drag sensitivity)
+    k_yaw = 0.35 + 0.60 * min(1.3, (area_sqft / 60.0) * prof_mult)
+    f70 = a_eff + b_eff * 70.0 + c_eff * 4900.0
+    return {
+        "a_lbf": round(a_eff, 3),
+        "b_lbf_per_mph": round(b_eff, 5),
+        "c_lbf_per_mph2": round(c_eff, 6),
+        "k_yaw": round(k_yaw, 3),
+        "frontal_area_sqft": area_sqft,
+        "road_load_mult_70mph": round(f70 / base_f70, 3),
+    }
 
 
 @dataclass(frozen=True)
@@ -435,11 +502,14 @@ def estimate_cycle_energy(
     grade_load_factor: float = 1.0,
     soak_cold_frac: float = 1.0,
     solar_w_m2: float = 0.0,
+    trailer_weight_lbs: float | None = None,
+    trailer_type: TrailerType = "auto",
 ) -> dict[str, Any]:
     """Compute instantaneous road-load power, dynamic HVAC/aux power, regen, and remaining range along `cycle`.
 
     - Uses MY2026 EPA coastdown road-load coefficients (A, B, C) & ETW with EPA cold-temp scaling
-      (+10% at -7 degC up to +25% at -30 degC), altitude air density, and trailer scaling.
+      (+10% at -7 degC up to +25% at -30 degC), altitude air density, SAE J2807 trailer scaling,
+      and headwind / tailwind / crosswind yaw aerodynamics.
     - BEV & PHEV share identical regen efficiency and disable regen when `ev_frac >= 0.90` (top-of-charge).
     - Hybrid applies both a regen power cap (45 kW) and a rolling 60-second regen energy cap (0.5 kWh).
     - Conventional ICE gets zero regenerative braking and includes idle fuel burn when stopped.
@@ -450,24 +520,44 @@ def estimate_cycle_energy(
     g_pct = cycle.grade_pct
     amb_c = np.maximum(-30.0, cycle.ambient_temp_c)
     elev_m = cycle.elevation_m if cycle.elevation_m is not None else np.full_like(t, 200.0)
+    hw_mps = cycle.headwind_mps if cycle.headwind_mps is not None else np.zeros_like(t)
+    cw_mps = cycle.crosswind_mps if cycle.crosswind_mps is not None else np.zeros_like(t)
     n = len(t)
     dt_arr = np.diff(t, prepend=t[0])
     if n > 1:
         dt_arr[0] = dt_arr[1]
     elapsed_s = t - t[0] if n else np.zeros(0, dtype=float)
 
-    tow_excess = max(0.0, float(grade_load_factor) - 1.0)
-    mass_kg = vehicle.etw_lbs * LB_TO_KG * max(1.0, float(grade_load_factor)) * 1.04
-    a_lbf = vehicle.road_load_a_lbf * (1.0 + 0.70 * tow_excess)
-    b_lbf_mph = vehicle.road_load_b_lbf_per_mph * (1.0 + 0.40 * tow_excess)
-    c_lbf_mph2 = vehicle.road_load_c_lbf_per_mph2 * (1.0 + 0.85 * tow_excess)
+    eff_trailer_lbs = (
+        max(0.0, min(12000.0, float(trailer_weight_lbs)))
+        if trailer_weight_lbs is not None
+        else max(0.0, min(12000.0, (max(1.0, float(grade_load_factor)) - 1.0) * float(vehicle.etw_lbs)))
+    )
+    eff_load_factor = max(1.0, float(grade_load_factor), 1.0 + eff_trailer_lbs / max(2000.0, float(vehicle.etw_lbs)))
+    rl_coeffs = towing_road_load_coeffs(vehicle, trailer_weight_lbs=eff_trailer_lbs, trailer_type=trailer_type)
+    mass_kg = (vehicle.etw_lbs + eff_trailer_lbs) * LB_TO_KG * 1.04
+    a_lbf = rl_coeffs["a_lbf"]
+    b_lbf_mph = rl_coeffs["b_lbf_per_mph"]
+    c_lbf_mph2 = rl_coeffs["c_lbf_per_mph2"]
+    k_yaw = rl_coeffs["k_yaw"]
 
     # EPA cold road-load multiplier (+10% at -7 C, +25% max at -30 C) + altitude air-density factor
     cold_rl_mult = cold_road_load_multiplier(amb_c, cold_road_load_scale=vehicle.cold_road_load_scale)
     alt_rho_ratio = np.exp(-np.maximum(0.0, elev_m) / 8500.0) * (293.15 / np.maximum(293.15, amb_c + 273.15))
 
+    # Relative airspeed (headwind > 0 opposes motion, tailwind < 0 assists) + crosswind yaw drag penalty
     v_mph = v * MPS_TO_MPH
-    f_road_lbf = np.maximum(0.0, (a_lbf + b_lbf_mph * v_mph + c_lbf_mph2 * alt_rho_ratio * (v_mph ** 2)) * cold_rl_mult)
+    v_air_along_mps = v + hw_mps
+    v_rel_mps = np.hypot(v_air_along_mps, cw_mps)
+    sin2_beta = np.where(v_rel_mps > 0.5, (cw_mps / np.maximum(v_rel_mps, 0.5)) ** 2, 0.0)
+    yaw_mult = 1.0 + k_yaw * sin2_beta
+    v_rel_mph = v_rel_mps * MPS_TO_MPH
+    v_along_mph = v_air_along_mps * MPS_TO_MPH
+
+    moving = v > 0.05
+    f_roll_lbf = np.where(moving, (a_lbf + b_lbf_mph * v_mph) * cold_rl_mult, 0.0)
+    f_aero_lbf = np.where(moving, c_lbf_mph2 * alt_rho_ratio * v_rel_mph * v_along_mph * yaw_mult * cold_rl_mult, 0.0)
+    f_road_lbf = f_roll_lbf + f_aero_lbf
     f_road_n = f_road_lbf * LBF_TO_N
     sin_theta = np.sin(np.arctan(g_pct / 100.0))
     f_wheel_n = f_road_n + mass_kg * (9.81 * sin_theta + a)
@@ -483,7 +573,7 @@ def estimate_cycle_energy(
         elapsed_s=elapsed_s,
         soak_cold_frac=soak_cold_frac,
         solar_w_m2=solar_w_m2,
-        grade_load_factor=grade_load_factor,
+        grade_load_factor=eff_load_factor,
         cold_scale=vehicle.aux_cold_scale,
         hot_scale=vehicle.aux_hot_scale,
     )
@@ -611,6 +701,12 @@ def estimate_cycle_energy(
         "aux_power_mean_kw": round(float(np.mean(aux_kw_arr)), 2) if n else 0.0,
         "aux_power_peak_kw": round(float(np.max(aux_kw_arr)), 2) if n else 0.0,
         "cold_road_load_mean_mult": round(float(np.mean(cold_rl_mult)), 3) if n else 1.0,
+        "trailer_weight_lbs": round(eff_trailer_lbs, 0),
+        "trailer_type": trailer_type,
+        "trailer_frontal_area_sqft": rl_coeffs["frontal_area_sqft"],
+        "road_load_mult_70mph": rl_coeffs["road_load_mult_70mph"],
+        "mean_headwind_mps": round(float(np.mean(hw_mps[moving])), 2) if np.any(moving) else 0.0,
+        "max_headwind_mps": round(float(np.max(hw_mps[moving])), 2) if np.any(moving) else 0.0,
         "ev_frac": ev_frac_arr,
         "fuel_frac": fuel_frac_arr,
         "energy_pct": energy_pct,
@@ -637,6 +733,8 @@ def apply_vehicle_energy_to_cycle(
     grade_load_factor: float = 1.0,
     soak_cold_frac: float = 1.0,
     solar_w_m2: float = 0.0,
+    trailer_weight_lbs: float | None = None,
+    trailer_type: TrailerType = "auto",
 ) -> dict[str, Any]:
     """Attach wheel_power_kw, aux_power_kw, est_range_mi, energy_pct, and zeroed plug/refuel channels to `cycle`."""
     res = estimate_cycle_energy(
@@ -647,6 +745,8 @@ def apply_vehicle_energy_to_cycle(
         grade_load_factor=grade_load_factor,
         soak_cold_frac=soak_cold_frac,
         solar_w_m2=solar_w_m2,
+        trailer_weight_lbs=trailer_weight_lbs,
+        trailer_type=trailer_type,
     )
     n = len(cycle.time_s)
     cycle.wheel_power_kw = res["wheel_power_kw"]
@@ -666,6 +766,12 @@ def apply_vehicle_energy_to_cycle(
             "aux_power_mean_kw": res["aux_power_mean_kw"],
             "aux_power_peak_kw": res["aux_power_peak_kw"],
             "cold_road_load_mean_mult": res["cold_road_load_mean_mult"],
+            "trailer_weight_lbs": res["trailer_weight_lbs"],
+            "trailer_type": res["trailer_type"],
+            "trailer_frontal_area_sqft": res["trailer_frontal_area_sqft"],
+            "road_load_mult_70mph": res["road_load_mult_70mph"],
+            "mean_headwind_mps": res["mean_headwind_mps"],
+            "max_headwind_mps": res["max_headwind_mps"],
             "trip_ev_kwh": res["trip_ev_kwh"],
             "trip_fuel_gal": res["trip_fuel_gal"],
             "trip_regen_kwh": res["trip_regen_kwh"],

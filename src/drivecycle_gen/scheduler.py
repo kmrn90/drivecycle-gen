@@ -22,6 +22,7 @@ from drivecycle_gen.models import (
     SoakEventRecord,
     StationRecord,
     StopMode,
+    TrailerType,
     TripEventRecord,
     VehicleSpec,
     WaypointStop,
@@ -45,7 +46,7 @@ from drivecycle_gen.vehicle import (
     hvac_aux_power_kw,
     propulsion_efficiency_vs_speed,
 )
-from drivecycle_gen.weather import TemperatureModel, get_temperature_model
+from drivecycle_gen.weather import TemperatureModel, get_corridor_temperature_model, get_temperature_model
 
 
 @dataclass
@@ -986,6 +987,8 @@ def generate_road_trip(
     refuel_at_stops: bool = False,
     default_stop_charger_kw: float = 150.0,
     grade_load_factor: float = 1.0,
+    trailer_weight_lbs: float | None = None,
+    trailer_type: TrailerType = "auto",
     vehicle: VehicleSpec | None = None,
     auto_vehicle_stops: bool | None = None,
     auto_stop_interval_km: float | None = None,
@@ -1042,14 +1045,12 @@ def generate_road_trip(
         max_daily_drive_s = None
 
     if temp_model is None:
-        mid_lat = sum(w.point.lat for w in norm_wps) / len(norm_wps)
-        mid_lon = sum(w.point.lon for w in norm_wps) / len(norm_wps)
-        temp_model = get_temperature_model(
+        corridor_pts = [(w.point.lat, w.point.lon) for w in norm_wps]
+        temp_model = get_corridor_temperature_model(
+            points=corridor_pts,
             mode=weather,
             reference_elevation_m=region.reference_elevation_m,
             seed=seed,
-            lat=mid_lat,
-            lon=mid_lon,
             cache_dir=cache_dir,
         )
     temp_model.prefetch_window(start_time, start_time + timedelta(days=5))
@@ -1172,6 +1173,8 @@ def generate_road_trip(
                     rng=rng,
                     bottlenecks=region.bottlenecks,
                     grade_load_factor=grade_load_factor,
+                    trailer_weight_lbs=trailer_weight_lbs,
+                    trailer_type=trailer_type,
                     weather_condition=weather_condition,
                     vehicle=vspec,
                     init_ev_frac=cur_ev_frac,

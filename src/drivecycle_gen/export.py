@@ -55,6 +55,8 @@ def export_cycle_npz(
         payload["wheel_power_kw"] = cycle.wheel_power_kw.astype(np.float64)
     if cycle.aux_power_kw is not None:
         payload["aux_power_kw"] = cycle.aux_power_kw.astype(np.float64)
+    if cycle.headwind_mps is not None:
+        payload["headwind_mps"] = cycle.headwind_mps.astype(np.float64)
     if cycle.est_range_mi is not None:
         payload["est_range_mi"] = cycle.est_range_mi.astype(np.float64)
     if cycle.energy_pct is not None:
@@ -81,6 +83,7 @@ def export_cycle_geo_json(cycle: DriveCycle, path: Path | str, trace_step_s: flo
         "elev_m": [round(float(x), 1) for x in cycle.elevation_m[::stride]] if cycle.elevation_m is not None else [],
         "temp_c": [round(float(x), 1) for x in cycle.ambient_temp_c[::stride]],
         "aux_kw": [round(float(x), 2) for x in cycle.aux_power_kw[::stride]] if cycle.aux_power_kw is not None else [],
+        "headwind_mps": [round(float(x), 2) for x in cycle.headwind_mps[::stride]] if cycle.headwind_mps is not None else [],
         "plugged_in": [int(round(float(x))) for x in cycle.plugged_in[::stride]] if cycle.plugged_in is not None else [],
         "lat": [round(float(x), 5) for x in cycle.lat[::stride]] if cycle.lat is not None else [],
         "lon": [round(float(x), 5) for x in cycle.lon[::stride]] if cycle.lon is not None else [],
@@ -146,6 +149,8 @@ def export_cycle_mat(
         mat_payload["cyc_wheel_power_kw"] = cycle.wheel_power_kw.reshape(-1, 1).astype(np.float64)
     if cycle.aux_power_kw is not None:
         mat_payload["cyc_aux_power_kw"] = cycle.aux_power_kw.reshape(-1, 1).astype(np.float64)
+    if cycle.headwind_mps is not None:
+        mat_payload["cyc_headwind_mps"] = cycle.headwind_mps.reshape(-1, 1).astype(np.float64)
     if cycle.est_range_mi is not None:
         mat_payload["cyc_est_range_mi"] = cycle.est_range_mi.reshape(-1, 1).astype(np.float64)
     if cycle.energy_pct is not None:

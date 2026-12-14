@@ -18,7 +18,16 @@ from typing import Literal
 
 import numpy as np
 
-from drivecycle_gen.models import BottleneckZone, DriveCycle, DrivingStyle, Route, TrafficProfile, VehicleSpec, WeatherCondition
+from drivecycle_gen.models import (
+    BottleneckZone,
+    DriveCycle,
+    DrivingStyle,
+    Route,
+    TrafficProfile,
+    TrailerType,
+    VehicleSpec,
+    WeatherCondition,
+)
 from drivecycle_gen.progress import get_active_progress
 from drivecycle_gen.regions import REGIONS
 from drivecycle_gen.traffic import (
@@ -283,6 +292,8 @@ def synthesize_drive_cycle(
     init_ev_frac: float = 1.0,
     init_fuel_frac: float = 1.0,
     prior_soak_min: float = 480.0,
+    trailer_weight_lbs: float | None = None,
+    trailer_type: TrailerType = "auto",
 ) -> DriveCycle:
     """Convert a spatial map Route into a physically consistent time-series DriveCycle.
 
@@ -318,7 +329,7 @@ def synthesize_drive_cycle(
     # Resolve road-surface weather & friction physics (coherent NASA POWER history or stochastic 'auto')
     start_seg = route.segments[0]
     start_amb_c = temp_model.temperature_at(
-        start_time, elevation_m=start_seg.start_elevation_m, lat=start_seg.start_lat
+        start_time, elevation_m=start_seg.start_elevation_m, lat=start_seg.start_lat, lon=start_seg.start_lon
     )
     w_cond = resolve_weather_condition(
         weather_condition,
@@ -424,7 +435,8 @@ def synthesize_drive_cycle(
         # Local ambient temperature and altitude air-density loss for thermal climb derating
         seg_elev_m = 0.5 * (seg.start_elevation_m + seg.end_elevation_m)
         seg_lat = 0.5 * (seg.start_lat + seg.end_lat)
-        seg_amb_c = temp_model.temperature_at(start_time, elevation_m=seg_elev_m, lat=seg_lat)
+        seg_lon = 0.5 * (seg.start_lon + seg.end_lon)
+        seg_amb_c = temp_model.temperature_at(start_time, elevation_m=seg_elev_m, lat=seg_lat, lon=seg_lon)
         # Cooling-pack heat-rejection margin shrinks nonlinearly above 10 C (SAE J2807 Davis Dam physics)
         thermal_factor = max(0.0, (seg_amb_c - 10.0) / 30.0) ** 1.25
         # Thin mountain air reduces cooling airflow mass (~30% density loss at 3,000 m)
@@ -862,27 +874,43 @@ def synthesize_drive_cycle(
     sl_arr = np.interp(s_arr, s_grid, v_limit_grid)
     a_arr = np.gradient(v_arr, dt_sim) if len(v_arr) > 1 else np.zeros_like(v_arr)
 
-    # Evaluate ambient temperature at ~10 s intervals along route (lat, elev, time) and interpolate
+    # Compute route compass bearing (deg CW from North) along spatial grid for wind projection
+    dlat_g = np.gradient(lat_grid)
+    dlon_g = np.gradient(lon_grid) * np.maximum(0.2, np.cos(np.radians(lat_grid)))
+    bearing_grid = (np.degrees(np.arctan2(dlon_g, dlat_g)) + 360.0) % 360.0
+    bearing_arr = np.interp(s_arr, s_grid, bearing_grid)
+    hwy_arr = np.interp(s_arr, s_grid, is_hwy_grid.astype(float)) >= 0.5
+
+    # Evaluate ambient temperature and projected headwind/crosswind at ~10 s intervals and interpolate
     n_t = len(t_arr)
     if n_t <= 1:
-        amb_arr = np.array([temp_model.temperature_at(start_time, elevation_m=float(elev_arr[0]), lat=float(lat_arr[0]))], dtype=float)
+        amb_arr = np.array(
+            [temp_model.temperature_at(start_time, elevation_m=float(elev_arr[0]), lat=float(lat_arr[0]), lon=float(lon_arr[0]))],
+            dtype=float,
+        )
+        w_spd0, w_from0 = temp_model.wind_at(start_time, lat=float(lat_arr[0]), lon=float(lon_arr[0]), is_highway=bool(hwy_arr[0]))
+        ang0 = math.radians(w_from0 - float(bearing_arr[0]))
+        hw_arr = np.array([round(w_spd0 * math.cos(ang0), 2)], dtype=float)
+        cw_arr = np.array([round(abs(w_spd0 * math.sin(ang0)), 2)], dtype=float)
     else:
         step_t = max(1, int(round(10.0 / dt_sim)))
         t_idx = np.arange(0, n_t, step_t)
         if t_idx[-1] != n_t - 1:
             t_idx = np.append(t_idx, n_t - 1)
-        amb_sparse = np.array(
-            [
-                temp_model.temperature_at(
-                    start_time + timedelta(seconds=float(t_arr[k])),
-                    elevation_m=float(elev_arr[k]),
-                    lat=float(lat_arr[k]),
-                )
-                for k in t_idx
-            ],
-            dtype=float,
-        )
+        amb_sparse = np.zeros(len(t_idx), dtype=float)
+        hw_sparse = np.zeros(len(t_idx), dtype=float)
+        cw_sparse = np.zeros(len(t_idx), dtype=float)
+        for j, k in enumerate(t_idx):
+            dt_k = start_time + timedelta(seconds=float(t_arr[k]))
+            la_k, lo_k = float(lat_arr[k]), float(lon_arr[k])
+            amb_sparse[j] = temp_model.temperature_at(dt_k, elevation_m=float(elev_arr[k]), lat=la_k, lon=lo_k)
+            w_spd, w_from = temp_model.wind_at(dt_k, lat=la_k, lon=lo_k, is_highway=bool(hwy_arr[k]))
+            rel_ang = math.radians(w_from - float(bearing_arr[k]))
+            hw_sparse[j] = w_spd * math.cos(rel_ang)
+            cw_sparse[j] = abs(w_spd * math.sin(rel_ang))
         amb_arr = np.interp(t_arr, t_arr[t_idx], amb_sparse)
+        hw_arr = np.interp(t_arr, t_arr[t_idx], hw_sparse)
+        cw_arr = np.interp(t_arr, t_arr[t_idx], cw_sparse)
 
     # Prepend sampled cold-weather pre-drive cabin warm-up idle segment if active
     if pre_drive_idle_s > 0.0:
@@ -900,6 +928,8 @@ def synthesize_drive_cycle(
             lon_arr = np.concatenate([np.full(n_idle, float(lon_arr[0]), dtype=float), lon_arr])
             sl_arr = np.concatenate([np.full(n_idle, float(sl_arr[0]), dtype=float), sl_arr])
             amb_arr = np.concatenate([np.full(n_idle, float(amb_arr[0]), dtype=float), amb_arr])
+            hw_arr = np.concatenate([np.zeros(n_idle, dtype=float), hw_arr])
+            cw_arr = np.concatenate([np.zeros(n_idle, dtype=float), cw_arr])
 
     seg_summaries: list[dict[str, object]] = []
     sub_step_m = max(300.0, total_len / 600.0)
@@ -985,6 +1015,8 @@ def synthesize_drive_cycle(
         plugged_in=np.zeros(len(t_arr), dtype=float),
         charger_kw=np.zeros(len(t_arr), dtype=float),
         refueling=np.zeros(len(t_arr), dtype=float),
+        headwind_mps=hw_arr,
+        crosswind_mps=cw_arr,
         route_segments_summary=seg_summaries,
     )
     out = cycle.resample(dt_out_s)
@@ -1003,6 +1035,8 @@ def synthesize_drive_cycle(
             grade_load_factor=grade_load_factor,
             soak_cold_frac=soak_cold_frac,
             solar_w_m2=solar_w_m2,
+            trailer_weight_lbs=trailer_weight_lbs,
+            trailer_type=trailer_type,
         )
     if prog is not None:
         prog.report(100.0)

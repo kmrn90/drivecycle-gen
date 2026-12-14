@@ -6,6 +6,7 @@ import json
 import math
 import threading
 from abc import ABC, abstractmethod
+from concurrent.futures import ThreadPoolExecutor
 from datetime import date, datetime, timedelta
 from pathlib import Path
 
@@ -30,8 +31,27 @@ class TemperatureModel(ABC):
         dt: datetime,
         elevation_m: float | None = None,
         lat: float | None = None,
+        lon: float | None = None,
     ) -> float:
         """Return ambient temperature in degC (clamped >= MIN_AMBIENT_TEMP_C)."""
+
+    def wind_at(
+        self,
+        dt: datetime,
+        lat: float | None = None,
+        lon: float | None = None,
+        is_highway: bool = True,
+    ) -> tuple[float, float]:
+        """Return road-height (z=1.8 m) wind speed (m/s) and meteorological direction FROM (deg CW from N).
+
+        Default climatological breeze uses a mild 10 m wind (~3.2 m/s) scaled by Hellman power law.
+        """
+        doy = dt.timetuple().tm_yday + dt.hour / 24.0
+        ws10 = 3.2 + 1.1 * math.sin(2.0 * math.pi * doy / 4.7)
+        wd_from = (255.0 + 55.0 * math.sin(2.0 * math.pi * doy / 6.3)) % 360.0
+        alpha = 0.16 if is_highway else 0.28
+        v_road = max(0.0, ws10 * ((1.8 / 10.0) ** alpha))
+        return round(v_road, 2), round(wd_from, 1)
 
     def condition_at(
         self,
@@ -146,6 +166,7 @@ class ClimatologyTemperatureModel(TemperatureModel):
         dt: datetime,
         elevation_m: float | None = None,
         lat: float | None = None,
+        lon: float | None = None,
     ) -> float:
         hour = dt.hour + dt.minute / 60.0 + dt.second / 3600.0
         doy = dt.timetuple().tm_yday + hour / 24.0
@@ -209,6 +230,7 @@ class DiurnalTemperatureModel(TemperatureModel):
         dt: datetime,
         elevation_m: float | None = None,
         lat: float | None = None,
+        lon: float | None = None,
     ) -> float:
         hour = dt.hour + dt.minute / 60.0 + dt.second / 3600.0
         diurnal = self.diurnal_half_amp_c * math.cos(2.0 * math.pi * (hour - 15.0) / 24.0)
@@ -287,6 +309,7 @@ class OpenMeteoTemperatureProvider(TemperatureModel):
         dt: datetime,
         elevation_m: float | None = None,
         lat: float | None = None,
+        lon: float | None = None,
     ) -> float:
         hourly = self._fetch_day_hourly(dt.strftime("%Y-%m-%d"))
         if hourly is None:
@@ -345,6 +368,8 @@ class NasaPowerWeatherProvider(TemperatureModel):
         self._t2m: dict[str, float] = {}
         self._precip: dict[str, float] = {}
         self._solar: dict[str, float] = {}
+        self._ws10m: dict[str, float] = {}
+        self._wd10m: dict[str, float] = {}
         self._fetched_days: set[str] = set()
 
     def _hist_dt(self, dt: datetime) -> datetime:
@@ -365,7 +390,7 @@ class NasaPowerWeatherProvider(TemperatureModel):
         if all_loaded:
             return
 
-        cache_key = f"nasa_{self.lat:.1f}_{self.lon:.1f}_{s_str}_{e_str}"
+        cache_key = f"nasa_v2_{self.lat:.1f}_{self.lon:.1f}_{s_str}_{e_str}"
         cache_file = self.cache_dir / f"{cache_key}.json"
 
         with _NASA_LOCK:
@@ -379,7 +404,7 @@ class NasaPowerWeatherProvider(TemperatureModel):
             if data is None:
                 url = "https://power.larc.nasa.gov/api/temporal/hourly/point"
                 params = {
-                    "parameters": "T2M,PRECTOTCORR,ALLSKY_SFC_SW_DWN",
+                    "parameters": "T2M,PRECTOTCORR,ALLSKY_SFC_SW_DWN,WS10M,WD10M",
                     "community": "RE",
                     "longitude": round(self.lon, 2),
                     "latitude": round(self.lat, 2),
@@ -395,10 +420,14 @@ class NasaPowerWeatherProvider(TemperatureModel):
                     t2m_raw = param_block.get("T2M") or {}
                     pr_raw = param_block.get("PRECTOTCORR") or {}
                     sw_raw = param_block.get("ALLSKY_SFC_SW_DWN") or {}
+                    ws_raw = param_block.get("WS10M") or {}
+                    wd_raw = param_block.get("WD10M") or {}
                     data = {
                         "T2M": {k: float(v) for k, v in t2m_raw.items() if v is not None and float(v) > -900.0},
                         "PRECTOTCORR": {k: max(0.0, float(v)) for k, v in pr_raw.items() if v is not None and float(v) > -900.0},
                         "ALLSKY_SFC_SW_DWN": {k: max(0.0, float(v)) for k, v in sw_raw.items() if v is not None and float(v) > -900.0},
+                        "WS10M": {k: max(0.0, float(v)) for k, v in ws_raw.items() if v is not None and float(v) > -900.0},
+                        "WD10M": {k: float(v) % 360.0 for k, v in wd_raw.items() if v is not None and float(v) > -900.0},
                     }
                     if data["T2M"]:
                         try:
@@ -407,12 +436,14 @@ class NasaPowerWeatherProvider(TemperatureModel):
                             pass
                     _NASA_MEM_CACHE[cache_key] = data
                 except Exception:
-                    data = {"T2M": {}, "PRECTOTCORR": {}, "ALLSKY_SFC_SW_DWN": {}}
+                    data = {"T2M": {}, "PRECTOTCORR": {}, "ALLSKY_SFC_SW_DWN": {}, "WS10M": {}, "WD10M": {}}
                     _NASA_MEM_CACHE[cache_key] = data
 
         self._t2m.update(data.get("T2M") or {})
         self._precip.update(data.get("PRECTOTCORR") or {})
         self._solar.update(data.get("ALLSKY_SFC_SW_DWN") or {})
+        self._ws10m.update(data.get("WS10M") or {})
+        self._wd10m.update(data.get("WD10M") or {})
         cur = start_d
         while cur <= end_d:
             self._fetched_days.add(cur.strftime("%Y%m%d"))
@@ -441,6 +472,7 @@ class NasaPowerWeatherProvider(TemperatureModel):
         dt: datetime,
         elevation_m: float | None = None,
         lat: float | None = None,
+        lon: float | None = None,
     ) -> float:
         hdt = self._hist_dt(dt)
         self._ensure_day(hdt)
@@ -458,6 +490,34 @@ class NasaPowerWeatherProvider(TemperatureModel):
             lapse = -6.5 * ((elevation_m - self.reference_elevation_m) / 1000.0)
         lat_shift = -0.75 * (lat - self.raw_lat) if lat is not None else 0.0
         return round(max(MIN_AMBIENT_TEMP_C, base_c + lapse + lat_shift), 2)
+
+    def wind_at(
+        self,
+        dt: datetime,
+        lat: float | None = None,
+        lon: float | None = None,
+        is_highway: bool = True,
+    ) -> tuple[float, float]:
+        """Return road-height (z=1.8 m) wind speed (m/s) & direction FROM (deg) using Hellman power law."""
+        hdt = self._hist_dt(dt)
+        self._ensure_day(hdt)
+        k0 = hdt.strftime("%Y%m%d%H")
+        k1 = (hdt + timedelta(hours=1)).strftime("%Y%m%d%H")
+        ws0 = self._ws10m.get(k0)
+        wd0 = self._wd10m.get(k0)
+        if ws0 is None or wd0 is None:
+            return self.fallback.wind_at(dt, lat=lat, lon=lon, is_highway=is_highway)
+        ws1 = self._ws10m.get(k1, ws0)
+        wd1 = self._wd10m.get(k1, wd0)
+        frac = (hdt.minute * 60.0 + hdt.second) / 3600.0
+        ws10 = max(0.0, ws0 + frac * (ws1 - ws0))
+        r0, r1 = math.radians(wd0), math.radians(wd1)
+        vx = (1.0 - frac) * math.sin(r0) + frac * math.sin(r1)
+        vy = (1.0 - frac) * math.cos(r0) + frac * math.cos(r1)
+        wd_deg = (math.degrees(math.atan2(vx, vy)) + 360.0) % 360.0
+        alpha = 0.16 if is_highway else 0.28
+        v_road = ws10 * ((1.8 / 10.0) ** alpha)
+        return round(v_road, 2), round(wd_deg, 1)
 
     def solar_irradiance_at(
         self,
@@ -516,6 +576,198 @@ class NasaPowerWeatherProvider(TemperatureModel):
         if eff_precip >= 0.30:
             return "rain"
         return "dry"
+
+
+class CorridorWeatherModel(TemperatureModel):
+    """Spatially interpolated multi-station weather model for long/cross-country corridors (> 180 km).
+
+    Samples 2-5 unique NASA POWER (or climatology) grid stations along the route, prefetches them
+    once in parallel, and interpolates temperature, wind vector, solar irradiance, and historical
+    road conditions smoothly by (lat, lon) along the trip.
+    """
+
+    def __init__(
+        self,
+        stations: list[tuple[float, float, TemperatureModel]],
+        name: str = "nasa_power_corridor",
+    ) -> None:
+        if not stations:
+            raise ValueError("CorridorWeatherModel requires at least one station")
+        self.name = name
+        self.stations = stations
+
+    def _weights(self, lat: float | None, lon: float | None) -> list[float]:
+        n = len(self.stations)
+        if n == 1 or lat is None or lon is None:
+            return [1.0] + [0.0] * (n - 1)
+        cos_lat = max(0.2, math.cos(math.radians(lat)))
+        inv_d2: list[float] = []
+        for s_lat, s_lon, _ in self.stations:
+            d2 = (lat - s_lat) ** 2 + ((lon - s_lon) * cos_lat) ** 2
+            if d2 < 1e-6:
+                return [1.0 if (sl == s_lat and slo == s_lon) else 0.0 for sl, slo, _ in self.stations]
+            inv_d2.append(1.0 / d2)
+        tot = sum(inv_d2)
+        return [w / tot for w in inv_d2]
+
+    def _nearest_station(self, lat: float | None, lon: float | None) -> TemperatureModel:
+        if len(self.stations) == 1 or lat is None or lon is None:
+            return self.stations[0][2]
+        cos_lat = max(0.2, math.cos(math.radians(lat)))
+        best = min(
+            self.stations,
+            key=lambda st: (lat - st[0]) ** 2 + ((lon - st[1]) * cos_lat) ** 2,
+        )
+        return best[2]
+
+    def prefetch_window(
+        self,
+        start_dt: datetime,
+        end_dt: datetime,
+        lat: float | None = None,
+        lon: float | None = None,
+    ) -> None:
+        if len(self.stations) == 1:
+            self.stations[0][2].prefetch_window(start_dt, end_dt)
+            return
+        with ThreadPoolExecutor(max_workers=min(5, len(self.stations))) as ex:
+            futs = [ex.submit(st.prefetch_window, start_dt, end_dt) for _, _, st in self.stations]
+            for f in futs:
+                try:
+                    f.result()
+                except Exception:
+                    pass
+
+    def temperature_at(
+        self,
+        dt: datetime,
+        elevation_m: float | None = None,
+        lat: float | None = None,
+        lon: float | None = None,
+    ) -> float:
+        ws = self._weights(lat, lon)
+        val = sum(
+            w * st.temperature_at(dt, elevation_m=elevation_m, lat=lat, lon=lon)
+            for w, (_, _, st) in zip(ws, self.stations)
+            if w > 1e-4
+        )
+        return round(max(MIN_AMBIENT_TEMP_C, val), 2)
+
+    def wind_at(
+        self,
+        dt: datetime,
+        lat: float | None = None,
+        lon: float | None = None,
+        is_highway: bool = True,
+    ) -> tuple[float, float]:
+        ws = self._weights(lat, lon)
+        ux = 0.0
+        uy = 0.0
+        for w, (_, _, st) in zip(ws, self.stations):
+            if w <= 1e-4:
+                continue
+            spd, deg = st.wind_at(dt, lat=lat, lon=lon, is_highway=is_highway)
+            rad = math.radians(deg)
+            ux += w * spd * math.sin(rad)
+            uy += w * spd * math.cos(rad)
+        spd_out = math.hypot(ux, uy)
+        deg_out = (math.degrees(math.atan2(ux, uy)) + 360.0) % 360.0 if spd_out > 1e-3 else 0.0
+        return round(spd_out, 2), round(deg_out, 1)
+
+    def solar_irradiance_at(
+        self,
+        dt: datetime,
+        lat: float | None = None,
+        lon: float | None = None,
+    ) -> float:
+        ws = self._weights(lat, lon)
+        val = sum(
+            w * st.solar_irradiance_at(dt, lat=lat, lon=lon)
+            for w, (_, _, st) in zip(ws, self.stations)
+            if w > 1e-4
+        )
+        return round(max(0.0, val), 1)
+
+    def condition_at(
+        self,
+        dt: datetime,
+        elevation_m: float | None = None,
+        lat: float | None = None,
+        lon: float | None = None,
+    ) -> str | None:
+        return self._nearest_station(lat, lon).condition_at(dt, elevation_m=elevation_m, lat=lat, lon=lon)
+
+
+def get_corridor_temperature_model(
+    points: list[tuple[float, float]],
+    mode: str = "nasa_power",
+    reference_elevation_m: float = 195.0,
+    seed: int = 83,
+    cache_dir: Path | str = "cache",
+    max_stations: int = 5,
+) -> TemperatureModel:
+    """Create a CorridorWeatherModel for routes spanning > 180 km, or a single station otherwise."""
+    if not points:
+        return get_temperature_model(mode=mode, reference_elevation_m=reference_elevation_m, seed=seed, cache_dir=cache_dir)
+    mid_lat = sum(p[0] for p in points) / len(points)
+    mid_lon = sum(p[1] for p in points) / len(points)
+    if len(points) < 2 or mode not in ("nasa_power", "historical", "climatology"):
+        return get_temperature_model(
+            mode=mode, reference_elevation_m=reference_elevation_m, seed=seed,
+            lat=mid_lat, lon=mid_lon, cache_dir=cache_dir,
+        )
+
+    def _dist_km(a: tuple[float, float], b: tuple[float, float]) -> float:
+        cos_l = max(0.2, math.cos(math.radians(0.5 * (a[0] + b[0]))))
+        return math.hypot((b[0] - a[0]) * 111.32, (b[1] - a[1]) * 111.32 * cos_l)
+
+    cum = [0.0]
+    for p0, p1 in zip(points[:-1], points[1:]):
+        cum.append(cum[-1] + _dist_km(p0, p1))
+    total_km = cum[-1]
+    if total_km < 180.0:
+        return get_temperature_model(
+            mode=mode, reference_elevation_m=reference_elevation_m, seed=seed,
+            lat=mid_lat, lon=mid_lon, cache_dir=cache_dir,
+        )
+
+    n_target = min(max_stations, max(2, int(round(total_km / 350.0)) + 1))
+    targets = np.linspace(0.0, total_km, n_target)
+    sampled: list[tuple[float, float]] = []
+    seen_grid: set[tuple[float, float]] = set()
+    for d_t in targets:
+        idx = int(np.searchsorted(cum, d_t, side="right")) - 1
+        idx = max(0, min(len(points) - 2, idx))
+        seg_len = max(1e-6, cum[idx + 1] - cum[idx])
+        frac = max(0.0, min(1.0, (float(d_t) - cum[idx]) / seg_len))
+        la = points[idx][0] + frac * (points[idx + 1][0] - points[idx][0])
+        lo = points[idx][1] + frac * (points[idx + 1][1] - points[idx][1])
+        gkey = (round(la * 2.0) / 2.0, round(lo * 2.0) / 2.0)
+        if gkey not in seen_grid:
+            seen_grid.add(gkey)
+            sampled.append((la, lo))
+
+    if len(sampled) <= 1:
+        return get_temperature_model(
+            mode=mode, reference_elevation_m=reference_elevation_m, seed=seed,
+            lat=mid_lat, lon=mid_lon, cache_dir=cache_dir,
+        )
+    stations = [
+        (
+            la,
+            lo,
+            get_temperature_model(
+                mode=mode,
+                reference_elevation_m=reference_elevation_m,
+                seed=seed,
+                lat=la,
+                lon=lo,
+                cache_dir=cache_dir,
+            ),
+        )
+        for la, lo in sampled
+    ]
+    return CorridorWeatherModel(stations=stations, name=f"{mode}_corridor")
 
 
 SEASON_PRESETS: dict[str, dict[str, float]] = {

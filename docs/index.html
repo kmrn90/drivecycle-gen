@@ -1017,6 +1017,16 @@
                 <label>Towing Load <span id="loadVal" style="color:var(--accent)">0 lb (No Trailer)</span></label>
                 <input id="loadRange" type="range" min="0" max="12000" step="500" value="0" />
               </div>
+              <div id="trailerTypeWrap" class="field route-only hidden">
+                <label>Trailer Type <span id="trailerRlHint" style="color:var(--muted);font-weight:500;">~1.0x road load @ 70 mph</span></label>
+                <select id="trailerTypeSel">
+                  <option value="auto" selected>Auto (SAE J2807)</option>
+                  <option value="flatbed">Flatbed / Low Profile</option>
+                  <option value="boat_utility">Boat / Open Utility</option>
+                  <option value="enclosed_camper">Enclosed / Travel Trailer</option>
+                  <option value="tall_rv">Tall Box / 5th-Wheel RV</option>
+                </select>
+              </div>
             </div>
           </div>
 
@@ -1626,7 +1636,11 @@ function updateConfigSummaryCards() {
     const vt = $('vehTypeSel').value.toUpperCase();
     const towLbs = getTrailerWeightLbs();
     const parts = [seg, vt];
-    if (activeMode !== 'fleet' && towLbs > 0) parts.push(`+${fmtTowCompact(towLbs)} tow`);
+    if (activeMode !== 'fleet' && towLbs > 0) {
+      const tType = ($('trailerTypeSel') && $('trailerTypeSel').value) || 'auto';
+      const tShort = tType === 'auto' ? 'tow' : ({ flatbed: 'flatbed', boat_utility: 'boat', enclosed_camper: 'camper', tall_rv: 'RV' }[tType] || 'tow');
+      parts.push(`+${fmtTowCompact(towLbs)} ${tShort}`);
+    }
     $('cfgVehVal').textContent = parts.join(' · ');
   }
   if ($('cfgThermalVal')) {
@@ -1696,6 +1710,7 @@ function syncModeUI() {
   if ($('fleetStatsPanel')) $('fleetStatsPanel').classList.toggle('hidden', activeMode !== 'fleet');
   if (activeMode === 'fleet') $('stopsBox').classList.add('hidden');
   if (activeMode !== 'fleet' && $('accFleet')) $('accFleet').classList.remove('open');
+  updateLoadLabel();
   updateFleetControlVisibility();
   updateConfigSummaryCards();
   updateFleetMapOverlay();
@@ -2927,6 +2942,29 @@ function fmtTowCompact(lbs) {
   return `${Math.round(lbs).toLocaleString()} lb`;
 }
 
+const TRAILER_AERO_MULT = { auto: 1.00, flatbed: 0.50, boat_utility: 0.78, enclosed_camper: 1.08, tall_rv: 1.28 };
+
+function saeJ2807FrontalAreaSqft(lbs) {
+  const w = Math.max(0, Math.min(12000, lbs));
+  if (w <= 2000) return (w / 2000) * 20;
+  if (w <= 5000) return 20 + ((w - 2000) / 3000) * 20;
+  if (w <= 10000) return 40 + ((w - 5000) / 5000) * 20;
+  return 60 + ((w - 10000) / 2000) * 15;
+}
+
+function clientTowingRoadLoadMult70(lbs, trailerType = 'auto') {
+  if (lbs <= 0) return 1.0;
+  const vSeg = ($('vehSegSel') && $('vehSegSel').value) || 'midsize_suv';
+  const cfg = (appConfig && appConfig.vehicle_segments && appConfig.vehicle_segments[vSeg]) || { etw_lbs: 4750, a_lbf: 37.2, b_lbf_mph: 0.21, c_lbf_mph2: 0.0242 };
+  const baseA = cfg.a_lbf || 37.2, baseB = cfg.b_lbf_mph || 0.21, baseC = cfg.c_lbf_mph2 || 0.0242;
+  const baseF = Math.max(1, baseA + baseB * 70 + baseC * 4900);
+  const aEff = baseA + 0.009 * lbs;
+  const bEff = baseB * (1 + 0.45 * (lbs / Math.max(2000, cfg.etw_lbs || 4750)));
+  const area = saeJ2807FrontalAreaSqft(lbs);
+  const cEff = baseC + 0.00085 * area * (TRAILER_AERO_MULT[trailerType] || 1.0);
+  return (aEff + bEff * 70 + cEff * 4900) / baseF;
+}
+
 function updateLoadLabel() {
   const lbs = getTrailerWeightLbs();
   let tag = 'No Trailer';
@@ -2937,6 +2975,14 @@ function updateLoadLabel() {
   else tag = 'Heavy Tow';
   const disp = lbs <= 0 ? (unitSystem === 'si' ? '0 kg' : '0 lb') : fmtTowCompact(lbs);
   if ($('loadVal')) $('loadVal').textContent = `${disp} (${tag})`;
+  if ($('trailerTypeWrap')) {
+    $('trailerTypeWrap').classList.toggle('hidden', activeMode === 'fleet' || lbs <= 0);
+  }
+  if ($('trailerRlHint')) {
+    const tType = ($('trailerTypeSel') && $('trailerTypeSel').value) || 'auto';
+    const rlM = clientTowingRoadLoadMult70(lbs, tType);
+    $('trailerRlHint').textContent = `~${rlM.toFixed(2)}x road load @ 70 mph`;
+  }
 }
 
 function getDefaultAuxColdPeakKw() {
@@ -3169,7 +3215,10 @@ function resynthesizeClientDemo() {
   const initFlR = vType === 'bev' ? 0 : (segCfg.default_fuel_range_mi || 430);
   const therm = getVehicleThermalSettings();
   const coldRlF = clientColdRoadLoadMult(avgT, therm.cold_road_load_scale);
-  const burnMult = (1.0 + 0.35 * towEx) * coldRlF;
+  const towLbs = getTrailerWeightLbs();
+  const tType = ($('trailerTypeSel') && $('trailerTypeSel').value) || 'auto';
+  const towRlMult = towLbs > 0 ? clientTowingRoadLoadMult70(towLbs, tType) : 1.0;
+  const burnMult = towRlMult * coldRlF;
 
   const evArr = [], flArr = [], totArr = [], pctArr = [], auxArr = [];
   const t0Prof = (out.prof.time_s && out.prof.time_s[0]) || 0;
@@ -4404,6 +4453,7 @@ async function runSimulation() {
         condition: $('condSel').value,
         load_factor: getLoadFactorFromUi(),
         trailer_weight_lbs: getTrailerWeightLbs(),
+        trailer_type: ($('trailerTypeSel') && $('trailerTypeSel').value) || 'auto',
         vehicle_segment: $('vehSegSel').value,
         vehicle_type: $('vehTypeSel').value,
         ev_range_mi: $('evRangeInput').value.trim() ? parseFloat($('evRangeInput').value) : null,
@@ -4424,6 +4474,7 @@ async function runSimulation() {
         condition: $('condSel').value,
         load_factor: getLoadFactorFromUi(),
         trailer_weight_lbs: getTrailerWeightLbs(),
+        trailer_type: ($('trailerTypeSel') && $('trailerTypeSel').value) || 'auto',
         vehicle_segment: $('vehSegSel').value,
         vehicle_type: $('vehTypeSel').value,
         ev_range_mi: $('evRangeInput').value.trim() ? parseFloat($('evRangeInput').value) : null,
@@ -4565,12 +4616,17 @@ function renderRoutePayload(payload, fitMap = false) {
     ? (s.stop_min >= 120 ? `+ ${(s.stop_min / 60).toFixed(1)} hr stop` : `+ ${s.stop_min.toFixed(1)} min stop`)
     : 'Non-stop';
 
+  const hwMps = Number(s.mean_headwind_mps || 0);
+  const hwKph = Math.abs(hwMps) * 3.6;
+  const windStr = Math.abs(hwMps) >= 0.4
+    ? ` · ${hwMps > 0 ? '+' : '-'}${fmtSpd(hwKph)} ${hwMps > 0 ? 'headwind' : 'tailwind'}`
+    : '';
   renderKPIs([
     ['Distance', fmtDist(s.distance_km), `${payload.legs.length} leg(s)`],
     ['Drive / Stop Time', driveHrs, stopStr],
     ['Avg / Max Speed', fmtSpd(s.mean_speed_kph), `Peak ${fmtSpd(s.max_speed_kph)}`],
     ['Elevation & Grade', `+${fmtElev(s.elevation_gain_m)}`, `[${s.grade_min_pct.toFixed(1)}%, +${s.grade_max_pct.toFixed(1)}%]`],
-    ['Surface & Temp', `${s.weather_condition} (μ=${Number(s.road_friction_mu).toFixed(2)})`, `${fmtTemp(s.amb_temp_mean_c)}${s.cold_soak_active ? ' · Cold Soak' : ''}`],
+    ['Surface & Temp', `${s.weather_condition} (μ=${Number(s.road_friction_mu).toFixed(2)})`, `${fmtTemp(s.amb_temp_mean_c)}${windStr}${s.cold_soak_active ? ' · Cold Soak' : ''}`],
     formatDynamicsKpi(s),
   ]);
 
@@ -6264,7 +6320,7 @@ document.querySelectorAll('.tab').forEach(btn => btn.addEventListener('click', (
 }));
 $('regionSel').addEventListener('change', () => { $('cliCode').textContent = buildCliCommand(); noteInputChangedWhileRunning(); });
 $('loadRange').addEventListener('input', () => { updateLoadLabel(); updateConfigSummaryCards(); $('cliCode').textContent = buildCliCommand(); noteInputChangedWhileRunning(); });
-['dtInput', 'styleSel', 'trafficSel', 'condSel', 'weatherSel', 'stopModeSel', 'autoKmInput', 'dwellInput', 'maxDriveHrsInput', 'vehSegSel', 'vehTypeSel', 'evRangeInput', 'cadenceSel', 'coldIdleCheck', 'coldIdleMaxInput', 'coldRlRange', 'auxColdRange', 'auxHotRange', 'fleetDrivers', 'fleetDays', 'fleetStartDate', 'seedInput', 'fleetSeedInput', 'snapCheck', 'highDetailOsmnx']
+['dtInput', 'styleSel', 'trafficSel', 'condSel', 'weatherSel', 'stopModeSel', 'autoKmInput', 'dwellInput', 'maxDriveHrsInput', 'vehSegSel', 'vehTypeSel', 'trailerTypeSel', 'evRangeInput', 'cadenceSel', 'coldIdleCheck', 'coldIdleMaxInput', 'coldRlRange', 'auxColdRange', 'auxHotRange', 'fleetDrivers', 'fleetDays', 'fleetStartDate', 'seedInput', 'fleetSeedInput', 'snapCheck', 'highDetailOsmnx']
   .forEach(id => {
     const el = $(id);
     if (!el) return;
@@ -6335,10 +6391,11 @@ $('themeBtn').addEventListener('click', () => {
 $('csvBtn').addEventListener('click', () => {
   if (!currentPayload) return;
   const p = currentPayload.prof;
-  const rows = ['time_s,dist_km,speed_kph,elev_m,grade_pct,ambient_temp_c,wheel_power_kw,aux_power_kw,ev_range_mi,fuel_range_mi,energy_pct,plugged_in,charger_kw,lat,lon'];
+  const rows = ['time_s,dist_km,speed_kph,elev_m,grade_pct,ambient_temp_c,headwind_mps,wheel_power_kw,aux_power_kw,ev_range_mi,fuel_range_mi,energy_pct,plugged_in,charger_kw,lat,lon'];
   for (let i = 0; i < p.dist_km.length; i++) {
     rows.push([
       p.time_s[i], p.dist_km[i], p.speed_kph[i], p.elev_m[i], p.grade_pct[i], p.temp_c[i],
+      (p.headwind_mps && p.headwind_mps[i]) ?? 0,
       (p.wheel_power_kw && p.wheel_power_kw[i]) ?? 0,
       (p.aux_power_kw && p.aux_power_kw[i]) ?? 0,
       (p.ev_range_mi && p.ev_range_mi[i]) ?? 0,

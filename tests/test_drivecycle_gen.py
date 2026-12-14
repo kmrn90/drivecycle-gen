@@ -1893,3 +1893,80 @@ def test_only_bev_auto_charges_and_phev_rare_workplace_charging() -> None:
             assert all(s.plugged_in and not s.refueled for s in soaks)
         else:
             assert all((not s.plugged_in) and s.refueled for s in soaks), f"{vtype} must only refuel, never auto-stop to charge"
+
+
+def test_sae_j2807_towing_road_load_wind_aero_and_corridor_climate() -> None:
+    """Verify SAE J2807 towing road-load curve, trailer profile ordering, wind aero, and CorridorWeatherModel."""
+    from drivecycle_gen.models import DriveCycle
+    from drivecycle_gen.vehicle import build_vehicle_spec, estimate_cycle_energy, towing_road_load_coeffs
+    from drivecycle_gen.weather import (
+        CorridorWeatherModel,
+        DiurnalTemperatureModel,
+        get_corridor_temperature_model,
+    )
+
+    truck = build_vehicle_spec(segment="light_duty_truck", vehicle_type="bev")
+    c0 = towing_road_load_coeffs(truck, 0.0, "auto")
+    c5 = towing_road_load_coeffs(truck, 5000.0, "auto")
+    c10 = towing_road_load_coeffs(truck, 10000.0, "auto")
+    c12 = towing_road_load_coeffs(truck, 12000.0, "auto")
+    assert c0["road_load_mult_70mph"] == 1.0
+    assert 1.80 <= c5["road_load_mult_70mph"] <= 2.15
+    assert 2.40 <= c10["road_load_mult_70mph"] <= 2.85
+    assert c12["road_load_mult_70mph"] > c10["road_load_mult_70mph"]
+
+    # Trailer profile ordering at 7,500 lb
+    mults = [
+        towing_road_load_coeffs(truck, 7500.0, t)["road_load_mult_70mph"]  # type: ignore[arg-type]
+        for t in ("flatbed", "boat_utility", "auto", "enclosed_camper", "tall_rv")
+    ]
+    assert mults == sorted(mults) and mults[0] < mults[-1]
+
+    # Headwind > crosswind > calm > tailwind on steady 70 mph (31.3 m/s) flat cruise
+    n = 120
+    t_s = np.arange(n, dtype=float)
+    v_mps = np.full(n, 31.3, dtype=float)
+    z = np.zeros(n, dtype=float)
+    amb = np.full(n, 20.0, dtype=float)
+
+    def _run_wind(hw: float, cw: float, tow_lbs: float = 0.0, ttype: str = "auto") -> float:
+        cyc = DriveCycle(
+            trip_id="wind_test",
+            time_s=t_s,
+            vel_mps=v_mps,
+            accel_mps2=z,
+            grade_pct=z,
+            ambient_temp_c=amb,
+            dt_s=1.0,
+            headwind_mps=np.full(n, hw, dtype=float),
+            crosswind_mps=np.full(n, cw, dtype=float),
+        )
+        res = estimate_cycle_energy(cyc, truck, trailer_weight_lbs=tow_lbs, trailer_type=ttype)  # type: ignore[arg-type]
+        return float(np.mean(res["wheel_power_kw"]))
+
+    p_tail = _run_wind(-8.0, 0.0)
+    p_calm = _run_wind(0.0, 0.0)
+    p_cross = _run_wind(0.0, 8.0)
+    p_head = _run_wind(8.0, 0.0)
+    assert p_tail < p_calm < p_cross < p_head
+
+    # Tall RV experiences much higher road load & crosswind yaw penalty than flatbed
+    p_flat = _run_wind(0.0, 8.0, tow_lbs=7500.0, ttype="flatbed")
+    p_rv = _run_wind(0.0, 8.0, tow_lbs=7500.0, ttype="tall_rv")
+    assert p_rv > p_flat * 1.25
+
+    # CorridorWeatherModel spatial interpolation across long corridor
+    st_cold = DiurnalTemperatureModel(name="cold", mean_c=-10.0, diurnal_half_amp_c=0.0, synoptic_amp_c=0.0)
+    st_hot = DiurnalTemperatureModel(name="hot", mean_c=38.0, diurnal_half_amp_c=0.0, synoptic_amp_c=0.0)
+    cm = CorridorWeatherModel([(42.33, -83.05, st_cold), (33.45, -112.07, st_hot)])
+    dt_t = datetime(2026, 7, 15, 14, 0)
+    t_det = cm.temperature_at(dt_t, lat=42.33, lon=-83.05)
+    t_phx = cm.temperature_at(dt_t, lat=33.45, lon=-112.07)
+    t_mid = cm.temperature_at(dt_t, lat=37.89, lon=-97.56)
+    assert t_det < 0.0 and t_phx > 30.0 and (t_det + 10.0 < t_mid < t_phx - 10.0)
+
+    # Factory chooses CorridorWeatherModel for Detroit -> LA, single station for 15 km local trip
+    long_m = get_corridor_temperature_model([(42.33, -83.05), (39.74, -104.99), (34.05, -118.24)], mode="climatology")
+    short_m = get_corridor_temperature_model([(42.33, -83.05), (42.45, -83.14)], mode="climatology")
+    assert isinstance(long_m, CorridorWeatherModel) and len(long_m.stations) >= 3
+    assert not isinstance(short_m, CorridorWeatherModel)

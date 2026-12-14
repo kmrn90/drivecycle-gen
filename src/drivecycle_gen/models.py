@@ -198,6 +198,7 @@ VehicleSegment = Literal[
 ]
 VehicleType = Literal["bev", "phev", "hybrid", "ice"]
 PlugInCadence = Literal["every_day", "every_other_day", "every_3_days", "workplace", "never"]
+TrailerType = Literal["auto", "flatbed", "boat_utility", "enclosed_camper", "tall_rv"]
 
 
 class VehicleSpec(BaseModel):
@@ -279,6 +280,8 @@ class DriveCycle:
     refueling: np.ndarray | None = None
     wheel_power_kw: np.ndarray | None = None
     aux_power_kw: np.ndarray | None = None
+    headwind_mps: np.ndarray | None = None
+    crosswind_mps: np.ndarray | None = None
     est_range_mi: np.ndarray | None = None
     ev_range_rem_mi: np.ndarray | None = None
     fuel_range_rem_mi: np.ndarray | None = None
@@ -315,6 +318,8 @@ class DriveCycle:
         ref_new = np.round(np.interp(t_new, self.time_s, self.refueling)) if self.refueling is not None else None
         wp_new = np.interp(t_new, self.time_s, self.wheel_power_kw) if self.wheel_power_kw is not None else None
         aux_new = np.interp(t_new, self.time_s, self.aux_power_kw) if self.aux_power_kw is not None else None
+        hw_new = np.interp(t_new, self.time_s, self.headwind_mps) if self.headwind_mps is not None else None
+        cw_new = np.interp(t_new, self.time_s, self.crosswind_mps) if self.crosswind_mps is not None else None
         rng_new = np.interp(t_new, self.time_s, self.est_range_mi) if self.est_range_mi is not None else None
         ev_rng_new = np.interp(t_new, self.time_s, self.ev_range_rem_mi) if self.ev_range_rem_mi is not None else None
         fl_rng_new = np.interp(t_new, self.time_s, self.fuel_range_rem_mi) if self.fuel_range_rem_mi is not None else None
@@ -339,6 +344,8 @@ class DriveCycle:
             refueling=ref_new,
             wheel_power_kw=wp_new,
             aux_power_kw=aux_new,
+            headwind_mps=hw_new,
+            crosswind_mps=cw_new,
             est_range_mi=rng_new,
             ev_range_rem_mi=ev_rng_new,
             fuel_range_rem_mi=fl_rng_new,

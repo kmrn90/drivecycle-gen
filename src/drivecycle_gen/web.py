@@ -43,6 +43,7 @@ from drivecycle_gen.routing import (
 from drivecycle_gen.scheduler import GeneratedFleet, GeneratedSchedule, generate_fleet, generate_road_trip
 from drivecycle_gen.stations import CURATED_STATIONS, StationFinder
 from drivecycle_gen.vehicle import EPA_VEHICLE_SEGMENTS, build_vehicle_spec, trailer_lbs_to_load_factor
+from drivecycle_gen.weather import get_corridor_temperature_model, get_temperature_model
 from drivecycle_gen.weather import SEASON_PRESETS, WEATHER_CONDITIONS, get_temperature_model
 
 _MAX_PROFILE_POINTS = 850
@@ -97,6 +98,7 @@ def serialize_schedule_for_ui(
     sl_all: list[float] = []
     wp_all: list[float] = []
     aux_all: list[float] = []
+    hw_all: list[float] = []
     rng_all: list[float] = []
     ev_rng_all: list[float] = []
     fl_rng_all: list[float] = []
@@ -185,6 +187,7 @@ def serialize_schedule_for_ui(
             sl_all.append(round(float(cyc.speed_limit_mps[k] * 3.6), 1) if cyc.speed_limit_mps is not None else 90.0)
             wp_all.append(round(float(cyc.wheel_power_kw[k]), 1) if cyc.wheel_power_kw is not None else 0.0)
             aux_all.append(round(float(cyc.aux_power_kw[k]), 2) if cyc.aux_power_kw is not None else 0.0)
+            hw_all.append(round(float(cyc.headwind_mps[k]), 2) if cyc.headwind_mps is not None else 0.0)
             tot_r = round(float(cyc.est_range_mi[k]), 1) if cyc.est_range_mi is not None else 0.0
             rng_all.append(tot_r)
             if cyc.ev_range_rem_mi is not None:
@@ -273,6 +276,7 @@ def serialize_schedule_for_ui(
                         sl_all.append(0.0)
                         wp_all.append(0.0)
                         aux_all.append(0.0)
+                        hw_all.append(0.0)
                         rng_all.append(r_pt)
                         ev_rng_all.append(ev_pt)
                         fl_rng_all.append(fl_pt)
@@ -317,6 +321,10 @@ def serialize_schedule_for_ui(
         "aux_power_peak_kw": round(max((float(sched.cycles[t.trip_id].metadata.get("aux_power_peak_kw", 0.0)) for t in trips), default=0.0), 2),
         "pre_drive_idle_s": round(sum(float(sched.cycles[t.trip_id].metadata.get("pre_drive_idle_s", 0.0)) for t in trips), 1),
         "cold_road_load_mean_mult": round(float(np.mean([sched.cycles[t.trip_id].metadata.get("cold_road_load_mean_mult", 1.0) for t in trips])), 3) if trips else 1.0,
+        "trailer_weight_lbs": round(float(first_cyc.metadata.get("trailer_weight_lbs", 0.0)), 0) if first_cyc else 0.0,
+        "trailer_type": str(first_cyc.metadata.get("trailer_type", "auto")) if first_cyc else "auto",
+        "road_load_mult_70mph": round(float(first_cyc.metadata.get("road_load_mult_70mph", 1.0)), 2) if first_cyc else 1.0,
+        "mean_headwind_mps": round(float(np.mean([sched.cycles[t.trip_id].metadata.get("mean_headwind_mps", 0.0) for t in trips])), 2) if trips else 0.0,
         "trip_ev_kwh": total_ev_kwh,
         "trip_fuel_gal": total_fuel_gal,
         "trip_regen_kwh": total_regen_kwh,
@@ -356,6 +364,7 @@ def serialize_schedule_for_ui(
             "speed_limit_kph": sl_all,
             "wheel_power_kw": wp_all,
             "aux_power_kw": aux_all,
+            "headwind_mps": hw_all,
             "est_range_mi": rng_all,
             "ev_range_mi": ev_rng_all,
             "fuel_range_mi": fl_rng_all,
@@ -650,8 +659,12 @@ class _StudioState:
             aux_cold_scale=float(body.get("aux_cold_scale", 1.0)),
             aux_hot_scale=float(body.get("aux_hot_scale", 1.0)),
         )
-        if body.get("trailer_weight_lbs") not in (None, ""):
-            load_factor = trailer_lbs_to_load_factor(float(body["trailer_weight_lbs"]), vspec.etw_lbs)
+        trailer_lbs = float(body["trailer_weight_lbs"]) if body.get("trailer_weight_lbs") not in (None, "") else None
+        trailer_type = str(body.get("trailer_type") or "auto")
+        if trailer_type not in ("auto", "flatbed", "boat_utility", "enclosed_camper", "tall_rv"):
+            trailer_type = "auto"
+        if trailer_lbs is not None:
+            load_factor = trailer_lbs_to_load_factor(trailer_lbs, vspec.etw_lbs)
 
         rng = np.random.default_rng(seed)
         if progress is not None:
@@ -694,6 +707,8 @@ class _StudioState:
                         plug_at_stops=False,
                         refuel_at_stops=False,
                         grade_load_factor=load_factor,
+                        trailer_weight_lbs=trailer_lbs,
+                        trailer_type=trailer_type,  # type: ignore[arg-type]
                         vehicle=vspec,
                         auto_vehicle_stops=False,
                         max_daily_drive_hours=0.0,
@@ -721,6 +736,8 @@ class _StudioState:
                             plug_at_stops=False,
                             refuel_at_stops=False,
                             grade_load_factor=load_factor,
+                            trailer_weight_lbs=trailer_lbs,
+                            trailer_type=trailer_type,  # type: ignore[arg-type]
                             vehicle=vspec,
                             auto_vehicle_stops=False,
                             max_daily_drive_hours=0.0,
@@ -746,12 +763,11 @@ class _StudioState:
             return payload
 
         style_obj = sample_driver_style(rng) if style_name == "sample" else get_driving_style(style_name)
-        temp_model = get_temperature_model(
+        temp_model = get_corridor_temperature_model(
+            points=[(p.lat, p.lon) for p in all_pts],
             mode=weather_mode,
             reference_elevation_m=region.reference_elevation_m,
             seed=seed,
-            lat=0.5 * (orig.lat + dest.lat),
-            lon=0.5 * (orig.lon + dest.lon),
             cache_dir=self.cache_dir,
         )
         temp_model.prefetch_window(dt, dt + timedelta(days=1))
@@ -783,6 +799,8 @@ class _StudioState:
                 rng=rng,
                 bottlenecks=region.bottlenecks,
                 grade_load_factor=load_factor,
+                trailer_weight_lbs=trailer_lbs,
+                trailer_type=trailer_type,  # type: ignore[arg-type]
                 weather_condition=condition,
                 vehicle=vspec,
             )
@@ -876,8 +894,12 @@ class _StudioState:
             aux_cold_scale=float(body.get("aux_cold_scale", 1.0)),
             aux_hot_scale=float(body.get("aux_hot_scale", 1.0)),
         )
-        if body.get("trailer_weight_lbs") not in (None, ""):
-            load_factor = trailer_lbs_to_load_factor(float(body["trailer_weight_lbs"]), vspec.etw_lbs)
+        trailer_lbs = float(body["trailer_weight_lbs"]) if body.get("trailer_weight_lbs") not in (None, "") else None
+        trailer_type = str(body.get("trailer_type") or "auto")
+        if trailer_type not in ("auto", "flatbed", "boat_utility", "enclosed_camper", "tall_rv"):
+            trailer_type = "auto"
+        if trailer_lbs is not None:
+            load_factor = trailer_lbs_to_load_factor(trailer_lbs, vspec.etw_lbs)
 
         if progress is not None:
             progress.report(8.0, "Selecting hybrid routing backend…", force=True)
@@ -902,6 +924,8 @@ class _StudioState:
                 plug_at_stops=plug,
                 refuel_at_stops=refuel,
                 grade_load_factor=load_factor,
+                trailer_weight_lbs=trailer_lbs,
+                trailer_type=trailer_type,  # type: ignore[arg-type]
                 vehicle=vspec,
                 auto_stop_interval_km=auto_km_f,
                 max_daily_drive_hours=max_hrs_f,
