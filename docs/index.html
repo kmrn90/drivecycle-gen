@@ -310,6 +310,229 @@
       vertical-align: middle;
       margin-right: 4px;
     }
+    /* Option A: Compact Config Summary Cards + Slide-Over Settings Drawer */
+    .cfg-stack {
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+      margin-top: 2px;
+    }
+    .cfg-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      width: 100%;
+      padding: 8px 10px;
+      text-align: left;
+      background: var(--bg);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      cursor: pointer;
+      transition: border-color 120ms ease, background 120ms ease;
+    }
+    .cfg-row:hover {
+      border-color: var(--accent);
+      background: var(--hover);
+    }
+    .cfg-row-main {
+      display: flex;
+      flex-direction: column;
+      gap: 1px;
+      min-width: 0;
+    }
+    .cfg-row-title {
+      font-size: 10.5px;
+      font-weight: 700;
+      text-transform: uppercase;
+      letter-spacing: 0.03em;
+      color: var(--muted);
+    }
+    .cfg-row-val {
+      font-size: 12px;
+      font-weight: 600;
+      color: var(--fg);
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+    .cfg-row-edit {
+      font-size: 11px;
+      font-weight: 600;
+      color: var(--accent);
+      white-space: nowrap;
+      flex-shrink: 0;
+    }
+    .sticky-actions {
+      display: flex;
+      flex-direction: column;
+      gap: 7px;
+      padding-top: 8px;
+      margin-top: 2px;
+      border-top: 1px solid var(--border);
+    }
+    .util-btn-row {
+      display: grid;
+      grid-template-columns: repeat(4, 1fr);
+      gap: 6px;
+    }
+    .util-btn-row button {
+      padding: 5px 6px;
+      font-size: 11.5px;
+      font-weight: 600;
+    }
+    .grid3 {
+      display: grid;
+      grid-template-columns: 1fr 1fr 1.25fr;
+      gap: 8px;
+    }
+    .drawer-backdrop {
+      position: fixed;
+      inset: 0;
+      background: rgba(15, 23, 42, 0.34);
+      backdrop-filter: blur(1px);
+      z-index: 1190;
+      opacity: 0;
+      pointer-events: none;
+      transition: opacity 160ms ease;
+    }
+    .drawer-backdrop.open {
+      opacity: 1;
+      pointer-events: auto;
+    }
+    .settings-drawer {
+      position: fixed;
+      top: 0;
+      right: 0;
+      bottom: 0;
+      width: 440px;
+      max-width: 94vw;
+      background: var(--card);
+      border-left: 1px solid var(--border);
+      box-shadow: -12px 0 32px rgba(15, 23, 42, 0.18);
+      z-index: 1200;
+      display: flex;
+      flex-direction: column;
+      transform: translateX(100%);
+      transition: transform 200ms cubic-bezier(0.22, 1, 0.36, 1);
+    }
+    .settings-drawer.open {
+      transform: translateX(0);
+    }
+    .drawer-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      padding: 14px 16px 12px;
+      border-bottom: 1px solid var(--border);
+    }
+    .drawer-head h2 {
+      margin: 0;
+      font-size: 15px;
+      font-weight: 700;
+      color: var(--fg);
+    }
+    .drawer-head span {
+      display: block;
+      font-size: 11px;
+      color: var(--muted);
+      margin-top: 2px;
+    }
+    .drawer-tabs {
+      display: flex;
+      gap: 4px;
+      padding: 8px 14px;
+      border-bottom: 1px solid var(--border);
+      background: var(--bg);
+      overflow-x: auto;
+    }
+    .dtab {
+      padding: 5px 10px;
+      font-size: 11.5px;
+      font-weight: 600;
+      border-radius: 6px;
+      border: 1px solid transparent;
+      background: transparent;
+      color: var(--muted);
+      cursor: pointer;
+      white-space: nowrap;
+    }
+    .dtab:hover {
+      color: var(--fg);
+      background: var(--hover);
+    }
+    .dtab.active {
+      background: var(--card);
+      color: var(--accent);
+      border-color: var(--border);
+      box-shadow: 0 1px 2px rgba(15, 23, 42, 0.06);
+    }
+    .drawer-body {
+      flex: 1;
+      overflow-y: auto;
+      padding: 14px 16px;
+      display: flex;
+      flex-direction: column;
+      gap: 14px;
+    }
+    .drawer-pane {
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+    }
+    .drawer-section {
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+      padding: 12px;
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      background: var(--bg);
+    }
+    .drawer-section-title {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      font-size: 11px;
+      font-weight: 700;
+      text-transform: uppercase;
+      letter-spacing: 0.03em;
+      color: var(--muted);
+    }
+    .drawer-note {
+      font-size: 11.5px;
+      color: var(--muted);
+      line-height: 1.4;
+      margin: 0;
+    }
+    .drawer-foot {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      padding: 12px 16px;
+      border-top: 1px solid var(--border);
+      background: var(--bg);
+    }
+    .cli-box-drawer {
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+    }
+    .cli-box-drawer code {
+      display: block;
+      padding: 8px 10px;
+      border-radius: 6px;
+      border: 1px solid var(--border);
+      background: var(--card);
+      font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      font-size: 11px;
+      color: var(--fg);
+      word-break: break-all;
+      line-height: 1.45;
+    }
     select, input[type="text"], input[type="number"], input[type="datetime-local"], input[type="date"] {
       width: 100%;
       padding: 6px 8px;
@@ -666,14 +889,18 @@
           <option value="kph">kph</option>
         </select>
       </div>
-      <span id="modeBadge" class="badge">Connecting…</span>
+      <span id="modeBadge" class="badge" title="Uses cached OSMnx graphs locally and OSRM + DEM globally.">Connecting…</span>
+      <button id="openSettingsBtn" type="button" title="Open Vehicle, Thermal, Weather, and Advanced Settings" style="display:inline-flex;align-items:center;gap:5px;">
+        <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
+        Settings
+      </button>
       <a href="https://github.com/kmrn90/drivecycle-gen" target="_blank" rel="noopener" style="color:var(--muted);text-decoration:none;font-weight:600;font-size:12px;">GitHub ↗</a>
       <button id="themeBtn" type="button">Dark Mode</button>
     </div>
   </header>
 
   <main class="layout">
-    <!-- Left Settings Panel -->
+    <!-- Left Settings Panel (Compact Core Controls + Summary Cards) -->
     <aside class="sidebar">
       <div class="box" style="display:flex;flex-direction:column;gap:10px;">
         <div class="tabs">
@@ -682,9 +909,9 @@
           <button class="tab" data-mode="fleet" type="button">Fleet</button>
         </div>
 
-        <div>
-          <div style="font-size:11px;font-weight:600;color:var(--muted);margin-bottom:5px;">QUICK SCENARIOS</div>
-          <div id="presetStrip" class="preset-strip"></div>
+        <div class="field">
+          <label for="presetSel">Quick Scenario</label>
+          <select id="presetSel" aria-label="Quick Scenario"></select>
         </div>
 
         <div class="field-grid">
@@ -714,6 +941,49 @@
           <div id="fleetRadiusField" class="field full fleet-only hidden">
             <label>Metro Radius <span id="fleetRadiusVal" style="color:var(--accent)">28 km (17 mi)</span></label>
             <input id="fleetRadiusRange" type="range" min="10" max="60" step="2" value="28" />
+          </div>
+
+          <!-- Core Fleet Schedule Row -->
+          <div class="field full fleet-only hidden">
+            <div class="grid3">
+              <div class="field">
+                <label>Drivers</label>
+                <input id="fleetDrivers" type="number" min="2" max="200" value="6" />
+              </div>
+              <div class="field">
+                <label>Days</label>
+                <input id="fleetDays" type="number" min="1" max="14" value="7" />
+              </div>
+              <div class="field">
+                <label>Start Date</label>
+                <input id="fleetStartDate" type="date" value="2026-01-19" />
+              </div>
+            </div>
+          </div>
+          <div class="field full fleet-only hidden">
+            <label>Location Dispersion Mode</label>
+            <select id="fleetDispModeSel">
+              <option value="both" selected>Residential &amp; Work (Spread Both)</option>
+              <option value="residential_only">Residential Only (Shared Workplace)</option>
+            </select>
+          </div>
+          <div id="fleetSharedWorkField" class="field full fleet-only hidden">
+            <label>Shared Workplace <span style="color:var(--muted);font-weight:400;">(optional lock)</span></label>
+            <div class="place-row">
+              <span class="pin-tag" style="background:#d97706;">W</span>
+              <div class="place-input-wrap">
+                <input id="fleetSharedWorkInput" type="text" placeholder="Search office/campus or Auto…" autocomplete="off" />
+                <div id="fleetSharedWorkAc" class="ac-list hidden"></div>
+              </div>
+              <button id="pickSharedWorkBtn" type="button" class="pick-btn" title="Click map to pin shared workplace">
+                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="7"/><line x1="12" y1="2" x2="12" y2="5"/><line x1="12" y1="19" x2="12" y2="22"/><line x1="2" y1="12" x2="5" y2="12"/><line x1="19" y1="12" x2="22" y2="12"/></svg>
+              </button>
+              <button id="clearSharedWorkBtn" type="button" class="mini" title="Clear locked workplace (use Auto)" style="padding:4px 7px;font-size:12px;">×</button>
+            </div>
+          </div>
+          <div class="field full fleet-only hidden">
+            <label>Dispersion <span id="fleetDispVal" style="color:var(--accent)">5 (~20 homes · 12 offices)</span></label>
+            <input id="fleetDispRange" type="range" min="1" max="10" step="1" value="5" />
           </div>
 
           <!-- Google/Apple Maps-style Origin, Stops & Destination (Trip & Road-Trip) -->
@@ -752,7 +1022,7 @@
             <div id="stopsList" style="display:flex;flex-direction:column;gap:6px;"></div>
           </div>
 
-          <div class="field full route-only">
+          <div id="mapHintWrap" class="field full hidden">
             <div id="mapHintBar" class="map-hint-bar">Click map to place pins, or drag them.</div>
           </div>
 
@@ -764,249 +1034,78 @@
           <div class="field route-only">
             <label>Driver Style</label>
             <select id="styleSel">
-              <option value="calm">Calm (25% tier)</option>
-              <option value="moderate" selected>Moderate (55% tier)</option>
-              <option value="aggressive">Aggressive (20% tier)</option>
-              <option value="sample">Sample (25/55/20%)</option>
+              <option value="calm">Calm (25%)</option>
+              <option value="moderate" selected>Moderate (55%)</option>
+              <option value="aggressive">Aggressive (20%)</option>
+              <option value="sample">Sample Mix</option>
             </select>
           </div>
           <div class="field route-only">
-            <label>Traffic Regime</label>
+            <label>Traffic</label>
             <select id="trafficSel">
-              <option value="auto" selected>Auto (Time + Seasonal)</option>
+              <option value="auto" selected>Auto</option>
               <option value="free_flow">Free Flow</option>
               <option value="moderate">Moderate</option>
               <option value="rush_hour">Rush Hour</option>
             </select>
           </div>
+        </div>
 
-          <div class="field">
-            <label>Road Surface / Friction</label>
-            <select id="condSel">
-              <option value="dry" selected>Dry (μ = 0.85)</option>
-              <option value="rain">Rain (μ = 0.62)</option>
-              <option value="heavy_rain">Heavy Rain (μ = 0.48)</option>
-              <option value="snow">Snow (μ = 0.32)</option>
-              <option value="ice">Ice (μ = 0.18)</option>
-              <option value="auto">Auto (Temp-Aware)</option>
-            </select>
-          </div>
-          <div class="field">
-            <label>Ambient Temp Model</label>
-            <select id="weatherSel">
-              <option value="nasa_power" selected>Historical Climate (NASA POWER)</option>
-              <option value="climatology">Climatology (Date)</option>
-              <option value="denver_winter">Denver Winter (~0°C)</option>
-              <option value="denver_summer">Denver Summer (~24°C)</option>
-              <option value="denver_heatwave">Denver Heatwave (~31°C)</option>
-              <option value="desert_summer">Desert Heat / Davis Dam (~40°C)</option>
-              <option value="detroit_winter">Detroit Winter (~-4°C)</option>
-              <option value="detroit_summer">Detroit Summer (~25°C)</option>
-              <option value="detroit_extreme_cold">Extreme Cold (-14°C)</option>
-            </select>
-          </div>
+        <!-- Compact Configuration Summary Cards (click any to open Slide-Over Settings Drawer) -->
+        <div class="cfg-stack">
+          <button id="cfgVehBtn" type="button" class="cfg-row" data-open-tab="vehicle">
+            <div class="cfg-row-main">
+              <span class="cfg-row-title">Vehicle &amp; Thermal</span>
+              <span id="cfgVehVal" class="cfg-row-val">Midsize SUV · BEV · 1.0x</span>
+            </div>
+            <span class="cfg-row-edit">Edit ›</span>
+          </button>
+          <button id="cfgWeatherBtn" type="button" class="cfg-row" data-open-tab="weather">
+            <div class="cfg-row-main">
+              <span class="cfg-row-title">Weather &amp; Road</span>
+              <span id="cfgWeatherVal" class="cfg-row-val">Dry · NASA POWER</span>
+            </div>
+            <span class="cfg-row-edit">Edit ›</span>
+          </button>
+          <button id="cfgFleetMixBtn" type="button" class="cfg-row fleet-only hidden" data-open-tab="fleet">
+            <div class="cfg-row-main">
+              <span class="cfg-row-title">Fleet Mix &amp; Load</span>
+              <span id="cfgFleetMixVal" class="cfg-row-val">Default routines · 0% tow</span>
+            </div>
+            <span class="cfg-row-edit">Edit ›</span>
+          </button>
+          <button id="cfgAdvBtn" type="button" class="cfg-row route-only" data-open-tab="advanced">
+            <div class="cfg-row-main">
+              <span id="cfgAdvTitle" class="cfg-row-title">Advanced &amp; Routing</span>
+              <span id="cfgAdvVal" class="cfg-row-val">Seed 42 · OSRM + DEM</span>
+            </div>
+            <span class="cfg-row-edit">Edit ›</span>
+          </button>
+        </div>
 
-          <div class="field full">
-            <details id="vehSettingsBox" class="mix-box" open>
-              <summary>
-                <span>Vehicle Settings</span>
-                <span id="vehSettingsSummary" style="font-size:10px;color:var(--muted);font-weight:500;">Midsize SUV · BEV</span>
-              </summary>
-              <div class="grid2" style="margin-top:8px;">
-                <div class="field">
-                  <label>EPA Vehicle Segment</label>
-                  <select id="vehSegSel">
-                    <option value="compact_car">Compact Car (3,375 lb)</option>
-                    <option value="midsize_car">Midsize Car (4,000 lb)</option>
-                    <option value="large_car">Large Car (5,000 lb)</option>
-                    <option value="compact_suv">Compact SUV (3,875 lb)</option>
-                    <option value="midsize_suv" selected>Midsize SUV (4,750 lb)</option>
-                    <option value="three_row_suv">3-Row SUV (5,000 lb)</option>
-                    <option value="minivan">Minivan (5,125 lb)</option>
-                    <option value="large_suv">Large SUV (6,000 lb)</option>
-                    <option value="light_duty_truck">Light-Duty Truck (5,500 lb)</option>
-                  </select>
-                </div>
-                <div class="field">
-                  <label>Vehicle Type</label>
-                  <select id="vehTypeSel">
-                    <option value="bev" selected>BEV (Electric)</option>
-                    <option value="phev">PHEV (Plug-In Hybrid)</option>
-                    <option value="hybrid">Hybrid (HEV)</option>
-                    <option value="ice">Conventional ICE</option>
-                  </select>
-                </div>
-                <div class="field">
-                  <label>EV Range (mi, optional)</label>
-                  <input id="evRangeInput" type="number" min="20" max="600" step="10" placeholder="Auto (EPA)" />
-                </div>
-                <div id="cadenceField" class="field route-only">
-                  <label>Plug-In Cadence</label>
-                  <select id="cadenceSel">
-                    <option value="every_day" selected>Every Day</option>
-                    <option value="every_other_day">Every Other Day</option>
-                    <option value="every_3_days">Every 3 Days</option>
-                    <option value="workplace">Workplace Only</option>
-                    <option value="never">Never</option>
-                  </select>
-                </div>
-                <div class="field full route-only">
-                  <label>Grade Load / Towing Factor <span id="loadVal" style="color:var(--accent)">1.0x (Unladen)</span></label>
-                  <input id="loadRange" type="range" min="1.0" max="2.0" step="0.1" value="1.0" />
-                </div>
-                <div class="field">
-                  <label class="check-row" style="margin-top:4px;justify-content:flex-start;gap:6px;" title="Drivers idle briefly to warm up the cabin when ambient temp < 5 C">
-                    <input id="coldIdleCheck" type="checkbox" checked />
-                    Cold Pre-Drive Idle
-                  </label>
-                </div>
-                <div class="field">
-                  <label>Max Warm-Up (s)</label>
-                  <input id="coldIdleMaxInput" type="number" min="0" max="120" step="10" value="120" />
-                </div>
-                <div class="field full">
-                  <label>Cold Road-Load Penalty <span id="coldRlVal" style="color:var(--accent)">1.0x (+10% @ -7°C, +25% @ -30°C)</span></label>
-                  <input id="coldRlRange" type="range" min="0.0" max="1.5" step="0.1" value="1.0" />
-                </div>
-                <div class="field">
-                  <label>Cold Aux Scale <span id="auxColdVal" style="color:var(--accent)">1.0x</span></label>
-                  <input id="auxColdRange" type="range" min="0.5" max="1.5" step="0.1" value="1.0" />
-                </div>
-                <div class="field">
-                  <label>Hot AC Scale <span id="auxHotVal" style="color:var(--accent)">1.0x</span></label>
-                  <input id="auxHotRange" type="range" min="0.5" max="1.5" step="0.1" value="1.0" />
-                </div>
-              </div>
-            </details>
+        <!-- Sticky Run & Export Bar -->
+        <div class="sticky-actions">
+          <div style="display:flex;gap:8px;">
+            <button id="runBtn" class="primary" type="button" style="flex:1;">Run Simulation</button>
+            <button id="cancelBtn" class="danger hidden" type="button" title="Cancel in-progress simulation">Cancel</button>
           </div>
-
-          <div class="field full route-only">
-            <label class="check-row" title="Download a local OSMnx street graph for custom trips under 55 km">
-              <input id="highDetailOsmnx" type="checkbox" />
-              Local OSMnx street graph (&lt; 55 km)
-            </label>
+          <div class="util-btn-row">
+            <button id="csvBtn" type="button" title="Download drive cycle CSV">CSV</button>
+            <button id="jsonBtn" type="button" title="Download JSON payload">JSON</button>
+            <button id="copyCliQuickBtn" type="button" title="Copy reproducible CLI command">CLI</button>
+            <button id="sidebarSettingsBtn" type="button" title="Open all settings">Settings</button>
           </div>
-
-          <!-- Road-trip station snapping controls -->
-          <div class="field rt-only hidden">
-            <label>Stop Mode</label>
-            <select id="stopModeSel">
-              <option value="both" selected>Charge + Refuel</option>
-              <option value="charge">EV DC Fast Only</option>
-              <option value="refuel">Refuel Only</option>
-              <option value="park">Park / Turnaround Only</option>
-            </select>
-          </div>
-          <div class="field rt-only hidden">
-            <label>Auto-Stop Every (km)</label>
-            <input id="autoKmInput" type="number" min="0" max="500" step="10" value="150" />
-          </div>
-          <div class="field rt-only hidden">
-            <label>Stop Dwell (min)</label>
-            <input id="dwellInput" type="number" min="5" max="60" step="1" value="20" />
-          </div>
-          <div class="field rt-only hidden">
-            <label>Max Daily Drive (hrs)</label>
-            <input id="maxDriveHrsInput" type="number" min="0" max="16" step="0.5" placeholder="Auto (9.5 long trips)" />
-          </div>
-          <div class="field rt-only hidden">
-            <label>Seed</label>
-            <input id="seedInput" type="number" min="0" max="9999" value="42" />
-          </div>
-          <div class="field full rt-only hidden">
-            <label class="check-row">
-              <input id="snapCheck" type="checkbox" checked />
-              Snap stops to charging &amp; fuel stations
-            </label>
-          </div>
-
-          <!-- Fleet controls -->
-          <div class="field fleet-only hidden">
-            <label>Drivers (2-200)</label>
-            <input id="fleetDrivers" type="number" min="2" max="200" value="6" />
-          </div>
-          <div class="field fleet-only hidden">
-            <label>Days</label>
-            <input id="fleetDays" type="number" min="1" max="14" value="7" />
-          </div>
-          <div class="field fleet-only hidden">
-            <label>Start Date</label>
-            <input id="fleetStartDate" type="date" value="2026-01-19" />
-          </div>
-          <div class="field fleet-only hidden">
-            <label>Seed</label>
-            <input id="fleetSeedInput" type="number" min="0" max="9999" value="42" />
-          </div>
-          <div class="field full fleet-only hidden">
-            <label>Location Dispersion Mode</label>
-            <select id="fleetDispModeSel">
-              <option value="both" selected>Residential &amp; Work (Spread Both)</option>
-              <option value="residential_only">Residential Only (Shared Workplace)</option>
-            </select>
-          </div>
-          <div id="fleetSharedWorkField" class="field full fleet-only hidden">
-            <label>Shared Workplace Address <span style="color:var(--muted);font-weight:400;">(optional lock)</span></label>
-            <div class="place-row">
-              <span class="pin-tag" style="background:#d97706;">W</span>
-              <div class="place-input-wrap">
-                <input id="fleetSharedWorkInput" type="text" placeholder="Search office/campus or leave Auto…" autocomplete="off" />
-                <div id="fleetSharedWorkAc" class="ac-list hidden"></div>
-              </div>
-              <button id="pickSharedWorkBtn" type="button" class="pick-btn" title="Click map to pin shared workplace">
-                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="7"/><line x1="12" y1="2" x2="12" y2="5"/><line x1="12" y1="19" x2="12" y2="22"/><line x1="2" y1="12" x2="5" y2="12"/><line x1="19" y1="12" x2="22" y2="12"/></svg>
-              </button>
-              <button id="clearSharedWorkBtn" type="button" class="mini" title="Clear locked workplace (use Auto)" style="padding:4px 7px;font-size:12px;">×</button>
+          <div id="simProgressBox" class="sim-progress hidden" aria-live="polite">
+            <div class="sim-progress-head">
+              <span id="simStageText" class="sim-stage">Starting simulation…</span>
+              <span class="sim-pct-wrap"><span id="simPctText">0%</span> · <span id="simElapsedText">0.0s</span></span>
+            </div>
+            <div class="sim-progress-track">
+              <div id="simProgressFill" class="sim-progress-fill" style="width:0%"></div>
             </div>
           </div>
-          <div class="field full fleet-only hidden">
-            <label>Dispersion <span id="fleetDispVal" style="color:var(--accent)">5 (~20 homes · 12 offices)</span></label>
-            <input id="fleetDispRange" type="range" min="1" max="10" step="1" value="5" />
-          </div>
-          <div class="field full fleet-only hidden">
-            <label>Fleet Towing Share <span id="fleetTowVal" style="color:var(--accent)">0%</span></label>
-            <input id="fleetTowRange" type="range" min="0" max="100" step="5" value="0" />
-          </div>
-          <div class="field full fleet-only hidden">
-            <details class="mix-box" open>
-              <summary>
-                <span>Driver Routine Mix (%)</span>
-                <button id="resetArchMixBtn" type="button" class="mini" style="padding:1px 6px;font-size:10px;">Reset</button>
-              </summary>
-              <div id="archMixRows" class="mix-rows"></div>
-            </details>
-          </div>
-          <div id="plugMixWrap" class="field full fleet-only hidden">
-            <details class="mix-box" open>
-              <summary>
-                <span>Plug-In Habit Mix (%)</span>
-                <button id="resetPlugMixBtn" type="button" class="mini" style="padding:1px 6px;font-size:10px;">Reset</button>
-              </summary>
-              <div id="plugMixRows" class="mix-rows"></div>
-            </details>
-          </div>
+          <div id="statusMsg" class="status-msg"></div>
         </div>
-
-        <div style="display:flex;gap:8px;margin-top:2px;">
-          <button id="runBtn" class="primary" type="button" style="flex:1;">Run Simulation</button>
-          <button id="cancelBtn" class="danger hidden" type="button" title="Cancel in-progress simulation">Cancel</button>
-          <button id="csvBtn" type="button" title="Download drive cycle CSV">CSV</button>
-          <button id="jsonBtn" type="button" title="Download JSON payload">JSON</button>
-        </div>
-        <div id="simProgressBox" class="sim-progress hidden" aria-live="polite">
-          <div class="sim-progress-head">
-            <span id="simStageText" class="sim-stage">Starting simulation…</span>
-            <span class="sim-pct-wrap"><span id="simPctText">0%</span> · <span id="simElapsedText">0.0s</span></span>
-          </div>
-          <div class="sim-progress-track">
-            <div id="simProgressFill" class="sim-progress-fill" style="width:0%"></div>
-          </div>
-        </div>
-        <div id="statusMsg" class="status-msg"></div>
-      </div>
-
-      <div id="routingInfoBox" class="box" style="font-size:12px;color:var(--muted);">
-        <div id="routingInfoTitle" style="font-weight:700;color:var(--fg);margin-bottom:4px;">Hybrid Routing</div>
-        <div id="routingInfoBody">Uses cached OSMnx graphs locally and OSRM + DEM globally.</div>
       </div>
     </aside>
 
@@ -1143,15 +1242,254 @@
         <div style="font-size:11px;font-weight:700;color:var(--muted);margin-bottom:8px;text-transform:uppercase;">Stops (Click to Zoom)</div>
         <div id="stopsGrid" class="cards-grid"></div>
       </div>
-
-      <!-- Reproducible CLI Command -->
-      <div class="cli-bar">
-        <span style="font-size:11px;font-weight:700;color:var(--muted);">CLI</span>
-        <code id="cliCode">drivecycle-gen ...</code>
-        <button id="copyCliBtn" type="button" style="padding:4px 9px;font-size:11px;">Copy</button>
-      </div>
     </section>
   </main>
+
+  <!-- Slide-Over Settings Drawer -->
+  <div id="drawerBackdrop" class="drawer-backdrop" aria-hidden="true"></div>
+  <aside id="settingsDrawer" class="settings-drawer" aria-label="Simulation Settings" aria-hidden="true">
+    <div class="drawer-head">
+      <div>
+        <h2>Simulation Settings</h2>
+        <span>Changes apply on the next run</span>
+      </div>
+      <button id="closeSettingsBtn" type="button" style="padding:4px 9px;font-size:14px;" aria-label="Close settings">×</button>
+    </div>
+
+    <div class="drawer-tabs" role="tablist">
+      <button type="button" class="dtab active" data-dtab="vehicle" role="tab">Vehicle</button>
+      <button type="button" class="dtab" data-dtab="thermal" role="tab">Thermal &amp; Aux</button>
+      <button type="button" class="dtab" data-dtab="weather" role="tab">Weather</button>
+      <button type="button" id="dtabFleet" class="dtab fleet-only hidden" data-dtab="fleet" role="tab">Fleet Mix</button>
+      <button type="button" class="dtab" data-dtab="advanced" role="tab">Advanced</button>
+    </div>
+
+    <div class="drawer-body">
+      <!-- Tab 1: Vehicle & Load -->
+      <div class="drawer-pane" data-dpane="vehicle">
+        <div class="drawer-section">
+          <div class="drawer-section-title">
+            <span>Powertrain &amp; Class</span>
+            <span id="vehSettingsSummary" style="font-weight:500;text-transform:none;">Midsize SUV · BEV</span>
+          </div>
+          <div class="grid2">
+            <div class="field">
+              <label>EPA Vehicle Segment</label>
+              <select id="vehSegSel">
+                <option value="compact_car">Compact Car (3,375 lb)</option>
+                <option value="midsize_car">Midsize Car (4,000 lb)</option>
+                <option value="large_car">Large Car (5,000 lb)</option>
+                <option value="compact_suv">Compact SUV (3,875 lb)</option>
+                <option value="midsize_suv" selected>Midsize SUV (4,750 lb)</option>
+                <option value="three_row_suv">3-Row SUV (5,000 lb)</option>
+                <option value="minivan">Minivan (5,125 lb)</option>
+                <option value="large_suv">Large SUV (6,000 lb)</option>
+                <option value="light_duty_truck">Light-Duty Truck (5,500 lb)</option>
+              </select>
+            </div>
+            <div class="field">
+              <label>Vehicle Type</label>
+              <select id="vehTypeSel">
+                <option value="bev" selected>BEV (Electric)</option>
+                <option value="phev">PHEV (Plug-In Hybrid)</option>
+                <option value="hybrid">Hybrid (HEV)</option>
+                <option value="ice">Conventional ICE</option>
+              </select>
+            </div>
+            <div class="field">
+              <label>EV Range (mi, optional)</label>
+              <input id="evRangeInput" type="number" min="20" max="600" step="10" placeholder="Auto (EPA)" />
+            </div>
+            <div id="cadenceField" class="field route-only">
+              <label>Plug-In Cadence</label>
+              <select id="cadenceSel">
+                <option value="every_day" selected>Every Day</option>
+                <option value="every_other_day">Every Other Day</option>
+                <option value="every_3_days">Every 3 Days</option>
+                <option value="workplace">Workplace Only</option>
+                <option value="never">Never</option>
+              </select>
+            </div>
+          </div>
+        </div>
+
+        <div class="drawer-section route-only">
+          <div class="drawer-section-title"><span>Payload &amp; Towing</span></div>
+          <div class="field">
+            <label>Grade Load / Towing Factor <span id="loadVal" style="color:var(--accent)">1.0x (Unladen)</span></label>
+            <input id="loadRange" type="range" min="1.0" max="2.0" step="0.1" value="1.0" />
+          </div>
+          <p class="drawer-note">Higher load factors increase hill-climb speed derating, especially in hot summer ambient temperatures.</p>
+        </div>
+      </div>
+
+      <!-- Tab 2: Thermal & Aux -->
+      <div class="drawer-pane hidden" data-dpane="thermal">
+        <div class="drawer-section">
+          <div class="drawer-section-title">
+            <span>Cold Warm-Up &amp; Road Load</span>
+            <button id="resetThermalDefaultsBtn" type="button" class="mini">Reset</button>
+          </div>
+          <div class="grid2">
+            <div class="field">
+              <label class="check-row" style="margin-top:4px;justify-content:flex-start;gap:6px;" title="Drivers idle briefly to warm up the cabin when ambient temp < 5 C">
+                <input id="coldIdleCheck" type="checkbox" checked />
+                Cold Pre-Drive Idle
+              </label>
+            </div>
+            <div class="field">
+              <label>Max Warm-Up (s)</label>
+              <input id="coldIdleMaxInput" type="number" min="0" max="120" step="10" value="120" />
+            </div>
+          </div>
+          <div class="field">
+            <label>Cold Road-Load Penalty <span id="coldRlVal" style="color:var(--accent)">1.0x (+10% @ -7°C, +25% @ -30°C)</span></label>
+            <input id="coldRlRange" type="range" min="0.0" max="1.5" step="0.1" value="1.0" />
+          </div>
+        </div>
+
+        <div class="drawer-section">
+          <div class="drawer-section-title"><span>HVAC &amp; Accessory Power Scaling</span></div>
+          <div class="grid2">
+            <div class="field">
+              <label>Cold Aux Scale <span id="auxColdVal" style="color:var(--accent)">1.0x</span></label>
+              <input id="auxColdRange" type="range" min="0.5" max="1.5" step="0.1" value="1.0" />
+            </div>
+            <div class="field">
+              <label>Hot AC Scale <span id="auxHotVal" style="color:var(--accent)">1.0x</span></label>
+              <input id="auxHotRange" type="range" min="0.5" max="1.5" step="0.1" value="1.0" />
+            </div>
+          </div>
+          <p class="drawer-note">Cold heat load scales by powertrain (ICE &lt; HEV &lt; PHEV &lt; BEV) and decays after start. View the trace under Panel 2: Aux / HVAC.</p>
+        </div>
+      </div>
+
+      <!-- Tab 3: Weather & Road -->
+      <div class="drawer-pane hidden" data-dpane="weather">
+        <div class="drawer-section">
+          <div class="drawer-section-title"><span>Climate &amp; Surface Friction</span></div>
+          <div class="field">
+            <label>Ambient Temp Model</label>
+            <select id="weatherSel">
+              <option value="nasa_power" selected>Historical Climate (NASA POWER)</option>
+              <option value="climatology">Climatology (Date)</option>
+              <option value="denver_winter">Denver Winter (~0°C)</option>
+              <option value="denver_summer">Denver Summer (~24°C)</option>
+              <option value="denver_heatwave">Denver Heatwave (~31°C)</option>
+              <option value="desert_summer">Desert Heat / Davis Dam (~40°C)</option>
+              <option value="detroit_winter">Detroit Winter (~-4°C)</option>
+              <option value="detroit_summer">Detroit Summer (~25°C)</option>
+              <option value="detroit_extreme_cold">Extreme Cold (-14°C)</option>
+            </select>
+          </div>
+          <div class="field">
+            <label>Road Surface / Friction</label>
+            <select id="condSel">
+              <option value="dry" selected>Dry (μ = 0.85)</option>
+              <option value="rain">Rain (μ = 0.62)</option>
+              <option value="heavy_rain">Heavy Rain (μ = 0.48)</option>
+              <option value="snow">Snow (μ = 0.32)</option>
+              <option value="ice">Ice (μ = 0.18)</option>
+              <option value="auto">Auto (Temp-Aware)</option>
+            </select>
+          </div>
+          <p class="drawer-note">Ambient floor is capped at -30 °C. Wet, snowy, and icy surfaces dampen speeds, acceleration, and driver aggression.</p>
+        </div>
+      </div>
+
+      <!-- Tab 4: Fleet Mix (Fleet Mode) -->
+      <div class="drawer-pane hidden" data-dpane="fleet">
+        <div class="drawer-section">
+          <div class="drawer-section-title"><span>Fleet Towing Share</span></div>
+          <div class="field">
+            <label>Towing Vehicles <span id="fleetTowVal" style="color:var(--accent)">0%</span></label>
+            <input id="fleetTowRange" type="range" min="0" max="100" step="5" value="0" />
+          </div>
+        </div>
+        <div class="drawer-section">
+          <div class="drawer-section-title">
+            <span>Driver Routine Mix (%)</span>
+            <button id="resetArchMixBtn" type="button" class="mini">Reset</button>
+          </div>
+          <div id="archMixRows" class="mix-rows" style="margin-top:0;"></div>
+        </div>
+        <div id="plugMixWrap" class="drawer-section">
+          <div class="drawer-section-title">
+            <span>Plug-In Habit Mix (%)</span>
+            <button id="resetPlugMixBtn" type="button" class="mini">Reset</button>
+          </div>
+          <div id="plugMixRows" class="mix-rows" style="margin-top:0;"></div>
+        </div>
+      </div>
+
+      <!-- Tab 5: Advanced, Stops & CLI -->
+      <div class="drawer-pane hidden" data-dpane="advanced">
+        <div class="drawer-section rt-only hidden">
+          <div class="drawer-section-title"><span>Road-Trip Stops &amp; Charging</span></div>
+          <div class="grid2">
+            <div class="field">
+              <label>Stop Mode</label>
+              <select id="stopModeSel">
+                <option value="both" selected>Charge + Refuel</option>
+                <option value="charge">EV DC Fast Only</option>
+                <option value="refuel">Refuel Only</option>
+                <option value="park">Park / Turnaround Only</option>
+              </select>
+            </div>
+            <div class="field">
+              <label>Auto-Stop Every (km)</label>
+              <input id="autoKmInput" type="number" min="0" max="500" step="10" value="150" />
+            </div>
+            <div class="field">
+              <label>Stop Dwell (min)</label>
+              <input id="dwellInput" type="number" min="5" max="60" step="1" value="20" />
+            </div>
+            <div class="field">
+              <label>Max Daily Drive (hrs)</label>
+              <input id="maxDriveHrsInput" type="number" min="0" max="16" step="0.5" placeholder="Auto (9.5)" />
+            </div>
+          </div>
+          <label class="check-row" style="justify-content:flex-start;gap:6px;">
+            <input id="snapCheck" type="checkbox" checked />
+            Snap stops to real charging &amp; fuel stations
+          </label>
+        </div>
+
+        <div class="drawer-section">
+          <div class="drawer-section-title"><span>Routing &amp; Reproducibility</span></div>
+          <div class="grid2">
+            <div class="field route-only">
+              <label>Random Seed</label>
+              <input id="seedInput" type="number" min="0" max="9999" value="42" />
+            </div>
+            <div class="field fleet-only hidden">
+              <label>Fleet Seed</label>
+              <input id="fleetSeedInput" type="number" min="0" max="9999" value="42" />
+            </div>
+          </div>
+          <label class="check-row route-only" style="justify-content:flex-start;gap:6px;" title="Download a local OSMnx street graph for custom trips under 55 km">
+            <input id="highDetailOsmnx" type="checkbox" />
+            Local OSMnx street graph (&lt; 55 km)
+          </label>
+        </div>
+
+        <div class="drawer-section">
+          <div class="drawer-section-title">
+            <span>CLI Command</span>
+            <button id="copyCliBtn" type="button" class="mini">Copy</button>
+          </div>
+          <div class="cli-box-drawer">
+            <code id="cliCode">drivecycle-gen ...</code>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <div class="drawer-foot">
+      <button id="drawerDoneBtn" type="button">Close</button>
+      <button id="drawerRunBtn" class="primary" type="button">Apply &amp; Run</button>
+    </div>
+  </aside>
 
 <script>
 const TRAFFIC_COLORS = ['#16a34a', '#d97706', '#ea580c', '#dc2626'];
@@ -1362,6 +1700,7 @@ function updateMixReadouts(defs, rawObj, prefix) {
     const inp = $(`${prefix}_${d.key}`);
     if (inp && Number(inp.value) !== Number(rawObj[d.key])) inp.value = String(rawObj[d.key]);
   }
+  updateConfigSummaryCards();
 }
 
 function updateFleetControlVisibility() {
@@ -1393,6 +1732,90 @@ function updateFleetControlVisibility() {
       : `~${Math.max(2, Math.round(disp * 2.5))} offices`;
     $('fleetDispVal').textContent = `${disp} (${estHomes} homes · ${workTxt})`;
   }
+  updateConfigSummaryCards();
+}
+
+let activeDrawerTab = 'vehicle';
+let settingsDrawerOpen = false;
+
+function setDrawerTab(tab) {
+  let targetTab = tab || 'vehicle';
+  if (targetTab === 'fleet' && activeMode !== 'fleet') targetTab = 'vehicle';
+  activeDrawerTab = targetTab;
+  document.querySelectorAll('.dtab').forEach(b => b.classList.toggle('active', b.dataset.dtab === targetTab));
+  document.querySelectorAll('.drawer-pane').forEach(p => p.classList.toggle('hidden', p.dataset.dpane !== targetTab));
+}
+
+function openSettingsDrawer(tab) {
+  if (tab) setDrawerTab(tab);
+  else if (activeDrawerTab === 'fleet' && activeMode !== 'fleet') setDrawerTab('vehicle');
+  settingsDrawerOpen = true;
+  if ($('settingsDrawer')) {
+    $('settingsDrawer').classList.add('open');
+    $('settingsDrawer').setAttribute('aria-hidden', 'false');
+  }
+  if ($('drawerBackdrop')) {
+    $('drawerBackdrop').classList.add('open');
+    $('drawerBackdrop').setAttribute('aria-hidden', 'false');
+  }
+}
+
+function closeSettingsDrawer() {
+  settingsDrawerOpen = false;
+  if ($('settingsDrawer')) {
+    $('settingsDrawer').classList.remove('open');
+    $('settingsDrawer').setAttribute('aria-hidden', 'true');
+  }
+  if ($('drawerBackdrop')) {
+    $('drawerBackdrop').classList.remove('open');
+    $('drawerBackdrop').setAttribute('aria-hidden', 'true');
+  }
+}
+
+function updateConfigSummaryCards() {
+  if ($('cfgVehVal') && $('vehSegSel') && $('vehTypeSel')) {
+    const seg = $('vehSegSel').options[$('vehSegSel').selectedIndex]?.textContent.split('(')[0].trim() || 'Midsize SUV';
+    const vt = $('vehTypeSel').value.toUpperCase();
+    const lf = parseFloat(($('loadRange') && $('loadRange').value) || '1.0');
+    const ts = getVehicleThermalSettings();
+    const customTherm = !ts.cold_idle_warmup_enabled || ts.cold_idle_max_s !== 120
+      || Math.abs(ts.cold_road_load_scale - 1.0) > 0.01
+      || Math.abs(ts.aux_cold_scale - 1.0) > 0.01
+      || Math.abs(ts.aux_hot_scale - 1.0) > 0.01;
+    const parts = [seg, vt];
+    if (activeMode !== 'fleet' && lf > 1.02) parts.push(`${lf.toFixed(1)}x tow`);
+    if (customTherm) parts.push('Custom thermal');
+    $('cfgVehVal').textContent = parts.join(' · ');
+  }
+  if ($('cfgWeatherVal') && $('condSel') && $('weatherSel')) {
+    const condLbl = $('condSel').options[$('condSel').selectedIndex]?.textContent.split('(')[0].trim() || 'Dry';
+    const wVal = $('weatherSel').value;
+    const wShort = wVal === 'nasa_power'
+      ? 'NASA POWER'
+      : ($('weatherSel').options[$('weatherSel').selectedIndex]?.textContent.split('(')[0].trim() || wVal);
+    $('cfgWeatherVal').textContent = `${condLbl} · ${wShort}`;
+  }
+  if ($('cfgFleetMixVal')) {
+    const towPct = Number(($('fleetTowRange') && $('fleetTowRange').value) || 0);
+    const customArch = FLEET_ARCH_DEFS.some(d => Number(archMixRaw[d.key]) !== d.def);
+    const customPlug = FLEET_PLUG_DEFS.some(d => Number(plugMixRaw[d.key]) !== d.def);
+    const mixTxt = (customArch || customPlug) ? 'Custom mix' : 'Default mix';
+    $('cfgFleetMixVal').textContent = `${mixTxt} · ${towPct}% tow`;
+  }
+  if ($('cfgAdvTitle') && $('cfgAdvVal')) {
+    if (activeMode === 'road-trip') {
+      $('cfgAdvTitle').textContent = 'Stops & Charging';
+      const sm = $('stopModeSel') ? $('stopModeSel').options[$('stopModeSel').selectedIndex]?.textContent : 'Charge + Refuel';
+      const akm = parseFloat(($('autoKmInput') && $('autoKmInput').value) || '0');
+      const dw = parseFloat(($('dwellInput') && $('dwellInput').value) || '20');
+      $('cfgAdvVal').textContent = `${sm} · ${akm > 0 ? akm + ' km' : 'Manual'} · ${dw}m`;
+    } else {
+      $('cfgAdvTitle').textContent = 'Advanced & Routing';
+      const seed = ($('seedInput') && $('seedInput').value) || '42';
+      const osmnx = $('highDetailOsmnx') && $('highDetailOsmnx').checked;
+      $('cfgAdvVal').textContent = `Seed ${seed} · ${osmnx ? 'Local OSMnx' : 'OSRM + DEM'}`;
+    }
+  }
 }
 
 function syncModeUI() {
@@ -1405,7 +1828,9 @@ function syncModeUI() {
   $('fleetPanel').classList.toggle('hidden', activeMode !== 'fleet');
   if ($('fleetStatsPanel')) $('fleetStatsPanel').classList.toggle('hidden', activeMode !== 'fleet');
   if (activeMode === 'fleet') $('stopsBox').classList.add('hidden');
+  if (activeMode !== 'fleet' && activeDrawerTab === 'fleet') setDrawerTab('vehicle');
   updateFleetControlVisibility();
+  updateConfigSummaryCards();
   updateFleetMapOverlay();
   refreshDraggableMarkers();
   if (activeMode === 'fleet' && currentFleet) drawFleetStats();
@@ -1646,6 +2071,8 @@ function setPickingTarget(target) {
   });
   $('mapGl').classList.toggle('pick-cursor', target !== null);
   const bar = $('mapHintBar');
+  const wrap = $('mapHintWrap');
+  if (wrap) wrap.classList.toggle('hidden', target === null);
   if (target === 'origin') {
     bar.textContent = 'Click anywhere on the map to place Origin (A)… (Esc to cancel)';
     bar.classList.add('picking');
@@ -2463,35 +2890,46 @@ const PRESET_SHORT_LABELS = {
 };
 
 function buildPresetPills() {
-  const strip = $('presetStrip');
-  strip.innerHTML = '';
+  const sel = $('presetSel');
+  if (!sel) return;
+  sel.innerHTML = '';
+  const customOpt = document.createElement('option');
+  customOpt.value = '';
+  customOpt.textContent = 'Custom / Current Setup';
+  sel.appendChild(customOpt);
+
   const presets = demoBundle ? demoBundle.presets : [];
   for (const pr of presets) {
-    const btn = document.createElement('button');
-    btn.type = 'button';
-    btn.className = 'pill';
-    btn.dataset.pid = pr.preset_id;
-    btn.textContent = PRESET_SHORT_LABELS[pr.preset_id] || pr.title.split('·')[0].trim();
-    btn.addEventListener('click', () => loadPreset(pr.preset_id));
-    strip.appendChild(btn);
+    const opt = document.createElement('option');
+    opt.value = pr.preset_id;
+    opt.textContent = PRESET_SHORT_LABELS[pr.preset_id] || pr.title.split('·')[0].trim();
+    sel.appendChild(opt);
   }
-  const fBtn = document.createElement('button');
-  fBtn.type = 'button';
-  fBtn.className = 'pill';
-  fBtn.dataset.pid = 'fleet_co';
-  fBtn.textContent = '6-Driver CO Fleet';
-  fBtn.addEventListener('click', () => {
-    activeMode = 'fleet';
-    activePresetId = 'fleet_co';
-    syncModeUI();
-    highlightPills();
-    if (demoBundle && demoBundle.sample_fleet) renderFleet(demoBundle.sample_fleet);
-  });
-  strip.appendChild(fBtn);
+  const fOpt = document.createElement('option');
+  fOpt.value = 'fleet_co';
+  fOpt.textContent = '6-Driver CO Fleet';
+  sel.appendChild(fOpt);
+
+  sel.onchange = () => {
+    const pid = sel.value;
+    if (!pid) return;
+    if (pid === 'fleet_co') {
+      activeMode = 'fleet';
+      activePresetId = 'fleet_co';
+      syncModeUI();
+      highlightPills();
+      if (demoBundle && demoBundle.sample_fleet) renderFleet(demoBundle.sample_fleet);
+    } else {
+      loadPreset(pid);
+    }
+  };
 }
 
 function highlightPills() {
-  document.querySelectorAll('.pill').forEach(p => p.classList.toggle('active', p.dataset.pid === activePresetId));
+  const sel = $('presetSel');
+  if (!sel) return;
+  const hasVal = activePresetId && Array.from(sel.options).some(o => o.value === activePresetId);
+  sel.value = hasVal ? activePresetId : '';
 }
 
 function ensureProfileRangeFields(payload) {
@@ -2571,6 +3009,7 @@ function loadPreset(pid) {
   if (pa.vehicle_type) $('vehTypeSel').value = pa.vehicle_type;
   $('evRangeInput').value = pa.ev_range_mi ? String(pa.ev_range_mi) : '';
   if (pa.plug_in_cadence) $('cadenceSel').value = pa.plug_in_cadence;
+  updateVehicleSettingsReadouts();
 
   basePayload = structuredClone(pr);
   currentPayload = structuredClone(pr);
@@ -2653,6 +3092,7 @@ function updateVehicleSettingsReadouts() {
   }
   if ($('auxColdVal')) $('auxColdVal').textContent = `${ts.aux_cold_scale.toFixed(1)}x`;
   if ($('auxHotVal')) $('auxHotVal').textContent = `${ts.aux_hot_scale.toFixed(1)}x`;
+  updateConfigSummaryCards();
 }
 
 function clientColdRoadLoadMult(tempC, scale = 1.0) {
@@ -5801,9 +6241,37 @@ $('addStopBtn').addEventListener('click', () => {
 });
 window.addEventListener('keydown', (ev) => {
   if (ev.key === 'Escape') {
-    if (pickingTarget !== null) setPickingTarget(null);
+    if (settingsDrawerOpen) closeSettingsDrawer();
+    else if (pickingTarget !== null) setPickingTarget(null);
     else if (activeSimJob) cancelActiveSimulation('Simulation cancelled (Esc).');
   }
+});
+
+// Slide-Over Settings Drawer bindings
+if ($('openSettingsBtn')) $('openSettingsBtn').addEventListener('click', () => openSettingsDrawer());
+if ($('sidebarSettingsBtn')) $('sidebarSettingsBtn').addEventListener('click', () => openSettingsDrawer());
+if ($('closeSettingsBtn')) $('closeSettingsBtn').addEventListener('click', closeSettingsDrawer);
+if ($('drawerDoneBtn')) $('drawerDoneBtn').addEventListener('click', closeSettingsDrawer);
+if ($('drawerBackdrop')) $('drawerBackdrop').addEventListener('click', closeSettingsDrawer);
+if ($('drawerRunBtn')) $('drawerRunBtn').addEventListener('click', () => {
+  closeSettingsDrawer();
+  runSimulation();
+});
+document.querySelectorAll('.cfg-row[data-open-tab]').forEach(btn => btn.addEventListener('click', () => {
+  openSettingsDrawer(btn.dataset.openTab);
+}));
+document.querySelectorAll('.dtab[data-dtab]').forEach(btn => btn.addEventListener('click', () => {
+  setDrawerTab(btn.dataset.dtab);
+}));
+if ($('resetThermalDefaultsBtn')) $('resetThermalDefaultsBtn').addEventListener('click', () => {
+  if ($('coldIdleCheck')) $('coldIdleCheck').checked = true;
+  if ($('coldIdleMaxInput')) $('coldIdleMaxInput').value = '120';
+  if ($('coldRlRange')) $('coldRlRange').value = '1.0';
+  if ($('auxColdRange')) $('auxColdRange').value = '1.0';
+  if ($('auxHotRange')) $('auxHotRange').value = '1.0';
+  updateVehicleSettingsReadouts();
+  $('cliCode').textContent = buildCliCommand();
+  noteInputChangedWhileRunning();
 });
 
 // ---------- Standard Event Bindings ----------
@@ -5816,8 +6284,8 @@ document.querySelectorAll('.tab').forEach(btn => btn.addEventListener('click', (
   if (activeMode === 'fleet' && !currentFleet && demoBundle && demoBundle.sample_fleet) renderFleet(demoBundle.sample_fleet);
 }));
 $('regionSel').addEventListener('change', () => { $('cliCode').textContent = buildCliCommand(); noteInputChangedWhileRunning(); });
-$('loadRange').addEventListener('input', () => { updateLoadLabel(); $('cliCode').textContent = buildCliCommand(); noteInputChangedWhileRunning(); });
-['dtInput', 'styleSel', 'trafficSel', 'condSel', 'weatherSel', 'stopModeSel', 'autoKmInput', 'dwellInput', 'maxDriveHrsInput', 'vehSegSel', 'vehTypeSel', 'evRangeInput', 'cadenceSel', 'coldIdleCheck', 'coldIdleMaxInput', 'coldRlRange', 'auxColdRange', 'auxHotRange', 'fleetDrivers', 'fleetDays', 'fleetStartDate', 'seedInput', 'snapCheck', 'highDetailOsmnx']
+$('loadRange').addEventListener('input', () => { updateLoadLabel(); updateConfigSummaryCards(); $('cliCode').textContent = buildCliCommand(); noteInputChangedWhileRunning(); });
+['dtInput', 'styleSel', 'trafficSel', 'condSel', 'weatherSel', 'stopModeSel', 'autoKmInput', 'dwellInput', 'maxDriveHrsInput', 'vehSegSel', 'vehTypeSel', 'evRangeInput', 'cadenceSel', 'coldIdleCheck', 'coldIdleMaxInput', 'coldRlRange', 'auxColdRange', 'auxHotRange', 'fleetDrivers', 'fleetDays', 'fleetStartDate', 'seedInput', 'fleetSeedInput', 'snapCheck', 'highDetailOsmnx']
   .forEach(id => {
     const el = $(id);
     if (!el) return;
@@ -5868,11 +6336,13 @@ $('playBtn').addEventListener('click', () => {
   else if (rafId) cancelAnimationFrame(rafId);
 });
 $('scrub').addEventListener('input', () => { ptIdx = Number($('scrub').value); drawAll(); });
-$('copyCliBtn').addEventListener('click', () => {
+function copyCliWithFeedback(btn, defaultLabel) {
   navigator.clipboard.writeText($('cliCode').textContent);
-  $('copyCliBtn').textContent = 'Copied!';
-  setTimeout(() => { $('copyCliBtn').textContent = 'Copy'; }, 1200);
-});
+  btn.textContent = 'Copied!';
+  setTimeout(() => { btn.textContent = defaultLabel; }, 1200);
+}
+if ($('copyCliBtn')) $('copyCliBtn').addEventListener('click', () => copyCliWithFeedback($('copyCliBtn'), 'Copy'));
+if ($('copyCliQuickBtn')) $('copyCliQuickBtn').addEventListener('click', () => copyCliWithFeedback($('copyCliQuickBtn'), 'CLI'));
 $('themeBtn').addEventListener('click', () => {
   const dark = document.documentElement.classList.toggle('dark');
   $('themeBtn').textContent = dark ? 'Light Mode' : 'Dark Mode';
@@ -5936,13 +6406,11 @@ async function boot() {
   const badge = $('modeBadge');
   if (isLive) {
     badge.textContent = 'Live Python Engine';
+    badge.title = 'Hybrid Routing: cached OSMnx graphs locally and OSRM + DEM globally.';
     badge.classList.add('live');
   } else {
     badge.textContent = 'GitHub Pages Demo';
-    if ($('routingInfoTitle')) $('routingInfoTitle').textContent = 'Static Demo';
-    if ($('routingInfoBody')) {
-      $('routingInfoBody').innerHTML = 'Explore presets, run browser-side city fleets via OSRM, and export CSV/JSON. Run <code>drivecycle-gen ui</code> locally for full OSMnx + DEM physics.';
-    }
+    badge.title = 'Static Demo: explore presets, browser-side city fleets via OSRM, and export CSV/JSON. Run drivecycle-gen ui locally for full OSMnx + DEM physics.';
   }
 
   if (appConfig) populateRegions();
