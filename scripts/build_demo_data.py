@@ -303,7 +303,7 @@ def main() -> None:
         ),
         _run_roadtrip_demo(
             preset_id="denver_vail_stations",
-            title="Denver → Vail · BEV Station Stop",
+            title="Denver → Vail · BEV Mountain Corridor",
             region_name="colorado_i70_corridor",
             origin_id="denver_downtown",
             dest_id="vail_village",
@@ -316,7 +316,7 @@ def main() -> None:
             plug=True,
             refuel=False,
             stop_min=20.0,
-            auto_stops_km=95.0,
+            auto_stops_km=None,
             snap_stops=True,
             vehicle_segment="midsize_suv",
             vehicle_type="bev",

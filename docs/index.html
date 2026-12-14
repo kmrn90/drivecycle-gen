@@ -1243,8 +1243,8 @@
                     </select>
                   </div>
                   <div class="field">
-                    <label>Auto-Stop (km)</label>
-                    <input id="autoKmInput" type="number" min="0" max="500" step="10" value="150" />
+                    <label title="Leave blank for automatic range-driven stops. Set a distance only to force fixed-interval corridor stops.">Stop Interval (km)</label>
+                    <input id="autoKmInput" type="number" min="0" max="500" step="10" value="" placeholder="Auto (Range)" />
                   </div>
                   <div class="field">
                     <label>Stop Dwell (min)</label>
@@ -1259,7 +1259,7 @@
                   <input id="snapCheck" type="checkbox" checked />
                   Snap stops to charging &amp; fuel stations
                 </label>
-                <p class="acc-note">Only pure BEVs auto-stop for DC charging. PHEV, HEV, and ICE auto-stop for gasoline refueling (PHEVs can recharge overnight or at workplaces with chargers).</p>
+                <p class="acc-note">Leave Stop Interval blank for automatic range-driven stops (BEVs stop at a 20-50 mi buffer; PHEV, HEV, and ICE refuel every 200-300 mi). Set a distance only to force fixed-interval corridor stops.</p>
               </div>
               <div class="grid2">
                 <div class="field route-only">
@@ -1784,7 +1784,7 @@ function updateConfigSummaryCards() {
       const sm = $('stopModeSel') ? $('stopModeSel').options[$('stopModeSel').selectedIndex]?.textContent : 'Charge + Refuel';
       const akm = parseFloat(($('autoKmInput') && $('autoKmInput').value) || '0');
       const dw = parseFloat(($('dwellInput') && $('dwellInput').value) || '20');
-      $('cfgAdvVal').textContent = `${sm} · ${akm > 0 ? akm + ' km' : 'Manual'} · ${dw}m`;
+      $('cfgAdvVal').textContent = `${sm} · ${akm > 0 ? 'Every ' + akm + ' km' : 'Auto (Range)'} · ${dw}m`;
     } else if (activeMode === 'fleet') {
       $('cfgAdvTitle').textContent = 'Advanced & CLI';
       const seed = ($('fleetSeedInput') && $('fleetSeedInput').value) || '83';
@@ -2996,7 +2996,7 @@ function loadPreset(pid) {
   $('loadRange').value = String(presetTowLbs);
   updateLoadLabel();
   if (pa.stop_mode) $('stopModeSel').value = pa.stop_mode;
-  if (pa.auto_stops_km !== undefined) $('autoKmInput').value = String(pa.auto_stops_km);
+  $('autoKmInput').value = (pa.auto_stops_km && Number(pa.auto_stops_km) > 0) ? String(pa.auto_stops_km) : '';
   if (pa.stop_min !== undefined) $('dwellInput').value = String(pa.stop_min);
   $('snapCheck').checked = pa.snap_stops !== false;
   updateVehicleSettingsReadouts();

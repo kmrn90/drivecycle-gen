@@ -805,6 +805,8 @@ def _plan_vehicle_road_trip_stops(
     daily_drive_s: float = 0.0,
     max_daily_drive_s: float | None = None,
     id_offset: int = 0,
+    trailer_weight_lbs: float | None = None,
+    trailer_type: TrailerType = "auto",
 ) -> tuple[list[WaypointStop], dict[str, StationRecord]]:
     """Plan realistic energy-, range-, and daily-driving-hour stops along a corridor leg.
 
@@ -827,6 +829,8 @@ def _plan_vehicle_road_trip_stops(
         rng=preview_rng,
         bottlenecks=region.bottlenecks,
         grade_load_factor=grade_load_factor,
+        trailer_weight_lbs=trailer_weight_lbs,
+        trailer_type=trailer_type,
         weather_condition=weather_condition,
         vehicle=vehicle,
         init_ev_frac=init_ev_frac,
@@ -877,7 +881,16 @@ def _plan_vehicle_road_trip_stops(
     if vehicle.vehicle_type == "bev" and vehicle.usable_ev_kwh > 0.0:
         p_w = preview.wheel_power_kw if preview.wheel_power_kw is not None else np.zeros_like(preview.time_s)
         ev_eff = propulsion_efficiency_vs_speed(preview.vel_mps, "bev")
-        aux_kw = hvac_aux_power_kw(preview.ambient_temp_c, electric_cabin_heat=True)
+        aux_kw = (
+            preview.aux_power_kw
+            if preview.aux_power_kw is not None
+            else hvac_aux_power_kw(
+                preview.ambient_temp_c,
+                vehicle_type="bev",
+                cold_scale=vehicle.aux_cold_scale,
+                hot_scale=vehicle.aux_hot_scale,
+            )
+        )
         dt_h = dt_arr / 3600.0
         pos_kwh = (np.maximum(0.0, p_w) / ev_eff + aux_kw) * dt_h
         reg_kwh = np.where(
@@ -1161,6 +1174,8 @@ def generate_road_trip(
                     daily_drive_s=daily_drive_s,
                     max_daily_drive_s=max_daily_drive_s,
                     id_offset=leg_idx,
+                    trailer_weight_lbs=trailer_weight_lbs,
+                    trailer_type=trailer_type,
                 )
             station_by_wp_id.update(planned_stations)
             auto_mids = planned_mids
