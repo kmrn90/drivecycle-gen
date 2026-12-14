@@ -377,6 +377,21 @@ def stitch_continuous_cycle(
     )
 
 
+VALID_EXPORT_FORMATS: tuple[str, ...] = ("npz", "mat", "csv")
+
+
+def export_cycle_csv(
+    cycle: DriveCycle,
+    path: Path | str,
+    grade_unit: Literal["percent", "fraction"] = "percent",
+) -> Path:
+    """Write a DriveCycle as UTF-8 CSV."""
+    out = Path(path)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    out.write_bytes(export_cycle_csv_bytes(cycle, grade_unit=grade_unit))
+    return out
+
+
 def export_schedule(
     generated: GeneratedSchedule,
     out_dir: Path | str,
@@ -385,6 +400,17 @@ def export_schedule(
     soak_dt_s: float = 60.0,
 ) -> Path:
     """Write per-trip cycles, variable-step stitched full_cycle, and schedule.json manifest to out_dir."""
+    norm_formats = tuple(dict.fromkeys(f.strip().lower() for f in formats if f and f.strip()))
+    if not norm_formats:
+        raise ValueError(
+            f"At least one export format is required. Valid formats: {', '.join(VALID_EXPORT_FORMATS)}"
+        )
+    unknown = [f for f in norm_formats if f not in VALID_EXPORT_FORMATS]
+    if unknown:
+        raise ValueError(
+            f"Unknown export format(s): {', '.join(unknown)}. Valid formats: {', '.join(VALID_EXPORT_FORMATS)}"
+        )
+
     root = Path(out_dir)
     trips_dir = root / "trips"
     trips_dir.mkdir(parents=True, exist_ok=True)
@@ -395,12 +421,15 @@ def export_schedule(
             continue
         cycle = generated.cycles[event.trip_id]
         files: dict[str, str] = {}
-        if "npz" in formats:
+        if "npz" in norm_formats:
             p = export_cycle_npz(cycle, trips_dir / f"{event.trip_id}.npz", grade_unit=grade_unit)
             files["npz"] = str(p.relative_to(root))
-        if "mat" in formats:
+        if "mat" in norm_formats:
             p = export_cycle_mat(cycle, trips_dir / f"{event.trip_id}.mat", grade_unit=grade_unit)
             files["mat"] = str(p.relative_to(root))
+        if "csv" in norm_formats:
+            p = export_cycle_csv(cycle, trips_dir / f"{event.trip_id}.csv", grade_unit=grade_unit)
+            files["csv"] = str(p.relative_to(root))
         if cycle.route_segments_summary:
             p = export_cycle_geo_json(cycle, trips_dir / f"{event.trip_id}_geo.json")
             files["geo"] = str(p.relative_to(root))
@@ -409,12 +438,15 @@ def export_schedule(
     if export_stitched and generated.manifest.events:
         stitched = stitch_continuous_cycle(generated, soak_dt_s=soak_dt_s)
         stitched_files: dict[str, str] = {}
-        if "npz" in formats:
+        if "npz" in norm_formats:
             sp = export_cycle_npz(stitched, root / "full_cycle.npz", grade_unit=grade_unit)
             stitched_files["npz"] = str(sp.relative_to(root))
-        if "mat" in formats:
+        if "mat" in norm_formats:
             sp = export_cycle_mat(stitched, root / "full_cycle.mat", grade_unit=grade_unit)
             stitched_files["mat"] = str(sp.relative_to(root))
+        if "csv" in norm_formats:
+            sp = export_cycle_csv(stitched, root / "full_cycle.csv", grade_unit=grade_unit)
+            stitched_files["csv"] = str(sp.relative_to(root))
         generated.manifest.ground_truth["stitched_cycle_files"] = stitched_files
         generated.manifest.ground_truth["soak_dt_s"] = soak_dt_s
 
@@ -423,9 +455,15 @@ def export_schedule(
     return manifest_path
 
 
-def export_cycle_csv_bytes(cycle: DriveCycle) -> bytes:
+def export_cycle_csv_bytes(
+    cycle: DriveCycle,
+    grade_unit: Literal["percent", "fraction"] = "percent",
+) -> bytes:
     """Serialize a DriveCycle to UTF-8 CSV bytes."""
     n = len(cycle.time_s)
+    grade_col = "grade_frac" if grade_unit == "fraction" else "grade_pct"
+    grade_vals = (cycle.grade_pct / 100.0) if grade_unit == "fraction" else cycle.grade_pct
+    grade_fmt = "{:.5f}" if grade_unit == "fraction" else "{:.3f}"
     elev = cycle.elevation_m if cycle.elevation_m is not None else np.zeros(n, dtype=np.float64)
     hw = cycle.headwind_mps if cycle.headwind_mps is not None else np.zeros(n, dtype=np.float64)
     wp = cycle.wheel_power_kw if cycle.wheel_power_kw is not None else np.zeros(n, dtype=np.float64)
@@ -439,13 +477,13 @@ def export_cycle_csv_bytes(cycle: DriveCycle) -> bytes:
 
     sio = io.StringIO()
     sio.write(
-        "time_s,vel_mps,accel_mps2,grade_pct,elevation_m,ambient_temp_c,battery_temp_c,"
+        f"time_s,vel_mps,accel_mps2,{grade_col},elevation_m,ambient_temp_c,battery_temp_c,"
         "headwind_mps,wheel_power_kw,aux_power_kw,plugged_in,charger_kw,"
         "refueling,est_range_mi,energy_pct\n"
     )
     rows = [
         f"{cycle.time_s[i]:.2f},{cycle.vel_mps[i]:.4f},{cycle.accel_mps2[i]:.4f},"
-        f"{cycle.grade_pct[i]:.3f},{elev[i]:.2f},{cycle.ambient_temp_c[i]:.2f},{batt[i]:.2f},"
+        f"{grade_fmt.format(grade_vals[i])},{elev[i]:.2f},{cycle.ambient_temp_c[i]:.2f},{batt[i]:.2f},"
         f"{hw[i]:.3f},{wp[i]:.3f},{aux[i]:.3f},{int(round(plug[i]))},{chg[i]:.2f},"
         f"{int(round(ref[i]))},{rng[i]:.2f},{en[i]:.2f}\n"
         for i in range(n)

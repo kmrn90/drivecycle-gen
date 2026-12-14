@@ -4,13 +4,15 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
+import sys
 from datetime import datetime, timedelta
 from pathlib import Path
 
 import numpy as np
 
 from drivecycle_gen.elevation import MetroDetroitTerrainProvider, OpenTopoDataProvider
-from drivecycle_gen.export import export_schedule
+from drivecycle_gen.export import VALID_EXPORT_FORMATS, export_schedule
 from drivecycle_gen.kinematics import (
     TRAFFIC_PROFILES,
     get_driving_style,
@@ -88,15 +90,116 @@ def _build_route_provider(
     return OSMnxRouteProvider(cache_dir=cache_dir, elevation_provider=elev)
 
 
+def _parse_formats(raw: str) -> tuple[str, ...]:
+    """Parse and validate comma-separated export formats."""
+    fmts = tuple(dict.fromkeys(f.strip().lower() for f in raw.split(",") if f.strip()))
+    if not fmts:
+        raise ValueError(
+            f"--formats must include at least one format. Valid formats: {', '.join(VALID_EXPORT_FORMATS)}"
+        )
+    unknown = [f for f in fmts if f not in VALID_EXPORT_FORMATS]
+    if unknown:
+        raise ValueError(
+            f"Unknown export format(s): {', '.join(unknown)}. Valid formats: {', '.join(VALID_EXPORT_FORMATS)}"
+        )
+    return fmts
+
+
+def _parse_iso_datetime(raw: str, flag: str) -> datetime:
+    """Parse an ISO date or datetime string with a clean user-facing error."""
+    try:
+        return datetime.fromisoformat(raw)
+    except ValueError as exc:
+        raise ValueError(
+            f"Invalid {flag} value {raw!r}: expected ISO format (e.g. '2026-04-06T07:45' or '2026-04-06')."
+        ) from exc
+
+
+def _validate_origin_destination(orig: GeoPoint, dest: GeoPoint, stops: list[WaypointStop]) -> None:
+    """Reject identical origin and destination unless intermediate stops make it a round trip."""
+    if stops:
+        return
+    same_id = orig.id == dest.id
+    same_coords = abs(orig.lat - dest.lat) < 1e-6 and abs(orig.lon - dest.lon) < 1e-6
+    if same_id or same_coords:
+        raise ValueError(
+            f"Origin and destination are identical ({orig.id!r}). "
+            "Choose a different destination or add intermediate --stops for a round trip."
+        )
+
+
+def _validate_common_args(args: argparse.Namespace) -> None:
+    """Validate numeric ranges and shared CLI flags upfront before routing or simulation."""
+    if hasattr(args, "dt"):
+        if not math.isfinite(args.dt) or args.dt < 0.01 or args.dt > 2.0:
+            raise ValueError(f"--dt must be a finite value in [0.01, 2.0] seconds, got {args.dt!r}.")
+    if hasattr(args, "seed") and args.seed < 0:
+        raise ValueError(f"--seed must be >= 0, got {args.seed!r}.")
+    if hasattr(args, "days") and args.days < 1:
+        raise ValueError(f"--days must be >= 1, got {args.days!r}.")
+    if hasattr(args, "drivers") and args.drivers < 1:
+        raise ValueError(f"--drivers must be >= 1, got {args.drivers!r}.")
+    if hasattr(args, "load_factor"):
+        if not math.isfinite(args.load_factor) or args.load_factor < 1.0 or args.load_factor > 3.6:
+            raise ValueError(f"--load-factor must be a finite value in [1.0, 3.6], got {args.load_factor!r}.")
+    if hasattr(args, "towing_share"):
+        if not math.isfinite(args.towing_share) or args.towing_share < 0.0 or args.towing_share > 1.0:
+            raise ValueError(f"--towing-share must be a finite value in [0.0, 1.0], got {args.towing_share!r}.")
+    if getattr(args, "ev_range_mi", None) is not None:
+        if not math.isfinite(args.ev_range_mi) or args.ev_range_mi <= 0.0:
+            raise ValueError(f"--ev-range-mi must be a finite value > 0, got {args.ev_range_mi!r}.")
+    if getattr(args, "fuel_range_mi", None) is not None:
+        if not math.isfinite(args.fuel_range_mi) or args.fuel_range_mi <= 0.0:
+            raise ValueError(f"--fuel-range-mi must be a finite value > 0, got {args.fuel_range_mi!r}.")
+    if getattr(args, "regen_eff", None) is not None:
+        if not math.isfinite(args.regen_eff) or args.regen_eff < 0.0 or args.regen_eff > 0.95:
+            raise ValueError(f"--regen-eff must be a finite value in [0.0, 0.95], got {args.regen_eff!r}.")
+    if getattr(args, "soak_dt", None) is not None:
+        if not math.isfinite(args.soak_dt) or args.soak_dt < 1.0:
+            raise ValueError(f"--soak-dt must be a finite value >= 1.0 seconds, got {args.soak_dt!r}.")
+    if getattr(args, "stop_min", None) is not None:
+        if not math.isfinite(args.stop_min) or args.stop_min < 0.0:
+            raise ValueError(f"--stop-min must be a finite value >= 0 minutes, got {args.stop_min!r}.")
+    if getattr(args, "auto_stops_km", None) is not None:
+        if not math.isfinite(args.auto_stops_km) or args.auto_stops_km <= 0.0:
+            raise ValueError(f"--auto-stops-km must be a finite value > 0, got {args.auto_stops_km!r}.")
+    if getattr(args, "max_drive_hours", None) is not None:
+        if not math.isfinite(args.max_drive_hours) or args.max_drive_hours < 0.0:
+            raise ValueError(f"--max-drive-hours must be a finite value >= 0, got {args.max_drive_hours!r}.")
+    if getattr(args, "workers", None) is not None and args.workers < 1:
+        raise ValueError(f"--workers must be >= 1, got {args.workers!r}.")
+    if getattr(args, "max_trips", None) is not None and args.max_trips < 1:
+        raise ValueError(f"--max-trips must be >= 1, got {args.max_trips!r}.")
+    if getattr(args, "port", None) is not None and (args.port < 1 or args.port > 65535):
+        raise ValueError(f"--port must be in [1, 65535], got {args.port!r}.")
+    if hasattr(args, "formats"):
+        _parse_formats(args.formats)
+
+
 def _parse_dwell_minutes(raw: str) -> float:
     s = raw.strip().lower()
-    if s.endswith("h") or s.endswith("hr") or s.endswith("hrs"):
-        num = s.rstrip("hrs").strip()
-        return float(num) * 60.0
-    if s.endswith("m") or s.endswith("min"):
-        num = s.rstrip("min").strip()
-        return float(num)
-    return float(s)
+    if not s:
+        raise ValueError("Empty stop dwell value.")
+    try:
+        if s.endswith("hrs"):
+            val = float(s[:-3].strip()) * 60.0
+        elif s.endswith("hr"):
+            val = float(s[:-2].strip()) * 60.0
+        elif s.endswith("h"):
+            val = float(s[:-1].strip()) * 60.0
+        elif s.endswith("min"):
+            val = float(s[:-3].strip())
+        elif s.endswith("m"):
+            val = float(s[:-1].strip())
+        else:
+            val = float(s)
+    except ValueError as exc:
+        raise ValueError(f"Invalid stop dwell {raw!r}: expected minutes/hours (e.g. '25m', '1.5h', '0m').") from exc
+    if not math.isfinite(val):
+        raise ValueError(f"Stop dwell must be finite, got {raw!r}.")
+    if val < 0.0:
+        raise ValueError(f"Stop dwell must be >= 0 minutes, got {raw!r}.")
+    return val
 
 
 _STOP_MODE_ALIASES: dict[str, StopMode] = {
@@ -130,14 +233,18 @@ def parse_stop_spec(spec: str, region: RegionSpec, role: str = "stop") -> Waypoi
     - 'frisco_charge:25m:charge' -> 25 min charging stop
     """
     parts = [p.strip() for p in spec.split(":")]
+    if len(parts) > 3:
+        raise ValueError(f"Invalid stop spec {spec!r}: expected 'location[:dwell[:mode]]'.")
     pt = parse_location(parts[0], region, role)
     dwell_min: float | None = None
     mode: StopMode = "auto"
+    explicit_mode = False
 
     if len(parts) >= 2 and parts[1]:
         # Allow either ':5m' or ':hotel' when dwell is omitted
         if parts[1].lower() in _STOP_MODE_ALIASES:
             mode = _STOP_MODE_ALIASES[parts[1].lower()]
+            explicit_mode = True
         else:
             dwell_min = _parse_dwell_minutes(parts[1])
     if len(parts) >= 3 and parts[2]:
@@ -145,11 +252,21 @@ def parse_stop_spec(spec: str, region: RegionSpec, role: str = "stop") -> Waypoi
         if m_key not in _STOP_MODE_ALIASES:
             raise ValueError(f"Unknown stop mode {parts[2]!r} in {spec!r}. Valid: {sorted(set(_STOP_MODE_ALIASES.values()))}")
         mode = _STOP_MODE_ALIASES[m_key]
+        explicit_mode = True
 
-    if dwell_min is not None and dwell_min <= 0.0:
+    if dwell_min is not None and dwell_min == 0.0:
+        if explicit_mode and mode != "pass_through":
+            raise ValueError(
+                f"Zero dwell (0m) is incompatible with stop mode {mode!r} in {spec!r}; "
+                "use a positive dwell or mode 'via'/'pass_through'."
+            )
         mode = "pass_through"
         dwell_min = 0.0
     elif mode == "pass_through":
+        if dwell_min is not None and dwell_min > 0.0:
+            raise ValueError(
+                f"Positive dwell ({dwell_min:g}m) is incompatible with pass_through/via mode in {spec!r}."
+            )
         dwell_min = 0.0
 
     return WaypointStop(point=pt, dwell_min=dwell_min, mode=mode)
@@ -195,14 +312,52 @@ def load_route_file(path: str | Path, default_region: str) -> tuple[RegionSpec, 
         if isinstance(item, str):
             stops.append(parse_stop_spec(item, region, role=f"stop{idx + 1}"))
         elif isinstance(item, dict):
+            if "location" not in item:
+                raise ValueError(f"Stop #{idx + 1} in route file {path} is missing required 'location' field.")
             pt = parse_location(str(item["location"]), region, f"stop{idx + 1}")
-            mode_raw = str(item.get("mode", "auto")).lower()
-            mode: StopMode = _STOP_MODE_ALIASES.get(mode_raw, "auto")
-            dwell = float(item["dwell_min"]) if item.get("dwell_min") is not None else None
-            if mode == "pass_through" or (dwell is not None and dwell <= 0.0):
+            explicit_mode = "mode" in item and item.get("mode") is not None
+            if explicit_mode:
+                mode_raw = str(item["mode"]).strip().lower()
+                if mode_raw not in _STOP_MODE_ALIASES:
+                    raise ValueError(
+                        f"Unknown stop mode {item['mode']!r} in route file {path} (stop #{idx + 1}). "
+                        f"Valid: {sorted(set(_STOP_MODE_ALIASES.values()))}"
+                    )
+                mode: StopMode = _STOP_MODE_ALIASES[mode_raw]
+            else:
+                mode = "auto"
+
+            dwell: float | None = None
+            if item.get("dwell_min") is not None:
+                dwell = float(item["dwell_min"])
+                if not math.isfinite(dwell) or dwell < 0.0:
+                    raise ValueError(
+                        f"Invalid dwell_min {item['dwell_min']!r} in route file {path} (stop #{idx + 1}): must be finite and >= 0."
+                    )
+
+            if dwell is not None and dwell == 0.0:
+                if explicit_mode and mode != "pass_through":
+                    raise ValueError(
+                        f"Zero dwell_min is incompatible with stop mode {mode!r} in route file {path} (stop #{idx + 1})."
+                    )
                 mode, dwell = "pass_through", 0.0
-            chg = float(item["charger_kw"]) if item.get("charger_kw") is not None else None
+            elif mode == "pass_through":
+                if dwell is not None and dwell > 0.0:
+                    raise ValueError(
+                        f"Positive dwell_min ({dwell:g}) is incompatible with pass_through mode in route file {path} (stop #{idx + 1})."
+                    )
+                dwell = 0.0
+
+            chg: float | None = None
+            if item.get("charger_kw") is not None:
+                chg = float(item["charger_kw"])
+                if not math.isfinite(chg) or chg < 0.0:
+                    raise ValueError(
+                        f"Invalid charger_kw {item['charger_kw']!r} in route file {path} (stop #{idx + 1}): must be finite and >= 0."
+                    )
             stops.append(WaypointStop(point=pt, dwell_min=dwell, mode=mode, charger_kw=chg))
+        else:
+            raise ValueError(f"Stop #{idx + 1} in route file {path} must be a string or object.")
     return region, orig, stops, dest
 
 
@@ -214,14 +369,23 @@ def parse_location(spec: str, region: RegionSpec, role: str) -> GeoPoint:
     if len(parts) == 2:
         try:
             lat, lon = float(parts[0]), float(parts[1])
+        except ValueError:
+            lat = lon = None
+        if lat is not None and lon is not None:
+            if not (math.isfinite(lat) and math.isfinite(lon)):
+                raise ValueError(
+                    f"Invalid --{role} coordinates {spec!r}: latitude and longitude must be finite numbers."
+                )
+            if not (-90.0 <= lat <= 90.0 and -180.0 <= lon <= 180.0):
+                raise ValueError(
+                    f"Out-of-range --{role} coordinates {spec!r}: latitude must be in [-90, 90] and longitude in [-180, 180]."
+                )
             return GeoPoint(
                 id=f"{role}_{lat:.4f}_{lon:.4f}",
                 name=f"{lat:.5f}, {lon:.5f}",
                 lat=lat,
                 lon=lon,
             )
-        except ValueError:
-            pass
     available = ", ".join(sorted(region.anchors))
     raise ValueError(
         f"Could not parse --{role} {spec!r}. Pass 'lat,lon' (e.g. 42.5048,-83.1642) or an anchor ID: {available}"
@@ -261,7 +425,7 @@ def _build_parser() -> argparse.ArgumentParser:
     tr.add_argument("--seed", type=int, default=83, help="Deterministic RNG seed.")
     tr.add_argument("--elevation", default="auto", choices=["auto", "analytic", "opentopodata"], help="Elevation source ('auto' uses USGS 3DEP DEM outside Metro Detroit).")
     tr.add_argument("--load-factor", type=float, default=1.0, help="Grade climbing load factor (1.0=unladen, 1.5-2.0=loaded/towing).")
-    tr.add_argument("--formats", default="npz,mat", help="Comma-separated export formats (npz,mat).")
+    tr.add_argument("--formats", default="npz,mat", help="Comma-separated export formats (npz,mat,csv).")
     tr.add_argument("--cache-dir", default="cache", help="Local map/elevation/weather cache directory.")
     tr.add_argument("--out", default="outputs/trip", help="Output directory.")
     tr.add_argument("--map", dest="make_map", action="store_true", help="Also generate offline map_view.html.")
@@ -293,7 +457,7 @@ def _build_parser() -> argparse.ArgumentParser:
     rt.add_argument("--dt", type=float, default=0.05, help="Output sample step in seconds (default 0.05).")
     rt.add_argument("--grade-unit", default="percent", choices=["percent", "fraction"], help="Grade unit in exported files.")
     rt.add_argument("--seed", type=int, default=83, help="Deterministic RNG seed.")
-    rt.add_argument("--formats", default="npz,mat", help="Comma-separated export formats (npz,mat).")
+    rt.add_argument("--formats", default="npz,mat", help="Comma-separated export formats (npz,mat,csv).")
     rt.add_argument("--cache-dir", default="cache", help="Local cache directory.")
     rt.add_argument("--out", default="outputs/road_trip", help="Output directory.")
     rt.add_argument("--map", dest="make_map", action="store_true", help="Also generate offline map_view.html.")
@@ -313,7 +477,7 @@ def _build_parser() -> argparse.ArgumentParser:
     fl.add_argument("--seed", type=int, default=83, help="Deterministic RNG seed.")
     fl.add_argument("--workers", type=int, default=None, help="CPU worker processes (default: auto multi-core).")
     fl.add_argument("--start-date", default="2026-04-06", help="Start date YYYY-MM-DD.")
-    fl.add_argument("--formats", default="npz", help="Comma-separated export formats (default: npz).")
+    fl.add_argument("--formats", default="npz", help="Comma-separated export formats (npz,mat,csv; default: npz).")
     fl.add_argument("--cache-dir", default="cache", help="Local cache directory.")
     fl.add_argument("--out", default="outputs/fleet", help="Output directory.")
     _add_vehicle_args(fl, default_vtype=None)
@@ -331,16 +495,16 @@ def _build_parser() -> argparse.ArgumentParser:
     gen.add_argument("--seed", type=int, default=83, help="Deterministic RNG seed.")
     gen.add_argument("--start-date", default="2026-04-06", help="Start date YYYY-MM-DD (default Monday 2026-04-06).")
     gen.add_argument("--elevation", default="auto", choices=["auto", "analytic", "opentopodata"], help="Elevation source (default: auto).")
-    gen.add_argument("--formats", default="npz,mat", help="Comma-separated export formats (npz,mat).")
+    gen.add_argument("--formats", default="npz,mat", help="Comma-separated export formats (npz,mat,csv).")
     gen.add_argument("--cache-dir", default="cache", help="Local map/elevation cache directory.")
     gen.add_argument("--out", default="outputs/schedule", help="Output directory.")
     _add_vehicle_args(gen, default_vtype=None)
 
-    ins = sub.add_parser("inspect", help="Print summary of an exported schedule.json.")
-    ins.add_argument("manifest", help="Path to schedule.json.")
+    ins = sub.add_parser("inspect", help="Print summary of an exported schedule.json, fleet_manifest.json, or output directory.")
+    ins.add_argument("manifest", help="Path to schedule.json, fleet_manifest.json, or output directory.")
 
     mv = sub.add_parser("map-view", help="Generate an offline interactive traffic map HTML viewer.")
-    mv.add_argument("schedule_dir", help="Path to generated schedule or trip output directory.")
+    mv.add_argument("schedule_dir", help="Path to generated schedule, trip, or fleet output directory.")
     mv.add_argument("--cache-dir", default="cache", help="Local map cache directory.")
     mv.add_argument("--out", default=None, help="Output HTML path (defaults to <schedule_dir>/map_view.html).")
     mv.add_argument("--max-trips", type=int, default=None, help="Optional cap on number of trips embedded.")
@@ -353,8 +517,8 @@ def _build_parser() -> argparse.ArgumentParser:
     return p
 
 
-def main(argv: list[str] | None = None) -> int:
-    args = _build_parser().parse_args(argv)
+def _dispatch(args: argparse.Namespace) -> int:
+    _validate_common_args(args)
 
     if args.cmd == "list-regions":
         for name, reg in REGIONS.items():
@@ -395,14 +559,16 @@ def main(argv: list[str] | None = None) -> int:
             region, orig_pt, parsed_stops, dest_pt = load_route_file(args.route_file, args.region)
         else:
             if not args.origin or not args.destination:
-                raise SystemExit("trip requires --from and --to (or --route-file)")
+                raise ValueError("trip requires --from and --to (or --route-file)")
             region = get_region(args.region)
             orig_pt = parse_location(args.origin, region, "from")
             dest_pt = parse_location(args.destination, region, "to")
             parsed_stops = parse_stops_list(args.stops, region)
 
+        _validate_origin_destination(orig_pt, dest_pt, parsed_stops)
         all_geo_pts = [orig_pt, *(s.point for s in parsed_stops), dest_pt]
-        depart_dt = datetime.fromisoformat(args.start_dt)
+        depart_dt = _parse_iso_datetime(args.start_dt, "--datetime")
+        formats = _parse_formats(args.formats)
         rng = np.random.default_rng(args.seed)
         vspec = _vehicle_from_args(args, always_build=True)
         provider = _build_route_provider(
@@ -451,7 +617,6 @@ def main(argv: list[str] | None = None) -> int:
                 seed=args.seed,
                 cache_dir=args.cache_dir,
             )
-            formats = tuple(f.strip() for f in args.formats.split(",") if f.strip())
             manifest_path = export_schedule(
                 generated,
                 args.out,
@@ -538,12 +703,13 @@ def main(argv: list[str] | None = None) -> int:
             events=[trip_rec],
             ground_truth={
                 "mode": "point_to_point",
-                "weather": getattr(temp_model, "name", args.weather),
+                "weather": temp_model.effective_source,
+                "weather_requested": args.weather,
+                "weather_fallback_used": bool(temp_model.used_fallback),
                 "driving_style": style_obj.name,
             },
         )
         generated = GeneratedSchedule(manifest=manifest, cycles={trip_id: cycle})
-        formats = tuple(f.strip() for f in args.formats.split(",") if f.strip())
         manifest_path = export_schedule(
             generated,
             args.out,
@@ -581,7 +747,8 @@ def main(argv: list[str] | None = None) -> int:
             region_name=region.name,
         )
         persona_list = [p.strip() for p in args.personas.split(",") if p.strip()] or None
-        start_dt = datetime.fromisoformat(args.start_date)
+        start_dt = _parse_iso_datetime(args.start_date, "--start-date")
+        formats = _parse_formats(args.formats)
         vspec = _vehicle_from_args(args, always_build=False)
         fleet: GeneratedFleet = generate_fleet(
             region=region,
@@ -602,7 +769,6 @@ def main(argv: list[str] | None = None) -> int:
         )
         out_root = Path(args.out)
         out_root.mkdir(parents=True, exist_ok=True)
-        formats = tuple(f.strip() for f in args.formats.split(",") if f.strip())
         for did, sched in fleet.schedules.items():
             export_schedule(
                 sched,
@@ -629,12 +795,13 @@ def main(argv: list[str] | None = None) -> int:
             region, orig_pt, parsed_stops, dest_pt = load_route_file(args.route_file, args.region)
         else:
             if not args.origin or not args.destination:
-                raise SystemExit("road-trip requires --from and --to (or --route-file)")
+                raise ValueError("road-trip requires --from and --to (or --route-file)")
             region = get_region(args.region)
             orig_pt = parse_location(args.origin, region, "from")
             dest_pt = parse_location(args.destination, region, "to")
             parsed_stops = parse_stops_list(args.stops, region)
 
+        _validate_origin_destination(orig_pt, dest_pt, parsed_stops)
         waypoints: list[GeoPoint | WaypointStop] = [orig_pt, *parsed_stops, dest_pt]
         geo_pts = [orig_pt, *(s.point for s in parsed_stops), dest_pt]
 
@@ -645,7 +812,8 @@ def main(argv: list[str] | None = None) -> int:
             router=args.router,
             waypoints=geo_pts,
         )
-        depart_dt = datetime.fromisoformat(args.start_dt)
+        depart_dt = _parse_iso_datetime(args.start_dt, "--datetime")
+        formats = _parse_formats(args.formats)
         vspec = _vehicle_from_args(args, always_build=False)
         generated = generate_road_trip(
             waypoints=waypoints,
@@ -672,7 +840,6 @@ def main(argv: list[str] | None = None) -> int:
             seed=args.seed,
             cache_dir=args.cache_dir,
         )
-        formats = tuple(f.strip() for f in args.formats.split(",") if f.strip())
         manifest_path = export_schedule(
             generated,
             args.out,
@@ -724,7 +891,8 @@ def main(argv: list[str] | None = None) -> int:
             elevation=args.elevation,
             region_name=region.name,
         )
-        start_dt = datetime.fromisoformat(args.start_date)
+        start_dt = _parse_iso_datetime(args.start_date, "--start-date")
+        formats = _parse_formats(args.formats)
         vspec = _vehicle_from_args(args, always_build=False)
         generated = generate_schedule(
             region=region,
@@ -742,7 +910,6 @@ def main(argv: list[str] | None = None) -> int:
             seed=args.seed,
             cache_dir=args.cache_dir,
         )
-        formats = tuple(f.strip() for f in args.formats.split(",") if f.strip())
         manifest_path = export_schedule(
             generated,
             args.out,
@@ -760,7 +927,40 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     if args.cmd == "inspect":
-        data = json.loads(Path(args.manifest).read_text())
+        target = Path(args.manifest)
+        if target.is_dir():
+            if (target / "schedule.json").exists():
+                target = target / "schedule.json"
+            elif (target / "fleet_manifest.json").exists():
+                target = target / "fleet_manifest.json"
+            else:
+                raise FileNotFoundError(f"No schedule.json or fleet_manifest.json found in {target}")
+        data = json.loads(target.read_text())
+        if isinstance(data, dict) and "drivers" in data and "events" not in data:
+            tc = data.get("tier_counts") or {}
+            sm = data.get("summary") or {}
+            drivers = data.get("drivers") or []
+            print(
+                f"Fleet Region: {data.get('region')} | Drivers: {data.get('n_drivers', len(drivers))} | "
+                f"Days: {data.get('days')} | Weather: {data.get('weather', 'climatology')}"
+            )
+            print(
+                f"Tiers: calm={tc.get('calm', 0)} mod={tc.get('moderate', 0)} aggr={tc.get('aggressive', 0)} | "
+                f"Trips: {sm.get('total_trips', 0)} | Total distance: {float(sm.get('total_distance_km', 0.0)):.1f} km | "
+                f"Charge stops: {sm.get('total_charge_stops', 0)} | Refuel stops: {sm.get('total_refuel_stops', 0)}"
+            )
+            for d in drivers[:10]:
+                print(
+                    f"  {d['driver_id']} | {d.get('persona', '')} | {d.get('driving_style', '')} | "
+                    f"trips={d.get('trips', 0)} | {float(d.get('distance_km', 0.0)):.1f} km | "
+                    f"avg {float(d.get('mean_speed_kph', 0.0)):.1f} kph | "
+                    f"charge={d.get('charge_stops', 0)} refuel={d.get('refuel_stops', 0)}"
+                )
+            if len(drivers) > 10:
+                print(f"  ... ({len(drivers) - 10} more drivers)")
+            return 0
+        if not isinstance(data, dict) or "events" not in data:
+            raise ValueError(f"Unrecognized manifest format in {target}")
         trips = [e for e in data["events"] if e["event_type"] == "trip"]
         soaks = [e for e in data["events"] if e["event_type"] == "soak"]
         plug_soaks = [s for s in soaks if s["plugged_in"]]
@@ -798,6 +998,15 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     return 1
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = _build_parser().parse_args(argv)
+    try:
+        return _dispatch(args)
+    except (ValueError, KeyError, FileNotFoundError, json.JSONDecodeError) as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
 
 
 if __name__ == "__main__":

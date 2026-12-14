@@ -307,9 +307,21 @@ def generate_schedule(
     """Generate a deterministic multi-day chronological schedule of trips and charging/refueling soaks."""
     if isinstance(persona, str):
         persona = get_persona(persona)
+    needed_anchors = [persona.home_id, persona.work_id, *persona.errand_ids, *persona.road_trip_legs]
+    if persona.shift_work_id:
+        needed_anchors.append(persona.shift_work_id)
+    missing_anchors = [aid for aid in needed_anchors if aid not in region.anchors]
+    if missing_anchors:
+        compatible = _compatible_personas_for_region(region)
+        raise ValueError(
+            f"Persona {persona.name!r} is incompatible with region {region.name!r}: "
+            f"missing anchor(s) {', '.join(missing_anchors)}. "
+            f"Compatible personas for {region.name!r}: {', '.join(compatible) or 'none'}."
+        )
     if start_date is None:
         # Start on a Monday at 00:00 so Day 0..4 are Mon-Fri and Day 5..6 are Sat-Sun
         start_date = datetime(2026, 4, 6, 0, 0, 0)
+    requested_weather = weather or season or getattr(temp_model, "name", "climatology")
     if temp_model is None:
         weather_mode = weather or season or "climatology"
         center_lat = 0.5 * (region.south + region.north)
@@ -795,7 +807,9 @@ def generate_schedule(
             "persona_description": persona.description,
             "home_id": persona.home_id,
             "work_id": persona.work_id,
-            "weather": getattr(temp_model, "name", "custom"),
+            "weather": temp_model.effective_source,
+            "weather_requested": requested_weather,
+            "weather_fallback_used": bool(temp_model.used_fallback),
             "weather_condition": weather_condition.name if isinstance(weather_condition, WeatherCondition) else weather_condition,
             "driving_style_override": resolved_override.name if resolved_override else None,
             "vehicle": vspec.model_dump(),
@@ -1145,7 +1159,7 @@ def generate_road_trip(
                 refuel_at_stops = True
 
     if auto_vehicle_stops is None:
-        auto_vehicle_stops = explicit_vehicle and auto_stop_interval_km is None
+        auto_vehicle_stops = (plug_at_stops or refuel_at_stops) and auto_stop_interval_km is None
 
     # Enable realistic 9.5 hr daily driving cap automatically on cross-country routes unless explicitly disabled (<= 0)
     if max_daily_drive_hours is None and region.name == "us_cross_country":
@@ -1570,7 +1584,9 @@ def generate_road_trip(
             "waypoints": visited_waypoint_ids,
             "snapped_stations": [st.model_dump() for st in station_by_wp_id.values()],
             "route_provider": route_provider.provider_name,
-            "weather": getattr(temp_model, "name", weather),
+            "weather": temp_model.effective_source,
+            "weather_requested": weather,
+            "weather_fallback_used": bool(temp_model.used_fallback),
             "weather_condition": weather_condition.name if isinstance(weather_condition, WeatherCondition) else weather_condition,
             "driving_style": style_obj.name,
             "grade_load_factor": grade_load_factor,
@@ -1714,6 +1730,20 @@ def generate_fleet(
     """
     if n_drivers < 1:
         raise ValueError("n_drivers must be >= 1")
+    if personas:
+        for p_name in personas:
+            p_obj = get_persona(p_name)
+            needed = [p_obj.home_id, p_obj.work_id, *p_obj.errand_ids, *p_obj.road_trip_legs]
+            if p_obj.shift_work_id:
+                needed.append(p_obj.shift_work_id)
+            missing = [aid for aid in needed if aid not in region.anchors]
+            if missing:
+                compatible = _compatible_personas_for_region(region)
+                raise ValueError(
+                    f"Persona {p_obj.name!r} is incompatible with region {region.name!r}: "
+                    f"missing anchor(s) {', '.join(missing)}. "
+                    f"Compatible personas for {region.name!r}: {', '.join(compatible) or 'none'}."
+                )
     pool = personas or _compatible_personas_for_region(region)
     if not pool and not driver_anchors:
         raise ValueError(f"No built-in personas compatible with region {region.name!r}")
@@ -2054,6 +2084,21 @@ def generate_fleet(
             }
         )
 
+    sched_weather_sources = [
+        str(s.manifest.ground_truth.get("weather"))
+        for s in schedules.values()
+        if s.manifest.ground_truth.get("weather")
+    ]
+    fleet_fallback_used = bool(
+        fleet_temp_model.used_fallback
+        or any(bool(s.manifest.ground_truth.get("weather_fallback_used")) for s in schedules.values())
+    )
+    eff_fleet_weather = (
+        sched_weather_sources[0]
+        if sched_weather_sources and len(set(sched_weather_sources)) == 1
+        else fleet_temp_model.effective_source
+    )
+
     fleet_manifest: dict[str, object] = {
         "region": region.name,
         "region_display": region.display_name,
@@ -2064,7 +2109,9 @@ def generate_fleet(
         "unique_routes_cached": len(precomputed_routes),
         "towing_share": round(float(towing_share), 3),
         "route_provider": route_provider.provider_name,
-        "weather": weather or "climatology",
+        "weather": eff_fleet_weather,
+        "weather_requested": weather or "climatology",
+        "weather_fallback_used": fleet_fallback_used,
         "weather_condition": weather_condition.name if isinstance(weather_condition, WeatherCondition) else weather_condition,
         "vehicle": vehicle.model_dump() if vehicle is not None else None,
         "tier_counts": tier_counts,

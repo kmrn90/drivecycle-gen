@@ -191,50 +191,83 @@ def build_map_viewer_html(
     provider: OSMnxRouteProvider | None = None,
     max_trips: int | None = None,
 ) -> str:
-    """Build a self-contained Google/Apple Maps-style HTML viewer for a generated schedule."""
+    """Build a self-contained Google/Apple Maps-style HTML viewer for a generated schedule or fleet."""
     root = Path(schedule_dir)
-    manifest = json.loads((root / "schedule.json").read_text())
-    region = get_region(manifest["region"])
-    basemap = extract_vector_basemap(region, cache_dir=cache_dir, provider=provider)
+    sched_file = root / "schedule.json"
+    fleet_file = root / "fleet_manifest.json"
+
+    def _collect_schedule_trips(
+        sched_manifest: dict[str, Any],
+        base_dir: Path,
+        id_prefix: str = "",
+    ) -> list[dict[str, Any]]:
+        collected: list[dict[str, Any]] = []
+        for ev in sched_manifest.get("events", []):
+            if ev.get("event_type") != "trip":
+                continue
+            geo_rel = ev.get("cycle_files", {}).get("geo")
+            if not geo_rel:
+                continue
+            geo_path = base_dir / geo_rel
+            if not geo_path.exists():
+                continue
+            geo = json.loads(geo_path.read_text())
+            gt = ev.get("ground_truth", {})
+            trip_label = f"{id_prefix}{ev['trip_id']}" if id_prefix else ev["trip_id"]
+            collected.append(
+                {
+                    "id": trip_label,
+                    "day": ev["day_index"] + 1,
+                    "start": ev["start_time"][5:16].replace("T", " "),
+                    "origin": gt.get("origin_id", ""),
+                    "destination": gt.get("destination_id", ""),
+                    "purpose": gt.get("purpose", ""),
+                    "traffic": gt.get("traffic_profile", ""),
+                    "style": gt.get("driving_style", ""),
+                    "metrics": ev.get("summary_metrics", {}),
+                    "segments": geo["segments"],
+                    "trace": geo["trace"],
+                }
+            )
+            if max_trips is not None and len(trips_payload) + len(collected) >= max_trips:
+                break
+        return collected
 
     trips_payload: list[dict[str, Any]] = []
-    for ev in manifest["events"]:
-        if ev["event_type"] != "trip":
-            continue
-        geo_rel = ev.get("cycle_files", {}).get("geo")
-        if not geo_rel:
-            continue
-        geo_path = root / geo_rel
-        if not geo_path.exists():
-            continue
-        geo = json.loads(geo_path.read_text())
-        gt = ev.get("ground_truth", {})
-        trips_payload.append(
-            {
-                "id": ev["trip_id"],
-                "day": ev["day_index"] + 1,
-                "start": ev["start_time"][5:16].replace("T", " "),
-                "origin": gt.get("origin_id", ""),
-                "destination": gt.get("destination_id", ""),
-                "purpose": gt.get("purpose", ""),
-                "traffic": gt.get("traffic_profile", ""),
-                "style": gt.get("driving_style", ""),
-                "metrics": ev.get("summary_metrics", {}),
-                "segments": geo["segments"],
-                "trace": geo["trace"],
-            }
-        )
-        if max_trips is not None and len(trips_payload) >= max_trips:
-            break
+    if sched_file.exists():
+        manifest = json.loads(sched_file.read_text())
+        region = get_region(manifest["region"])
+        basemap = extract_vector_basemap(region, cache_dir=cache_dir, provider=provider)
+        trips_payload.extend(_collect_schedule_trips(manifest, root))
+        persona_label = manifest.get("ground_truth", {}).get("persona") or manifest.get("ground_truth", {}).get("mode", "")
+        days_count = manifest["days"]
+    elif fleet_file.exists():
+        fleet_manifest = json.loads(fleet_file.read_text())
+        region = get_region(fleet_manifest["region"])
+        basemap = extract_vector_basemap(region, cache_dir=cache_dir, provider=provider)
+        drivers = fleet_manifest.get("drivers") or []
+        for d in drivers:
+            if max_trips is not None and len(trips_payload) >= max_trips:
+                break
+            did = str(d.get("driver_id", ""))
+            d_sched_path = root / str(d.get("schedule_path") or f"{did}/schedule.json")
+            if not d_sched_path.exists():
+                continue
+            d_manifest = json.loads(d_sched_path.read_text())
+            trips_payload.extend(_collect_schedule_trips(d_manifest, d_sched_path.parent, id_prefix=f"{did}:"))
+        persona_label = f"Fleet ({fleet_manifest.get('n_drivers', len(drivers))} drivers)"
+        days_count = fleet_manifest["days"]
+    else:
+        raise FileNotFoundError(f"No schedule.json or fleet_manifest.json found in {root}")
 
     if not trips_payload:
-        raise ValueError(f"No geo trip traces found in {root}. Re-run generate to export *_geo.json files.")
+        raise ValueError(f"No geo trip traces found in {root}. Re-run generate/fleet to export *_geo.json files.")
 
     bundle = {
         "meta": {
             "region": region.display_name,
-            "persona": manifest.get("ground_truth", {}).get("persona", ""),
-            "days": manifest["days"],
+            "persona": persona_label,
+            "days": days_count,
             "trip_count": len(trips_payload),
         },
         "basemap": basemap,

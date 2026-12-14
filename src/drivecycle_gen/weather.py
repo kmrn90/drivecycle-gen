@@ -25,6 +25,16 @@ _NASA_MEM_CACHE: dict[str, dict[str, dict[str, float]]] = {}
 class TemperatureModel(ABC):
     """Interface for ambient air temperature (degC) and optional historical weather/solar conditions."""
 
+    @property
+    def used_fallback(self) -> bool:
+        """Whether this provider fell back to a secondary model (e.g. climatology) due to fetch failure."""
+        return False
+
+    @property
+    def effective_source(self) -> str:
+        """Resolved weather source label reflecting any runtime fallback."""
+        return str(getattr(self, "name", "custom"))
+
     @abstractmethod
     def temperature_at(
         self,
@@ -270,6 +280,18 @@ class OpenMeteoTemperatureProvider(TemperatureModel):
         self.fallback = fallback or ClimatologyTemperatureModel(reference_elevation_m=reference_elevation_m)
         self.timeout_s = timeout_s
         self._day_cache: dict[str, list[float] | None] = {}
+        self._used_fallback = False
+        self._used_live_data = False
+
+    @property
+    def used_fallback(self) -> bool:
+        return self._used_fallback
+
+    @property
+    def effective_source(self) -> str:
+        if self._used_fallback and not self._used_live_data:
+            return self.fallback.effective_source
+        return self.name
 
     def _fetch_day_hourly(self, date_str: str) -> list[float] | None:
         if date_str in self._day_cache:
@@ -313,7 +335,9 @@ class OpenMeteoTemperatureProvider(TemperatureModel):
     ) -> float:
         hourly = self._fetch_day_hourly(dt.strftime("%Y-%m-%d"))
         if hourly is None:
+            self._used_fallback = True
             return self.fallback.temperature_at(dt, elevation_m=elevation_m, lat=lat)
+        self._used_live_data = True
         hour_f = dt.hour + dt.minute / 60.0 + dt.second / 3600.0
         base_c = float(np.interp(hour_f, np.arange(24, dtype=float), hourly))
         lapse = 0.0
@@ -370,7 +394,21 @@ class NasaPowerWeatherProvider(TemperatureModel):
         self._solar: dict[str, float] = {}
         self._ws10m: dict[str, float] = {}
         self._wd10m: dict[str, float] = {}
+        self._grid_elev_m: float | None = None
         self._fetched_days: set[str] = set()
+        self._used_fallback = False
+        self._used_live_data = False
+        self._fetch_failed = False
+
+    @property
+    def used_fallback(self) -> bool:
+        return self._used_fallback or (self._fetch_failed and not self._t2m)
+
+    @property
+    def effective_source(self) -> str:
+        if self.used_fallback and not self._used_live_data and not self._t2m:
+            return self.fallback.effective_source
+        return self.name
 
     def _hist_dt(self, dt: datetime) -> datetime:
         hd = _map_to_historical_date(dt.date(), historical_year=self.historical_year)
@@ -416,13 +454,17 @@ class NasaPowerWeatherProvider(TemperatureModel):
                 try:
                     resp = requests.get(url, params=params, timeout=(3.5, self.timeout_s))
                     resp.raise_for_status()
-                    param_block = resp.json().get("properties", {}).get("parameter", {})
+                    resp_json = resp.json()
+                    param_block = resp_json.get("properties", {}).get("parameter", {})
+                    geom_coords = resp_json.get("geometry", {}).get("coordinates") or []
+                    grid_elev_m = float(geom_coords[2]) if len(geom_coords) >= 3 and geom_coords[2] is not None else None
                     t2m_raw = param_block.get("T2M") or {}
                     pr_raw = param_block.get("PRECTOTCORR") or {}
                     sw_raw = param_block.get("ALLSKY_SFC_SW_DWN") or {}
                     ws_raw = param_block.get("WS10M") or {}
                     wd_raw = param_block.get("WD10M") or {}
                     data = {
+                        "ELEV_M": grid_elev_m,
                         "T2M": {k: float(v) for k, v in t2m_raw.items() if v is not None and float(v) > -900.0},
                         "PRECTOTCORR": {k: max(0.0, float(v)) for k, v in pr_raw.items() if v is not None and float(v) > -900.0},
                         "ALLSKY_SFC_SW_DWN": {k: max(0.0, float(v)) for k, v in sw_raw.items() if v is not None and float(v) > -900.0},
@@ -434,20 +476,25 @@ class NasaPowerWeatherProvider(TemperatureModel):
                             cache_file.write_text(json.dumps(data))
                         except Exception:
                             pass
-                    _NASA_MEM_CACHE[cache_key] = data
+                        _NASA_MEM_CACHE[cache_key] = data
                 except Exception:
+                    # Do not permanently poison _NASA_MEM_CACHE on transient network failures
                     data = {"T2M": {}, "PRECTOTCORR": {}, "ALLSKY_SFC_SW_DWN": {}, "WS10M": {}, "WD10M": {}}
-                    _NASA_MEM_CACHE[cache_key] = data
 
+        if data.get("ELEV_M") is not None:
+            self._grid_elev_m = float(data["ELEV_M"])
         self._t2m.update(data.get("T2M") or {})
         self._precip.update(data.get("PRECTOTCORR") or {})
         self._solar.update(data.get("ALLSKY_SFC_SW_DWN") or {})
         self._ws10m.update(data.get("WS10M") or {})
         self._wd10m.update(data.get("WD10M") or {})
-        cur = start_d
-        while cur <= end_d:
-            self._fetched_days.add(cur.strftime("%Y%m%d"))
-            cur += timedelta(days=1)
+        if data.get("T2M"):
+            cur = start_d
+            while cur <= end_d:
+                self._fetched_days.add(cur.strftime("%Y%m%d"))
+                cur += timedelta(days=1)
+        else:
+            self._fetch_failed = True
 
     def prefetch_window(
         self,
@@ -459,7 +506,15 @@ class NasaPowerWeatherProvider(TemperatureModel):
         h_start = _map_to_historical_date(start_dt.date(), historical_year=self.historical_year)
         span_days = max(1, min(30, (end_dt.date() - start_dt.date()).days + 1))
         h_end = h_start + timedelta(days=span_days)
-        self._load_range(h_start, h_end)
+        # If the mapped window crosses Dec 31 -> Jan 1, split into both ends of historical_year
+        # so _hist_dt() always hits prefetched keys cleanly.
+        if h_end.year > h_start.year:
+            year_end = date(h_start.year, 12, 31)
+            self._load_range(h_start, year_end)
+            overflow_days = (h_end - year_end).days
+            self._load_range(date(h_start.year, 1, 1), date(h_start.year, 1, 1) + timedelta(days=max(0, overflow_days - 1)))
+        else:
+            self._load_range(h_start, h_end)
 
     def _ensure_day(self, hdt: datetime) -> None:
         d_str = hdt.strftime("%Y%m%d")
@@ -481,13 +536,21 @@ class NasaPowerWeatherProvider(TemperatureModel):
         k1 = hdt1.strftime("%Y%m%d%H")
         t0 = self._t2m.get(k0)
         if t0 is None:
+            self._used_fallback = True
             return self.fallback.temperature_at(dt, elevation_m=elevation_m, lat=lat)
+        self._used_live_data = True
         t1 = self._t2m.get(k1, t0)
         frac = (hdt.minute * 60.0 + hdt.second) / 3600.0
         base_c = t0 + frac * (t1 - t0)
         lapse = 0.0
         if elevation_m is not None:
-            lapse = -6.5 * ((elevation_m - self.reference_elevation_m) / 1000.0)
+            # NASA POWER T2M is already surface air temp at MERRA-2 grid elevation (`_grid_elev_m`).
+            # Only apply sub-grid lapse rate relative to `_grid_elev_m` when known (avoiding -10..-20 C
+            # bias against hardcoded ~250 m default reference elevations on custom high-altitude routes).
+            if self._grid_elev_m is not None:
+                lapse = -6.5 * ((elevation_m - self._grid_elev_m) / 1000.0)
+            elif self.reference_elevation_m >= 500.0:
+                lapse = -6.5 * ((elevation_m - self.reference_elevation_m) / 1000.0)
         lat_shift = -0.75 * (lat - self.raw_lat) if lat is not None else 0.0
         return round(max(MIN_AMBIENT_TEMP_C, base_c + lapse + lat_shift), 2)
 
@@ -595,6 +658,17 @@ class CorridorWeatherModel(TemperatureModel):
             raise ValueError("CorridorWeatherModel requires at least one station")
         self.name = name
         self.stations = stations
+
+    @property
+    def used_fallback(self) -> bool:
+        return any(st.used_fallback for _, _, st in self.stations)
+
+    @property
+    def effective_source(self) -> str:
+        if all(st.used_fallback and st.effective_source != getattr(st, "name", "") for _, _, st in self.stations):
+            fb_name = self.stations[0][2].effective_source
+            return f"{fb_name}_corridor"
+        return self.name
 
     def _weights(self, lat: float | None, lon: float | None) -> list[float]:
         n = len(self.stations)
@@ -767,7 +841,8 @@ def get_corridor_temperature_model(
         )
         for la, lo in sampled
     ]
-    return CorridorWeatherModel(stations=stations, name=f"{mode}_corridor")
+    norm_mode = "nasa_power" if mode == "historical" else mode
+    return CorridorWeatherModel(stations=stations, name=f"{norm_mode}_corridor")
 
 
 SEASON_PRESETS: dict[str, dict[str, float]] = {
@@ -847,7 +922,7 @@ def get_temperature_model(
             fallback=fallback,
         )
     if mode not in SEASON_PRESETS:
-        valid = ["climatology", "open-meteo", *sorted(SEASON_PRESETS)]
+        valid = ["nasa_power", "historical", "climatology", "open-meteo", *sorted(SEASON_PRESETS)]
         raise KeyError(f"Unknown weather/season mode {mode!r}. Available: {valid}")
     p = SEASON_PRESETS[mode]
     return DiurnalTemperatureModel(
@@ -960,25 +1035,6 @@ def resolve_weather_condition(
             hist_cond = temp_model.condition_at(dt, elevation_m=elevation_m, lat=lat, lon=lon)
             if hist_cond in WEATHER_CONDITIONS:
                 return WEATHER_CONDITIONS[hist_cond]
-            # Even when using ClimatologyTemperatureModel, query cached NASA POWER historical precip/temp
-            if (
-                isinstance(temp_model, ClimatologyTemperatureModel)
-                and lat is not None
-                and lon is not None
-            ):
-                try:
-                    nasa_hist = NasaPowerWeatherProvider(
-                        lat=lat,
-                        lon=lon,
-                        reference_elevation_m=temp_model.reference_elevation_m,
-                        fallback=temp_model,
-                        timeout_s=3.5,
-                    )
-                    hist_cond = nasa_hist.condition_at(dt, elevation_m=elevation_m, lat=lat, lon=lon)
-                    if hist_cond in WEATHER_CONDITIONS:
-                        return WEATHER_CONDITIONS[hist_cond]
-                except Exception:
-                    pass
         if rng is None:
             rng = np.random.default_rng(0)
         temp_c = 12.0 if ambient_temp_c is None else float(ambient_temp_c)

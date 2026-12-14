@@ -2499,3 +2499,224 @@ def test_regression_north_wind_bearing_trailer_kinematics_cli_nasa_and_ev_l2() -
     l2_st = StationRecord(id="e1", name="L2", station_type="ev_l2", lat=42.0, lon=-83.0, power_kw=7.2)
     assert not _matches_kind(gas_only, "ev_l2")
     assert _matches_kind(l2_st, "ev_l2")
+
+
+def test_cli_road_trip_default_vehicle_plans_stops_and_end_at_rest(tmp_path: Path, monkeypatch) -> None:
+    """Verify default road-trip (no vehicle flags) plans DCFC stops on long corridors and trips end at rest."""
+    import json
+    from drivecycle_gen import cli
+
+    # Build a 1,100 km corridor graph with 11 nodes (10 x 110 km motorway edges)
+    G_long = nx.MultiDiGraph()
+    n_nodes = 11
+    for i in range(n_nodes):
+        G_long.add_node(i, y=41.5, x=-83.0 - i * 1.32, highway="")
+    for i in range(n_nodes - 1):
+        G_long.add_edge(i, i + 1, length=110_000.0, highway="motorway", maxspeed="70 mph", name="I-80")
+    prov = OSMnxRouteProvider(graph=G_long, cache_dir=tmp_path / "cache")
+
+    monkeypatch.setattr(cli, "_build_route_provider", lambda **kwargs: prov)
+    out_dir = tmp_path / "rt_default_veh"
+    rc = cli.main([
+        "road-trip",
+        "--region", "great_lakes_corridor",
+        "--from", "41.5,-83.0",
+        "--to", f"41.5,{-83.0 - (n_nodes - 1) * 1.32:.3f}",
+        "--no-overpass",
+        "--dt", "0.5",
+        "--formats", "csv",
+        "--out", str(out_dir),
+        "--cache-dir", str(tmp_path / "cache"),
+    ])
+    assert rc == 0
+    manifest = json.loads((out_dir / "schedule.json").read_text())
+    trips = [e for e in manifest["events"] if e["event_type"] == "trip"]
+    soaks = [e for e in manifest["events"] if e["event_type"] == "soak"]
+    # Must insert multiple DC fast-charge stops and never strand BEV at 0% SOC
+    assert len(trips) >= 3
+    assert len(soaks) >= 2
+    assert any(s["plugged_in"] for s in soaks)
+    for t in trips:
+        assert t["cycle_files"]["csv"].endswith(".csv")
+        csv_path = out_dir / t["cycle_files"]["csv"]
+        assert csv_path.exists()
+        lines = csv_path.read_text().strip().splitlines()
+        assert lines[0].startswith("time_s,vel_mps,accel_mps2,grade_pct,")
+        last_vel = float(lines[-1].split(",")[1])
+        last_energy = float(lines[-1].split(",")[-1])
+        assert last_vel == 0.0
+        assert last_energy > 5.0
+    assert (out_dir / "full_cycle.csv").exists()
+    assert manifest["ground_truth"]["stitched_cycle_files"]["csv"] == "full_cycle.csv"
+
+
+def test_trips_end_strictly_at_rest_across_dt_values() -> None:
+    """Every synthesized drive cycle must start and end cleanly at 0.0 m/s across all supported dt values."""
+    G = _build_synthetic_detroit_graph()
+    prov = OSMnxRouteProvider(graph=G)
+    route = prov.route(
+        METRO_DETROIT_NORTH.anchors["royal_oak_home"],
+        METRO_DETROIT_NORTH.anchors["auburn_hills_office"],
+        METRO_DETROIT_NORTH,
+    )
+    for dt in (0.05, 0.2, 0.5, 1.0, 2.0):
+        cyc = synthesize_drive_cycle(
+            route,
+            trip_id=f"rest_{dt}",
+            start_time=datetime(2026, 4, 6, 8, 0),
+            style="moderate",
+            traffic="moderate",
+            dt_out_s=dt,
+            rng=np.random.default_rng(83),
+        )
+        assert cyc.vel_mps[0] == 0.0
+        assert cyc.vel_mps[-1] == 0.0, f"Trip did not end at rest for dt={dt}: vel[-1]={cyc.vel_mps[-1]}"
+        assert cyc.validate() == [], f"Validation failed at dt={dt}: {cyc.validate()}"
+
+
+def test_cli_validation_and_stop_parsing_errors(tmp_path: Path, capsys) -> None:
+    """Invalid CLI flags, coordinates, formats, stop specs, and route files must fail cleanly without tracebacks."""
+    import json
+    import pytest
+    from drivecycle_gen import cli
+    from drivecycle_gen.cli import load_route_file, parse_stop_spec
+
+    bad_cli_invocations = [
+        ["trip", "--from", "royal_oak_home", "--to", "auburn_hills_office", "--dt", "0"],
+        ["trip", "--from", "royal_oak_home", "--to", "auburn_hills_office", "--dt", "-1"],
+        ["trip", "--from", "royal_oak_home", "--to", "auburn_hills_office", "--dt", "5"],
+        ["trip", "--from", "royal_oak_home", "--to", "auburn_hills_office", "--seed", "-1"],
+        ["trip", "--from", "royal_oak_home", "--to", "royal_oak_home"],
+        ["trip", "--from", "royal_oak_home", "--to", "auburn_hills_office", "--datetime", "not-a-date"],
+        ["trip", "--region", "nonexistent_region", "--from", "royal_oak_home", "--to", "auburn_hills_office"],
+        ["generate", "--region", "metro_detroit_north", "--persona", "nonexistent_persona"],
+        ["generate", "--region", "colorado_i70_corridor", "--persona", "nightly_commuter"],
+        ["trip", "--from", "royal_oak_home", "--to", "auburn_hills_office", "--load-factor", "0"],
+        ["trip", "--from", "royal_oak_home", "--to", "auburn_hills_office", "--load-factor", "-3"],
+        ["fleet", "--towing-share", "5"],
+        ["generate", "--days", "-2"],
+        ["trip", "--from", "royal_oak_home", "--to", "auburn_hills_office", "--ev-range-mi", "0"],
+        ["trip", "--from", "91,181", "--to", "42.50,-83.16"],
+        ["trip", "--from", "nan,nan", "--to", "42.50,-83.16"],
+        ["trip", "--from", "royal_oak_home", "--to", "auburn_hills_office", "--stops", "birmingham_errands:inf:charge"],
+        ["trip", "--from", "royal_oak_home", "--to", "auburn_hills_office", "--formats", "bogus"],
+        ["trip", "--from", "royal_oak_home", "--to", "auburn_hills_office", "--formats", ""],
+    ]
+    for argv in bad_cli_invocations:
+        rc = cli.main(argv)
+        captured = capsys.readouterr()
+        assert rc == 2, f"Expected exit code 2 for {argv}, got {rc}"
+        assert "error:" in captured.err.lower(), f"Expected clean error message for {argv}, got stderr={captured.err!r}"
+        assert "Traceback" not in captured.err
+
+    # Stop parsing strictness
+    with pytest.raises(ValueError):
+        parse_stop_spec("birmingham_errands:0m:hotel", METRO_DETROIT_NORTH)
+    with pytest.raises(ValueError):
+        parse_stop_spec("birmingham_errands:-5m:charge", METRO_DETROIT_NORTH)
+    with pytest.raises(ValueError):
+        parse_stop_spec("birmingham_errands:inf:charge", METRO_DETROIT_NORTH)
+    with pytest.raises(ValueError):
+        parse_stop_spec("birmingham_errands:10m:via", METRO_DETROIT_NORTH)
+    # Valid pass-through forms remain accepted
+    ok_via = parse_stop_spec("birmingham_errands:0m", METRO_DETROIT_NORTH)
+    assert ok_via.mode == "pass_through" and ok_via.dwell_min == 0.0
+    ok_via2 = parse_stop_spec("birmingham_errands:0m:via", METRO_DETROIT_NORTH)
+    assert ok_via2.mode == "pass_through" and ok_via2.dwell_min == 0.0
+
+    # Route file strictness: unknown mode, negative dwell, and 0m+hotel must raise ValueError
+    rf_bad_mode = tmp_path / "bad_mode.json"
+    rf_bad_mode.write_text(json.dumps({
+        "region": "metro_detroit_north",
+        "origin": "royal_oak_home",
+        "destination": "auburn_hills_office",
+        "stops": [{"location": "birmingham_errands", "dwell_min": 10, "mode": "teleport"}],
+    }))
+    with pytest.raises(ValueError):
+        load_route_file(rf_bad_mode, "metro_detroit_north")
+
+    rf_bad_zero = tmp_path / "bad_zero.json"
+    rf_bad_zero.write_text(json.dumps({
+        "region": "metro_detroit_north",
+        "origin": "royal_oak_home",
+        "destination": "auburn_hills_office",
+        "stops": [{"location": "birmingham_errands", "dwell_min": 0, "mode": "hotel"}],
+    }))
+    with pytest.raises(ValueError):
+        load_route_file(rf_bad_zero, "metro_detroit_north")
+
+
+def test_weather_historical_fallback_provenance_and_fleet_inspect_map_view(tmp_path: Path, monkeypatch, capsys) -> None:
+    """Verify failed historical weather reports climatology fallback in manifests and inspect/map-view work on fleets."""
+    import json
+    import requests
+    from drivecycle_gen import cli, map_view
+    from drivecycle_gen.weather import _NASA_MEM_CACHE
+
+    _NASA_MEM_CACHE.clear()
+
+    def _fail_get(*args, **kwargs):
+        raise requests.ConnectionError("offline test")
+
+    monkeypatch.setattr(requests, "get", _fail_get)
+
+    G = _build_synthetic_detroit_graph()
+    prov = OSMnxRouteProvider(graph=G, cache_dir=tmp_path / "cache")
+    monkeypatch.setattr(cli, "_build_route_provider", lambda **kwargs: prov)
+    monkeypatch.setattr(map_view, "OSMnxRouteProvider", lambda **kwargs: prov)
+
+    # 1. Single trip with --weather historical offline -> manifest weather reflects climatology fallback
+    trip_out = tmp_path / "trip_hist_offline"
+    rc = cli.main([
+        "trip",
+        "--region", "metro_detroit_north",
+        "--from", "royal_oak_home",
+        "--to", "auburn_hills_office",
+        "--weather", "historical",
+        "--dt", "0.5",
+        "--formats", "csv",
+        "--out", str(trip_out),
+        "--cache-dir", str(tmp_path / "cache"),
+    ])
+    assert rc == 0
+    trip_manifest = json.loads((trip_out / "schedule.json").read_text())
+    assert trip_manifest["ground_truth"]["weather"] == "climatology"
+    assert trip_manifest["ground_truth"]["weather_requested"] == "historical"
+    assert trip_manifest["ground_truth"]["weather_fallback_used"] is True
+
+    # 2. Fleet with --weather historical offline + inspect & map-view on fleet output directory
+    fleet_out = tmp_path / "fleet_out"
+    rc = cli.main([
+        "fleet",
+        "--region", "metro_detroit_north",
+        "--drivers", "2",
+        "--days", "1",
+        "--weather", "historical",
+        "--dt", "0.5",
+        "--formats", "csv",
+        "--out", str(fleet_out),
+        "--cache-dir", str(tmp_path / "cache"),
+    ])
+    assert rc == 0
+    fm = json.loads((fleet_out / "fleet_manifest.json").read_text())
+    assert fm["weather"] == "climatology"
+    assert fm["weather_requested"] == "historical"
+    assert fm["weather_fallback_used"] is True
+
+    # inspect accepts fleet directory directly as well as fleet_manifest.json
+    capsys.readouterr()
+    assert cli.main(["inspect", str(fleet_out)]) == 0
+    out_dir_text = capsys.readouterr().out
+    assert "Fleet Region: metro_detroit_north" in out_dir_text
+    assert "driver_001" in out_dir_text and "driver_002" in out_dir_text
+
+    assert cli.main(["inspect", str(fleet_out / "fleet_manifest.json")]) == 0
+    assert "Fleet Region: metro_detroit_north" in capsys.readouterr().out
+
+    # map-view renders fleet output directory cleanly
+    assert cli.main(["map-view", str(fleet_out), "--cache-dir", str(tmp_path / "cache")]) == 0
+    html_path = fleet_out / "map_view.html"
+    assert html_path.exists()
+    html_text = html_path.read_text()
+    assert "driver_001:" in html_text and "driver_002:" in html_text
+

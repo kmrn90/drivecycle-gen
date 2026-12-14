@@ -813,7 +813,14 @@ def synthesize_drive_cycle(
         s_list.append(s)
 
         if stop_ptr >= len(stop_plan):
-            break
+            if dwell_rem <= 0.0:
+                break
+            v = 0.0
+            a = 0.0
+            lead.active = False
+            dwell_rem -= dt_sim
+            t += dt_sim
+            continue
 
         next_stop_s, next_dwell, creep_approach_cap = stop_plan[stop_ptr]
 
