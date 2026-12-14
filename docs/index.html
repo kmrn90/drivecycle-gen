@@ -2983,20 +2983,24 @@ function loadPreset(pid) {
   if (pa.style) $('styleSel').value = pa.style;
   if (pa.condition) $('condSel').value = pa.condition;
   if (pa.weather) $('weatherSel').value = pa.weather;
-  if (pa.traffic) $('trafficSel').value = pa.traffic;
+  $('trafficSel').value = pa.traffic || 'auto';
   if (pa.vehicle_segment) $('vehSegSel').value = pa.vehicle_segment;
   if (pa.vehicle_type) $('vehTypeSel').value = pa.vehicle_type;
   $('evRangeInput').value = pa.ev_range_mi ? String(pa.ev_range_mi) : '';
   if (pa.plug_in_cadence) $('cadenceSel').value = pa.plug_in_cadence;
-  syncDefaultAuxSlidersForPowertrain(false);
+  syncDefaultAuxSlidersForPowertrain(true);
   const presetLf = Number(pa.load_factor || 1.0);
-  const presetTowLbs = presetLf > 1.01
-    ? Math.min(12000, Math.max(500, Math.round(((presetLf - 1.0) * getSelectedVehicleEtwLbs()) / 500) * 500))
-    : 0;
+  const presetTowLbs = pa.trailer_weight_lbs !== undefined
+    ? Number(pa.trailer_weight_lbs)
+    : (presetLf > 1.01
+      ? Math.min(12000, Math.max(500, Math.round(((presetLf - 1.0) * getSelectedVehicleEtwLbs()) / 500) * 500))
+      : 0);
   $('loadRange').value = String(presetTowLbs);
+  if ($('trailerTypeSel')) $('trailerTypeSel').value = pa.trailer_type || 'auto';
   updateLoadLabel();
   if (pa.stop_mode) $('stopModeSel').value = pa.stop_mode;
   $('autoKmInput').value = (pa.auto_stops_km && Number(pa.auto_stops_km) > 0) ? String(pa.auto_stops_km) : '';
+  if ($('maxDriveHrsInput')) $('maxDriveHrsInput').value = pa.max_drive_hours ? String(pa.max_drive_hours) : '';
   if (pa.stop_min !== undefined) $('dwellInput').value = String(pa.stop_min);
   $('snapCheck').checked = pa.snap_stops !== false;
   updateVehicleSettingsReadouts();
@@ -3138,7 +3142,8 @@ function buildCliCommand() {
   const maxHrs = ($('maxDriveHrsInput') && $('maxDriveHrsInput').value.trim()) ? ` --max-drive-hours ${$('maxDriveHrsInput').value.trim()}` : '';
 
   if (activeMode === 'fleet') {
-    return `drivecycle-gen fleet --region ${region} --drivers ${$('fleetDrivers').value} --days ${$('fleetDays').value} --start-date ${$('fleetStartDate').value}${vehFlags} --plug-in ${cad} --weather ${weather} --condition ${cond} --seed ${seed}`;
+    const fltSeed = ($('fleetSeedInput') && $('fleetSeedInput').value) || seed;
+    return `drivecycle-gen fleet --region ${region} --drivers ${$('fleetDrivers').value} --days ${$('fleetDays').value} --start-date ${$('fleetStartDate').value}${vehFlags} --plug-in ${cad} --weather ${weather} --condition ${cond} --seed ${fltSeed}`;
   }
   if (activeMode === 'road-trip') {
     const sm = $('stopModeSel').value;
@@ -3149,7 +3154,9 @@ function buildCliCommand() {
       + maxHrs
       + vehFlags
       + (sm === 'refuel' ? ' --no-plug --refuel-stops' : (sm === 'both' ? ' --refuel-stops' : (sm === 'park' ? ' --no-plug' : '')))
-      + ` --stop-min ${$('dwellInput').value} --datetime ${dt} --style ${style} --weather ${weather} --condition ${cond} --load-factor ${load} --seed ${seed}`;
+      + ` --stop-min ${$('dwellInput').value} --datetime ${dt} --style ${style}`
+      + (traffic !== 'auto' ? ` --traffic ${traffic}` : '')
+      + ` --weather ${weather} --condition ${cond} --load-factor ${load} --seed ${seed}`;
   }
   return `drivecycle-gen trip --region ${region} --from ${orig} --to ${dest}${stopSpec} --datetime ${dt} --style ${style}${vehFlags} --weather ${weather} --condition ${cond} --load-factor ${load}`
     + (traffic !== 'auto' ? ` --traffic ${traffic}` : '') + ` --seed ${seed}`;
@@ -3338,31 +3345,39 @@ function resynthesizeClientDemo() {
 
   const evArr = [], flArr = [], totArr = [], pctArr = [], auxArr = [];
   const t0Prof = (out.prof.time_s && out.prof.time_s[0]) || 0;
-  let cumEqMi = 0;
+  let evL = initEvR, flL = initFlR;
   for (let i = 0; i < out.prof.dist_km.length; i++) {
+    const isPlugged = out.prof.plugged_in && out.prof.plugged_in[i] === 1;
+    const isRefuel = out.prof.refueling && out.prof.refueling[i] === 1;
     const elS = Math.max(0, ((out.prof.time_s && out.prof.time_s[i]) || 0) - t0Prof);
-    const auxKw = clientHvacAuxPowerKw(newTemps[i], vType, elS, 1.0, tgtLoad, therm.aux_cold_scale, therm.aux_hot_scale);
+    const auxKw = isPlugged ? 0 : clientHvacAuxPowerKw(newTemps[i], vType, elS, 1.0, tgtLoad, therm.aux_cold_scale, therm.aux_hot_scale);
     auxArr.push(auxKw);
     if (i > 0) {
       const stepMi = Math.max(0, (out.prof.dist_km[i] - out.prof.dist_km[i - 1]) * KM_TO_MI);
       const stepHr = Math.max(0, ((out.prof.time_s[i] || 0) - (out.prof.time_s[i - 1] || 0)) / 3600);
-      const grd = grades[i] || 0;
-      const gradeFactor = grd > 0.3
-        ? (1.0 + (0.16 + 0.10 * towEx) * grd)
-        : (grd < -1.5 ? Math.max(0.22, 1.0 + 0.14 * grd) : 1.0);
-      const auxEqMi = (vType === 'bev' || vType === 'phev') ? (auxKw * stepHr * 3.1) : (auxKw * stepHr * 1.1);
-      cumEqMi += stepMi * burnMult * gradeFactor + auxEqMi;
-    }
-    const dMi = cumEqMi;
-    let evL = 0, flL = 0;
-    if (vType === 'bev') {
-      evL = Math.max(0, initEvR - dMi);
-    } else if (vType === 'phev') {
-      evL = Math.max(0, initEvR - dMi);
-      const excess = Math.max(0, dMi - initEvR);
-      flL = Math.max(0, initFlR - excess);
-    } else {
-      flL = Math.max(0, initFlR - dMi);
+      if (isPlugged && (vType === 'bev' || vType === 'phev')) {
+        const chgKw = Number((out.prof.charger_kw && out.prof.charger_kw[i]) || 150);
+        const tgtFrac = chgKw <= 22 ? 1.0 : 0.85;
+        evL = Math.min(initEvR * tgtFrac, evL + chgKw * stepHr * 2.6);
+      } else if (isRefuel && vType !== 'bev') {
+        flL = initFlR;
+      } else {
+        const grd = grades[i] || 0;
+        const gradeFactor = grd > 0.3
+          ? (1.0 + (0.16 + 0.10 * towEx) * grd)
+          : (grd < -1.5 ? Math.max(0.22, 1.0 + 0.14 * grd) : 1.0);
+        const auxEqMi = (vType === 'bev' || vType === 'phev') ? (auxKw * stepHr * 3.1) : (auxKw * stepHr * 1.1);
+        const stepBurn = stepMi * burnMult * gradeFactor + auxEqMi;
+        if (vType === 'bev') {
+          evL = Math.max(0, evL - stepBurn);
+        } else if (vType === 'phev') {
+          const fromEv = Math.min(evL, stepBurn);
+          evL -= fromEv;
+          flL = Math.max(0, flL - (stepBurn - fromEv));
+        } else {
+          flL = Math.max(0, flL - stepBurn);
+        }
+      }
     }
     evArr.push(Math.round(evL * 10) / 10);
     flArr.push(Math.round(flL * 10) / 10);
@@ -4586,6 +4601,7 @@ async function runSimulation() {
         high_detail_osmnx: hiDetail,
         datetime: $('dtInput').value,
         style: $('styleSel').value,
+        traffic: $('trafficSel').value,
         weather: $('weatherSel').value,
         condition: $('condSel').value,
         load_factor: getLoadFactorFromUi(),

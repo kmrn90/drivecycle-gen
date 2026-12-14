@@ -467,6 +467,12 @@ def synthesize_drive_cycle(
         }
     )
 
+    # Derive effective grade_load_factor from trailer_weight_lbs when passed directly without grade_load_factor
+    if trailer_weight_lbs is not None and float(trailer_weight_lbs) > 0.0:
+        veh_etw = float(vehicle.etw_lbs) if vehicle is not None else 4750.0
+        derived_lf = min(3.6, 1.0 + max(0.0, float(trailer_weight_lbs)) / max(2000.0, veh_etw))
+        grade_load_factor = max(float(grade_load_factor), derived_lf)
+
     # Per-trip stochastic towing thermal & climb variability (ensures fleets of towing
     # cycles have realistic vehicle/trailer/cooling-margin spread rather than identical curves)
     tow_frac = max(0.0, float(grade_load_factor) - 1.0)
@@ -966,11 +972,14 @@ def synthesize_drive_cycle(
     sl_arr = np.interp(s_arr, s_grid, v_limit_grid)
     a_arr = np.gradient(v_arr, dt_sim) if len(v_arr) > 1 else np.zeros_like(v_arr)
 
-    # Compute route compass bearing (deg CW from North) along spatial grid for wind projection
+    # Compute circular route compass bearing (deg CW from North) via sin/cos interpolation
+    # so North-crossing roads (359 deg <-> 1 deg) never wrap through 180 deg (South).
     dlat_g = np.gradient(lat_grid)
     dlon_g = np.gradient(lon_grid) * np.maximum(0.2, np.cos(np.radians(lat_grid)))
-    bearing_grid = (np.degrees(np.arctan2(dlon_g, dlat_g)) + 360.0) % 360.0
-    bearing_arr = np.interp(s_arr, s_grid, bearing_grid)
+    brg_rad_grid = np.arctan2(dlon_g, dlat_g)
+    sin_b = np.interp(s_arr, s_grid, np.sin(brg_rad_grid))
+    cos_b = np.interp(s_arr, s_grid, np.cos(brg_rad_grid))
+    bearing_arr = (np.degrees(np.arctan2(sin_b, cos_b)) + 360.0) % 360.0
     hwy_arr = np.interp(s_arr, s_grid, is_hwy_grid.astype(float)) >= 0.5
 
     # Evaluate ambient temperature and projected headwind/crosswind at ~10 s intervals and interpolate

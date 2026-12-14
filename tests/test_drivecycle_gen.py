@@ -2280,3 +2280,222 @@ def test_day_of_week_and_road_class_traffic_calibration() -> None:
     c_sec = compute_route_congestion(s_grid, lat, lon, ["secondary"] * n, dt_sat, [], rng=np.random.default_rng(5))
     c_res = compute_route_congestion(s_grid, lat, lon, ["residential"] * n, dt_sat, [], rng=np.random.default_rng(5))
     assert float(np.mean(c_prim)) > float(np.mean(c_sec)) > float(np.mean(c_res)) + 0.05
+
+
+def test_regression_osmnx_cache_key_includes_coordinates() -> None:
+    """Regression: OSMnxRouteProvider must not return stale routes when an anchor ID moves to new coordinates."""
+    G = _build_synthetic_detroit_graph()
+    prov = OSMnxRouteProvider(graph=G)
+    orig = METRO_DETROIT_NORTH.anchors["royal_oak_home"]
+    work_a = GeoPoint(id="shared_work_01", name="Work A", lat=42.58, lon=-83.15, location_type="work")
+    work_b = GeoPoint(id="shared_work_01", name="Work B", lat=42.68, lon=-83.23, location_type="work")
+
+    rt_a = prov.route(orig, work_a, METRO_DETROIT_NORTH, rng=None)
+    rt_b = prov.route(orig, work_b, METRO_DETROIT_NORTH, rng=None)
+    assert rt_b.total_distance_m > rt_a.total_distance_m + 3000.0
+    assert abs(rt_b.segments[-1].end_lat - rt_a.segments[-1].end_lat) > 0.05
+
+
+def test_regression_road_trip_via_waypoints_hotel_refuel_and_prior_soak(tmp_path: Path) -> None:
+    """Regression: road trips preserve pass-through vias with auto-stops, refuel ICE at hotels, and pass real prior_soak_min."""
+    from drivecycle_gen.models import WaypointStop
+    from drivecycle_gen.vehicle import build_vehicle_spec
+
+    # Build a ~620 km (~385 mi) synthetic highway corridor with an off-axis via waypoint in the middle
+    G_long = nx.MultiDiGraph()
+    pts = [
+        (42.33, -83.05),
+        (42.30, -83.85),
+        (42.28, -84.65),
+        (42.26, -85.45),
+        (42.22, -86.25),
+        (42.10, -87.05),
+        (41.88, -87.63),
+        (41.80, -88.55),
+        (41.75, -89.45),
+        (41.70, -90.35),
+    ]
+    for i, (la, lo) in enumerate(pts):
+        G_long.add_node(i, y=la, x=lo)
+    for u, v in zip(range(len(pts) - 1), range(1, len(pts))):
+        G_long.add_edge(u, v, length=70_000.0, highway="motorway", maxspeed="70 mph", name="I-80")
+        G_long.add_edge(v, u, length=70_000.0, highway="motorway", maxspeed="70 mph", name="I-80")
+    prov = OSMnxRouteProvider(graph=G_long, cache_dir=tmp_path / "cache")
+
+    orig = GeoPoint(id="start", name="Start", lat=pts[0][0], lon=pts[0][1])
+    via_pt = GeoPoint(id="via_mid", name="Via Mid", lat=pts[4][0], lon=pts[4][1])
+    dest = GeoPoint(id="end", name="End", lat=pts[-1][0], lon=pts[-1][1])
+
+    # 1. BEV with 200-mi range + pass-through via: auto DCFC stops fire, via_mid is preserved, and SOC never hits 0%
+    bev = build_vehicle_spec("midsize_suv", "bev", ev_range_mi=200.0)
+    sched_bev = generate_road_trip(
+        [orig, WaypointStop(point=via_pt, dwell_min=0.0, mode="pass_through"), dest],
+        GREAT_LAKES_CORRIDOR,
+        prov,
+        start_time=datetime(2026, 1, 15, 7, 30),
+        weather="detroit_winter",
+        weather_condition="dry",
+        vehicle=bev,
+        use_overpass=False,
+        dt_s=1.0,
+        seed=83,
+        cache_dir=str(tmp_path / "cache"),
+    )
+    trips_bev = [e for e in sched_bev.manifest.events if isinstance(e, TripEventRecord)]
+    soaks_bev = [e for e in sched_bev.manifest.events if isinstance(e, SoakEventRecord)]
+    assert len(soaks_bev) >= 1
+    # Verify via_mid was preserved inside one of the sub-legs
+    all_vias = [vid for t in trips_bev for vid in (t.ground_truth.get("via_ids") or [])]
+    assert "via_mid" in all_vias
+    # Verify BEV never ran dead to 0.0% SOC on any leg
+    for t in trips_bev:
+        cyc = sched_bev.cycles[t.trip_id]
+        assert float(np.min(cyc.energy_pct)) > 2.0  # type: ignore[arg-type]
+    # Verify Leg 2 after a brief DCFC stop (< 90 min) did NOT trigger cold-start warm-up idle
+    if len(trips_bev) >= 2 and soaks_bev[0].duration_s < 5400.0:
+        cyc2 = sched_bev.cycles[trips_bev[1].trip_id]
+        assert float(cyc2.metadata.get("pre_drive_idle_s", 0.0)) == 0.0
+
+    # 2. ICE on multi-day road trip with low max_daily_drive_hours -> hotel stop refuels tank instead of leaving dry
+    ice = build_vehicle_spec("midsize_suv", "ice", fuel_range_mi=320.0)
+    sched_ice = generate_road_trip(
+        [orig, dest],
+        GREAT_LAKES_CORRIDOR,
+        prov,
+        start_time=datetime(2026, 7, 15, 8, 0),
+        weather="detroit_summer",
+        weather_condition="dry",
+        vehicle=ice,
+        max_daily_drive_hours=3.0,
+        use_overpass=False,
+        dt_s=1.0,
+        seed=83,
+        cache_dir=str(tmp_path / "cache"),
+    )
+    hotel_soaks = [e for e in sched_ice.manifest.events if isinstance(e, SoakEventRecord) and e.stop_type == "hotel"]
+    assert len(hotel_soaks) >= 1
+    assert any(h.refueled for h in hotel_soaks)
+    for t in [e for e in sched_ice.manifest.events if isinstance(e, TripEventRecord)]:
+        cyc = sched_ice.cycles[t.trip_id]
+        assert float(np.min(cyc.energy_pct)) > 5.0  # type: ignore[arg-type]
+
+
+def test_regression_phev_cs_regen_and_ui_soak_alignment() -> None:
+    """Regression: PHEV CS-mode hybrid regen is not subtracted from EV kWh, and UI serialization aligns soaks chronologically."""
+    from drivecycle_gen.models import DriveCycle
+    from drivecycle_gen.vehicle import build_vehicle_spec, estimate_cycle_energy
+    from drivecycle_gen.web import serialize_schedule_for_ui
+
+    # 1. PHEV starts with low EV (3% = ~0.4 kWh), depletes quickly on climb, then regens heavily on descent in CS hybrid mode
+    phev = build_vehicle_spec("midsize_suv", "phev", ev_range_mi=40.0)
+    n = 601
+    t = np.linspace(0.0, 600.0, n)
+    grade = np.where(t < 240.0, 4.0, -6.5)
+    cyc = DriveCycle(
+        trip_id="phev_cs",
+        time_s=t,
+        vel_mps=np.full(n, 26.0),
+        accel_mps2=np.zeros(n),
+        grade_pct=grade,
+        ambient_temp_c=np.full(n, 20.0),
+        dt_s=1.0,
+        elevation_m=200.0 + np.cumsum(26.0 * (grade / 100.0)),
+    )
+    res = estimate_cycle_energy(cyc, phev, init_ev_frac=0.05, init_fuel_frac=0.80)
+    assert res["end_ev_frac"] < 0.01
+    assert res["trip_regen_kwh"] > 0.5
+    # EV energy actually consumed (~0.6 kWh) must NOT be wiped to 0.0 by CS hybrid regen
+    assert res["trip_ev_kwh"] > 0.4
+
+    # 2. Multi-day schedule with pre-Trip-1 home soak: serialize_schedule_for_ui must align post-Trip-1 soaks chronologically
+    G = _build_synthetic_detroit_graph()
+    prov = OSMnxRouteProvider(graph=G)
+    bev = build_vehicle_spec("midsize_suv", "bev", ev_range_mi=260.0)
+    sched = generate_schedule(
+        METRO_DETROIT_NORTH, prov, persona="nightly_commuter", days=2, vehicle=bev, dt_s=0.5, seed=83
+    )
+    ui_payload = serialize_schedule_for_ui(sched, title="Align Test", max_points=200)
+    # First event in schedule is the pre-Trip-1 soak; first UI stop must match the soak AFTER Trip 1 (not events[0])
+    assert isinstance(sched.manifest.events[0], SoakEventRecord)
+    assert len(ui_payload["stops"]) >= 1
+    first_stop = ui_payload["stops"][0]
+    first_trip = next(e for e in sched.manifest.events if isinstance(e, TripEventRecord))
+    assert abs(first_stop["dist_km"] - first_trip.distance_km) < 0.25
+    assert first_stop["start_time_s"] >= first_trip.duration_s - 1.0
+
+
+def test_regression_north_wind_bearing_trailer_kinematics_cli_nasa_and_ev_l2() -> None:
+    """Regression: North-crossing wind bearing never flips, trailer_weight_lbs activates kinematics, CLI accepts nasa_power, ev_l2 ignores gas."""
+    from drivecycle_gen.cli import _build_parser
+    from drivecycle_gen.stations import _matches_kind
+    from drivecycle_gen.models import StationRecord
+    from drivecycle_gen.vehicle import build_vehicle_spec
+    from drivecycle_gen.weather import DiurnalTemperatureModel
+
+    # 1. North-crossing road oscillating 359 deg <-> 1 deg with pure North wind (from 0 deg) must stay strong headwind
+    class _NorthWindModel(DiurnalTemperatureModel):
+        def wind_at(self, dt: datetime, lat: float | None = None, lon: float | None = None, is_highway: bool = True) -> tuple[float, float]:
+            return 10.0, 0.0  # 10 m/s wind blowing FROM due North
+
+    geom_nb = [
+        (42.300, -83.1000),
+        (42.305, -83.1001),  # ~359 deg
+        (42.310, -83.0999),  # ~1 deg
+        (42.315, -83.1001),  # ~359 deg
+        (42.320, -83.0999),  # ~1 deg
+    ]
+    rt_nb = Route(
+        origin_id="s",
+        destination_id="n",
+        region="test",
+        provider="synthetic",
+        total_distance_m=2220.0,
+        estimated_duration_s=80.0,
+        segments=[
+            RouteSegment(
+                length_m=2220.0,
+                speed_limit_mps=29.0,
+                highway_type="motorway",
+                start_lat=geom_nb[0][0],
+                start_lon=geom_nb[0][1],
+                end_lat=geom_nb[-1][0],
+                end_lon=geom_nb[-1][1],
+                geometry=geom_nb,
+            )
+        ],
+    )
+    cyc_nb = synthesize_drive_cycle(
+        rt_nb, "nb_wind", datetime(2026, 7, 15, 10, 0), style="moderate", traffic="free_flow",
+        temp_model=_NorthWindModel(name="nw", mean_c=20.0, diurnal_half_amp_c=0.0), dt_out_s=0.5, rng=np.random.default_rng(7),
+    )
+    moving = cyc_nb.vel_mps > 5.0
+    assert float(np.min(cyc_nb.headwind_mps[moving])) > 8.5  # type: ignore[index]
+
+    # 2. Passing trailer_weight_lbs alone (grade_load_factor=1.0) still triggers towing uphill speed moderation
+    truck = build_vehicle_spec("light_duty_truck", "ice")
+    rt_climb = Route(
+        origin_id="a", destination_id="b", region="test", provider="synthetic",
+        total_distance_m=3000.0, estimated_duration_s=110.0,
+        segments=[
+            RouteSegment(
+                length_m=3000.0, speed_limit_mps=31.3, highway_type="motorway", grade_pct=6.5,
+                start_elevation_m=2600.0, end_elevation_m=2795.0,
+                start_lat=39.63, start_lon=-106.07, end_lat=39.66, end_lon=-106.05,
+            )
+        ],
+    )
+    hot_m = DiurnalTemperatureModel(name="hot", mean_c=36.0, diurnal_half_amp_c=0.0, synoptic_amp_c=0.0)
+    c_unl = synthesize_drive_cycle(rt_climb, "unl", datetime(2026, 7, 15, 14, 0), temp_model=hot_m, vehicle=truck, dt_out_s=0.5, rng=np.random.default_rng(9))
+    c_tow = synthesize_drive_cycle(rt_climb, "tow", datetime(2026, 7, 15, 14, 0), temp_model=hot_m, vehicle=truck, trailer_weight_lbs=8000.0, dt_out_s=0.5, rng=np.random.default_rng(9))
+    assert c_tow.summary_metrics()["mean_speed_kph"] < c_unl.summary_metrics()["mean_speed_kph"] - 15.0
+
+    # 3. CLI accepts --weather nasa_power and --traffic on road-trip
+    parser = _build_parser()
+    ns = parser.parse_args(["road-trip", "--from", "denver_downtown", "--to", "vail_village", "--weather", "nasa_power", "--traffic", "rush_hour"])
+    assert ns.weather == "nasa_power" and ns.traffic == "rush_hour"
+
+    # 4. StationFinder _matches_kind('ev_l2') rejects fuel-only stations and accepts ev_l2 / combo
+    gas_only = StationRecord(id="g1", name="Gas", station_type="fuel", lat=42.0, lon=-83.0, power_kw=0.0)
+    l2_st = StationRecord(id="e1", name="L2", station_type="ev_l2", lat=42.0, lon=-83.0, power_kw=7.2)
+    assert not _matches_kind(gas_only, "ev_l2")
+    assert _matches_kind(l2_st, "ev_l2")

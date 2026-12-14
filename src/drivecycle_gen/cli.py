@@ -33,9 +33,9 @@ from drivecycle_gen.regions import REGIONS, get_region, point_in_region
 from drivecycle_gen.routing import OSMnxRouteProvider, OSRMRouteProvider, RouteProvider
 from drivecycle_gen.scheduler import GeneratedFleet, GeneratedSchedule, generate_fleet, generate_road_trip, generate_schedule
 from drivecycle_gen.vehicle import EPA_VEHICLE_SEGMENTS, build_vehicle_spec
-from drivecycle_gen.weather import SEASON_PRESETS, get_temperature_model
+from drivecycle_gen.weather import SEASON_PRESETS, get_corridor_temperature_model, get_temperature_model
 
-WEATHER_CHOICES = ["climatology", "open-meteo", *sorted(SEASON_PRESETS)]
+WEATHER_CHOICES = ["nasa_power", "historical", "climatology", "open-meteo", *sorted(SEASON_PRESETS)]
 CONDITION_CHOICES = ["dry", "rain", "heavy_rain", "snow", "ice", "auto"]
 STYLE_CHOICES = ["calm", "moderate", "aggressive", "sample", "gentle", "mixed"]
 SEGMENT_CHOICES = list(EPA_VEHICLE_SEGMENTS.keys())
@@ -286,6 +286,7 @@ def _build_parser() -> argparse.ArgumentParser:
     rt.add_argument("--datetime", dest="start_dt", default="2026-07-11T08:30", help="Departure ISO datetime (YYYY-MM-DDTHH:MM).")
     rt.add_argument("--region", default="great_lakes_corridor", help="Region name (default: great_lakes_corridor).")
     rt.add_argument("--style", default="moderate", choices=STYLE_CHOICES, help="Driver style or 'sample'.")
+    rt.add_argument("--traffic", default=None, choices=["free_flow", "moderate", "rush_hour"], help="Optional traffic regime override (default: time-of-day).")
     rt.add_argument("--weather", default="climatology", choices=WEATHER_CHOICES, help="Ambient temperature source.")
     rt.add_argument("--condition", default="dry", choices=CONDITION_CHOICES, help="Road-surface weather/friction condition.")
     rt.add_argument("--elevation", default="auto", choices=["auto", "analytic", "opentopodata"], help="Elevation source.")
@@ -329,7 +330,7 @@ def _build_parser() -> argparse.ArgumentParser:
     gen.add_argument("--grade-unit", default="percent", choices=["percent", "fraction"], help="Grade unit in exported files.")
     gen.add_argument("--seed", type=int, default=83, help="Deterministic RNG seed.")
     gen.add_argument("--start-date", default="2026-04-06", help="Start date YYYY-MM-DD (default Monday 2026-04-06).")
-    gen.add_argument("--elevation", default="analytic", choices=["analytic", "opentopodata"], help="Elevation source.")
+    gen.add_argument("--elevation", default="auto", choices=["auto", "analytic", "opentopodata"], help="Elevation source (default: auto).")
     gen.add_argument("--formats", default="npz,mat", help="Comma-separated export formats (npz,mat).")
     gen.add_argument("--cache-dir", default="cache", help="Local map/elevation cache directory.")
     gen.add_argument("--out", default="outputs/schedule", help="Output directory.")
@@ -434,6 +435,7 @@ def main(argv: list[str] | None = None) -> int:
                 route_provider=provider,
                 start_time=depart_dt,
                 style=args.style,
+                traffic=args.traffic,
                 weather=args.weather,
                 weather_condition=args.condition,
                 stop_dwell_min=5.0,
@@ -471,14 +473,14 @@ def main(argv: list[str] | None = None) -> int:
             return 0
 
         style_obj = sample_driver_style(rng) if args.style == "sample" else get_driving_style(args.style)
-        temp_model = get_temperature_model(
+        temp_model = get_corridor_temperature_model(
+            [(p.lat, p.lon) for p in all_geo_pts],
             mode=args.weather,
             reference_elevation_m=region.reference_elevation_m,
             seed=args.seed,
-            lat=0.5 * (orig_pt.lat + dest_pt.lat),
-            lon=0.5 * (orig_pt.lon + dest_pt.lon),
             cache_dir=args.cache_dir,
         )
+        temp_model.prefetch_window(depart_dt, depart_dt + timedelta(hours=12), lat=orig_pt.lat, lon=orig_pt.lon)
         route = provider.route_through(all_geo_pts, region, rng=rng)
         trip_id = f"trip_{depart_dt.strftime('%Y%m%d_%H%M')}"
         cycle = synthesize_drive_cycle(
@@ -651,6 +653,7 @@ def main(argv: list[str] | None = None) -> int:
             route_provider=provider,
             start_time=depart_dt,
             style=args.style,
+            traffic=args.traffic,
             weather=args.weather,
             weather_condition=args.condition,
             stop_dwell_min=args.stop_min,
@@ -716,12 +719,11 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.cmd == "generate":
         region = get_region(args.region)
-        elev = (
-            OpenTopoDataProvider(cache_dir=args.cache_dir)
-            if args.elevation == "opentopodata"
-            else MetroDetroitTerrainProvider()
+        provider = _build_route_provider(
+            cache_dir=args.cache_dir,
+            elevation=args.elevation,
+            region_name=region.name,
         )
-        provider = OSMnxRouteProvider(cache_dir=args.cache_dir, elevation_provider=elev)
         start_dt = datetime.fromisoformat(args.start_date)
         vspec = _vehicle_from_args(args, always_build=False)
         generated = generate_schedule(

@@ -13,7 +13,7 @@ import numpy as np
 import requests
 from scipy.signal import savgol_filter
 
-from drivecycle_gen.progress import check_active_cancelled, sleep_or_cancel
+from drivecycle_gen.progress import SimulationCancelled, check_active_cancelled, sleep_or_cancel
 
 
 class ElevationProvider(ABC):
@@ -125,6 +125,8 @@ class OpenTopoDataProvider(ElevationProvider):
                 elevs = np.interp(np.arange(len(coords)), idx, queried)
                 cache_file.write_text(json.dumps({"elevations": elevs.tolist()}))
                 return elevs
+            except SimulationCancelled:
+                raise
             except Exception:
                 continue
         return self.fallback.get_elevations(coords)

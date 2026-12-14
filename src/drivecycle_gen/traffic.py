@@ -325,7 +325,6 @@ class VirtualLeadVehicle:
         w_spd = weather.highway_speed_factor if weather is not None else 1.0
         w_acc = weather.accel_scale if weather is not None else 1.0
         w_dec = weather.decel_scale if weather is not None else 1.0
-        w_hdw = weather.headway_mult if weather is not None else 1.0
         eff_v_lim = v_limit_mps * w_spd
 
         base_stream_v = self._target_stream_speed(local_cong, eff_v_lim)
@@ -333,8 +332,8 @@ class VirtualLeadVehicle:
         if not self.active:
             if local_cong < engage_thresh:
                 return False, 1e6, eff_v_lim, eff_v_lim
-            # Spawn lead vehicle cleanly ahead at generous preview headway so entry is smooth
-            init_gap = max(25.0, ego_style.idm_min_gap_m + ego_v * (ego_style.idm_headway_s * w_hdw + 1.5))
+            # Spawn lead vehicle cleanly ahead at generous preview headway (ego_style already includes weather headway_mult)
+            init_gap = max(25.0, ego_style.idm_min_gap_m + ego_v * (ego_style.idm_headway_s + 1.5))
             self.active = True
             self.s = ego_s + self.veh_length_m + init_gap
             self.v = max(0.0, min(ego_v + 1.5, max(base_stream_v, ego_v * 0.92)))

@@ -184,10 +184,13 @@ def compute_fleet_analytics(
                         + ev.start_time.second
                     )
                     dur = float(ev.duration_s)
-                    # Active charging may finish earlier than full overnight plug-in soak
-                    chg_active = float(ev.ground_truth.get("charge_active_s") or 0.0)
-                    if chg_active <= 0.0 and ev.charger_kw > 0.0:
-                        chg_active = min(dur, 4.0 * 3600.0)
+                    # Active charging may finish earlier than full overnight plug-in soak;
+                    # distinguish explicit 0.0 (already full) from missing metadata.
+                    raw_ca = ev.ground_truth.get("charge_active_s")
+                    if raw_ca is None:
+                        chg_active = min(dur, 4.0 * 3600.0) if ev.charger_kw > 0.0 else 0.0
+                    else:
+                        chg_active = max(0.0, float(raw_ca))
                     chg_kw = float(ev.charger_kw)
 
                     # Distribute plug-in and active charging seconds across 30-min bins

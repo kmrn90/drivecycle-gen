@@ -19,7 +19,7 @@ import requests
 
 from drivecycle_gen.models import GeoPoint, Route, StationRecord
 
-StationKind = Literal["any", "fuel", "ev_dc_fast", "both"]
+StationKind = Literal["any", "fuel", "ev_dc_fast", "ev_l2", "both"]
 
 OVERPASS_URLS = (
     "https://overpass-api.de/api/interpreter",
@@ -517,9 +517,11 @@ def _matches_kind(st: StationRecord, kind: StationKind) -> bool:
         return st.station_type in ("fuel", "combo")
     if kind == "ev_dc_fast":
         return st.station_type in ("ev_dc_fast", "combo") and st.power_kw >= 50.0
+    if kind == "ev_l2":
+        return st.station_type in ("ev_l2", "ev_dc_fast", "combo")
     if kind == "both":
         return st.station_type == "combo"
-    return True
+    return False
 
 
 class StationFinder:
@@ -559,13 +561,15 @@ class StationFinder:
         if kind in ("fuel", "any", "both"):
             filters.append(f'node["amenity"="fuel"](around:{radius_m},{lat:.5f},{lon:.5f});')
             filters.append(f'way["amenity"="fuel"](around:{radius_m},{lat:.5f},{lon:.5f});')
-        if kind in ("ev_dc_fast", "any", "both"):
+        if kind in ("ev_dc_fast", "ev_l2", "any", "both"):
             filters.append(f'node["amenity"="charging_station"](around:{radius_m},{lat:.5f},{lon:.5f});')
             filters.append(f'way["amenity"="charging_station"](around:{radius_m},{lat:.5f},{lon:.5f});')
 
+        if not filters:
+            return []
         ql = f"[out:json][timeout:8];({''.join(filters)});out center 30;"
         elements: list[dict] = []
-        from drivecycle_gen.progress import check_active_cancelled
+        from drivecycle_gen.progress import SimulationCancelled, check_active_cancelled
 
         for url in OVERPASS_URLS:
             check_active_cancelled()
@@ -574,6 +578,8 @@ class StationFinder:
                 resp.raise_for_status()
                 elements = resp.json().get("elements", [])
                 break
+            except SimulationCancelled:
+                raise
             except Exception:
                 continue
 

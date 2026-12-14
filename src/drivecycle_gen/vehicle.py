@@ -673,6 +673,7 @@ def estimate_cycle_energy(
     total_ev_used_kwh = 0.0
     total_fuel_used_kwh = 0.0
     total_regen_kwh = 0.0
+    ev_regen_kwh = 0.0
     regen_capped_s = 0.0
     cold_regen_derated_s = 0.0
 
@@ -735,22 +736,26 @@ def estimate_cycle_energy(
                 if ev_frac >= reg_soc_cut:
                     regen_capped_s += dt_i
                 else:
-                    regen_kwh_step = raw_regen_kw * dt_h
+                    regen_kwh_step = min(raw_regen_kw * dt_h, max(0.0, ev_cap_kwh - ev_rem_kwh))
                     ev_rem_kwh = min(ev_cap_kwh, ev_rem_kwh + regen_kwh_step)
+                    ev_regen_kwh += regen_kwh_step
                     total_regen_kwh += regen_kwh_step
                     batt_kw_step = raw_regen_kw
             elif vtype == "hybrid" or (vtype == "phev" and ev_rem_kwh <= 0.0):
-                # Hybrid rolling 60-second 0.5 kWh regen energy cap
-                if reg_60s_cap > 0.0 and rolling_60s_kwh >= reg_60s_cap:
+                # Hybrid rolling 60-second 0.5 kWh regen energy cap + 0.75 kWh hybrid buffer ceiling
+                if (reg_60s_cap > 0.0 and rolling_60s_kwh >= reg_60s_cap) or hybrid_buf_kwh >= 0.75 - 1e-9:
                     regen_capped_s += dt_i
                 else:
                     cand_kwh = raw_regen_kw * dt_h
                     if reg_60s_cap > 0.0:
                         cand_kwh = min(cand_kwh, max(0.0, reg_60s_cap - rolling_60s_kwh))
-                    regen_kwh_step = cand_kwh
-                    hybrid_buf_kwh = min(0.75, hybrid_buf_kwh + regen_kwh_step)
-                    total_regen_kwh += regen_kwh_step
-                    batt_kw_step = raw_regen_kw
+                    actual_buf_add = min(cand_kwh, max(0.0, 0.75 - hybrid_buf_kwh))
+                    if actual_buf_add < cand_kwh - 1e-9:
+                        regen_capped_s += dt_i
+                    regen_kwh_step = actual_buf_add
+                    hybrid_buf_kwh += actual_buf_add
+                    total_regen_kwh += actual_buf_add
+                    batt_kw_step = raw_regen_kw if actual_buf_add > 0.0 else 0.0
 
         # Update rolling 60 s regen energy window
         if reg_60s_cap > 0.0:
@@ -816,7 +821,7 @@ def estimate_cycle_energy(
         est_range_arr[i] = ev_mi_left + fl_mi_left
 
     total_dist_mi = cycle.distance_m * M_TO_MI
-    net_ev_kwh = max(0.0, total_ev_used_kwh - (total_regen_kwh if vtype in ("bev", "phev") else 0.0))
+    net_ev_kwh = max(0.0, total_ev_used_kwh - ev_regen_kwh)
     fuel_gal_used = total_fuel_used_kwh / GASOLINE_KWH_PER_GAL
     wh_per_mi = (net_ev_kwh * 1000.0 / total_dist_mi) if (total_dist_mi > 0.05 and net_ev_kwh > 0.0) else 0.0
     mpg = (total_dist_mi / fuel_gal_used) if (fuel_gal_used > 1e-4 and total_dist_mi > 0.05) else 0.0

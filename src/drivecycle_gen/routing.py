@@ -236,10 +236,17 @@ class RouteProvider(ABC):
         total_dist = 0.0
         est_dur = 0.0
         for a, b in zip(waypoints[:-1], waypoints[1:]):
-            sub = self.route(a, b, region, weight=weight, rng=rng)
+            try:
+                sub = self.route(a, b, region, weight=weight, rng=rng)
+            except ValueError as exc:
+                if "snapped to the same node" in str(exc):
+                    continue
+                raise
             all_segs.extend(sub.segments)
             total_dist += sub.total_distance_m
             est_dur += sub.estimated_duration_s
+        if not all_segs:
+            raise ValueError(f"All waypoints between {waypoints[0].id!r} and {waypoints[-1].id!r} snapped to the same node.")
         return Route(
             origin_id=waypoints[0].id,
             destination_id=waypoints[-1].id,
@@ -551,12 +558,14 @@ class OSMnxRouteProvider(RouteProvider):
         rng: np.random.Generator | None = None,
     ) -> Route:
         use_stochastic = self.use_turn_and_signal_penalties and self.cost_config.stochastic and weight == "travel_time"
-        cache_key: tuple[str, str, str, str] | None = None
+        cache_key: tuple[str, str, str, str, str, str] | None = None
         if rng is None or not use_stochastic:
             cache_key = (
                 region.name,
                 origin.id,
+                f"{origin.lat:.5f},{origin.lon:.5f}",
                 destination.id,
+                f"{destination.lat:.5f},{destination.lon:.5f}",
                 f"{weight}|pen={self.use_turn_and_signal_penalties}|st={self.cost_config.stochastic}",
             )
             if cache_key in self._route_cache:
@@ -575,7 +584,9 @@ class OSMnxRouteProvider(RouteProvider):
                 if rng is not None:
                     route_seed = int(rng.integers(0, 2**31 - 1))
                 else:
-                    h = hashlib.sha256(f"{region.name}|{origin.id}|{destination.id}".encode()).digest()
+                    h = hashlib.sha256(
+                        f"{region.name}|{origin.id}|{origin.lat:.5f},{origin.lon:.5f}|{destination.id}|{destination.lat:.5f},{destination.lon:.5f}".encode()
+                    ).digest()
                     route_seed = int.from_bytes(h[:4], "little")
                 route_rng = np.random.default_rng(route_seed)
             node_path, pen_cache = self._shortest_path_with_penalties(G, orig_node, dest_node, route_rng=route_rng)
@@ -867,19 +878,20 @@ class OSRMRouteProvider(RouteProvider):
             b_before = float(next_man.get("bearing_before", 0.0))
             b_after = float(next_man.get("bearing_after", b_before))
             end_signed_turn = _signed_turn_deg(b_before, b_after) if next_step else 0.0
-            end_has_signal = (
-                next_step is not None
-                and hw not in ("motorway", "motorway_link")
-                and (
-                    str(next_man.get("type", "")) in ("turn", "end of road", "continue", "roundabout")
-                    or abs(end_signed_turn) >= 35.0
-                )
-            )
             end_has_stop = (
                 next_step is not None
                 and hw in ("residential", "tertiary")
                 and abs(end_signed_turn) >= 45.0
-                and not end_has_signal
+                and str(next_man.get("type", "")) != "roundabout"
+            )
+            end_has_signal = (
+                next_step is not None
+                and not end_has_stop
+                and hw not in ("motorway", "motorway_link", "residential")
+                and (
+                    str(next_man.get("type", "")) in ("turn", "end of road", "continue", "roundabout")
+                    or abs(end_signed_turn) >= 35.0
+                )
             )
 
             chunks = _split_polyline_chunks(latlon, max_chunk_m=4000.0)

@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
+import math
 import multiprocessing
 import os
-from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor, as_completed
+from concurrent.futures import FIRST_COMPLETED, ProcessPoolExecutor, ThreadPoolExecutor, as_completed, wait
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from typing import Any, Literal
@@ -25,6 +26,7 @@ from drivecycle_gen.models import (
     SoakEventRecord,
     StationRecord,
     StopMode,
+    TrafficProfile,
     TrailerType,
     TripEventRecord,
     VehicleSpec,
@@ -40,12 +42,14 @@ from drivecycle_gen.personas import (
     get_persona,
     sample_weighted_key,
 )
-from drivecycle_gen.progress import activate_progress, check_active_cancelled, get_active_progress
+from drivecycle_gen.progress import SimulationCancelled, activate_progress, check_active_cancelled, get_active_progress
 from drivecycle_gen.routing import CachedRouteProvider, RouteProvider
 from drivecycle_gen.stations import StationFinder, StationKind
 from drivecycle_gen.vehicle import (
     M_TO_MI,
     build_vehicle_spec,
+    cold_pack_discharge_eff_factor,
+    cold_regen_power_scale,
     hvac_aux_power_kw,
     propulsion_efficiency_vs_speed,
     soak_battery_pack_temp_c,
@@ -418,8 +422,8 @@ def generate_schedule(
                 if plugged:
                     last_plug_date = cur_time
 
-                amb_start_c = temp_model.temperature_at(cur_time, lat=loc.lat, lon=loc.lon)
-                amb_end_c = temp_model.temperature_at(depart_time, lat=loc.lat, lon=loc.lon)
+                amb_start_c = temp_model.temperature_at(cur_time, elevation_m=last_elev_m, lat=loc.lat, lon=loc.lon)
+                amb_end_c = temp_model.temperature_at(depart_time, elevation_m=last_elev_m, lat=loc.lat, lon=loc.lon)
                 pack_t_before = cur_pack_temp_c if cur_pack_temp_c is not None else amb_start_c
                 cur_pack_temp_c = soak_battery_pack_temp_c(
                     pack_t_before,
@@ -588,6 +592,20 @@ def generate_schedule(
                             "station_detour_km": snapped_st.detour_km,
                         }
                     )
+                amb_ref_s = temp_model.temperature_at(cur_time, elevation_m=last_elev_m, lat=dest_loc.lat, lon=dest_loc.lon)
+                amb_ref_e = temp_model.temperature_at(refuel_end, elevation_m=last_elev_m, lat=dest_loc.lat, lon=dest_loc.lon)
+                pack_t_before_rf = cur_pack_temp_c if cur_pack_temp_c is not None else amb_ref_s
+                cur_pack_temp_c = soak_battery_pack_temp_c(
+                    pack_t_before_rf,
+                    0.5 * (amb_ref_s + amb_ref_e),
+                    soak_min=refuel_dur_s / 60.0,
+                    vehicle_type=vspec.vehicle_type,
+                    plugged_in=False,
+                    charger_kw=0.0,
+                )
+                last_soak_plugged_in = False
+                stop_gt["pack_temp_start_c"] = round(float(pack_t_before_rf), 1)
+                stop_gt["pack_temp_end_c"] = round(float(cur_pack_temp_c), 1)
                 events.append(
                     SoakEventRecord(
                         event_index=event_idx,
@@ -599,8 +617,8 @@ def generate_schedule(
                         plugged_in=False,
                         charger_kw=0.0,
                         refueled=True,
-                        ambient_temp_start_c=temp_model.temperature_at(cur_time, lat=dest_loc.lat),
-                        ambient_temp_end_c=temp_model.temperature_at(refuel_end, lat=dest_loc.lat),
+                        ambient_temp_start_c=amb_ref_s,
+                        ambient_temp_end_c=amb_ref_e,
                         ground_truth=stop_gt,
                     )
                 )
@@ -655,6 +673,20 @@ def generate_schedule(
                             "station_detour_km": snapped_dc.detour_km,
                         }
                     )
+                amb_dc_s = temp_model.temperature_at(cur_time, elevation_m=last_elev_m, lat=dest_loc.lat, lon=dest_loc.lon)
+                amb_dc_e = temp_model.temperature_at(dc_end, elevation_m=last_elev_m, lat=dest_loc.lat, lon=dest_loc.lon)
+                pack_t_before_dc = cur_pack_temp_c if cur_pack_temp_c is not None else amb_dc_s
+                cur_pack_temp_c = soak_battery_pack_temp_c(
+                    pack_t_before_dc,
+                    0.5 * (amb_dc_s + amb_dc_e),
+                    soak_min=dc_dur_s / 60.0,
+                    vehicle_type=vspec.vehicle_type,
+                    plugged_in=True,
+                    charger_kw=dc_kw,
+                )
+                last_soak_plugged_in = True
+                stop_gt["pack_temp_start_c"] = round(float(pack_t_before_dc), 1)
+                stop_gt["pack_temp_end_c"] = round(float(cur_pack_temp_c), 1)
                 events.append(
                     SoakEventRecord(
                         event_index=event_idx,
@@ -666,8 +698,8 @@ def generate_schedule(
                         plugged_in=True,
                         charger_kw=dc_kw,
                         refueled=False,
-                        ambient_temp_start_c=temp_model.temperature_at(cur_time, lat=dest_loc.lat),
-                        ambient_temp_end_c=temp_model.temperature_at(dc_end, lat=dest_loc.lat),
+                        ambient_temp_start_c=amb_dc_s,
+                        ambient_temp_end_c=amb_dc_e,
                         ground_truth=stop_gt,
                     )
                 )
@@ -701,6 +733,7 @@ def generate_schedule(
                 work_plug_prob=persona.work_plug_prob,
                 anchor_charger_kw=loc.charger_kw,
                 rng=rng,
+                vehicle_type=vspec.vehicle_type,
             )
             plug_reason = "persona_prob" if plugged else "persona_skip"
         cur_ev_frac, chg_stats = _apply_charge_soak(
@@ -711,6 +744,17 @@ def generate_schedule(
             plugged=plugged,
             charger_kw=charger_kw,
             target_soc=1.0 if charger_kw <= 22.0 else 0.85,
+        )
+        amb_fin_s = temp_model.temperature_at(cur_time, elevation_m=last_elev_m, lat=loc.lat, lon=loc.lon)
+        amb_fin_e = temp_model.temperature_at(schedule_end, elevation_m=last_elev_m, lat=loc.lat, lon=loc.lon)
+        pack_t_before_fin = cur_pack_temp_c if cur_pack_temp_c is not None else amb_fin_s
+        cur_pack_temp_c = soak_battery_pack_temp_c(
+            pack_t_before_fin,
+            0.5 * (amb_fin_s + amb_fin_e),
+            soak_min=soak_dur_s / 60.0,
+            vehicle_type=vspec.vehicle_type,
+            plugged_in=plugged,
+            charger_kw=charger_kw,
         )
         events.append(
             SoakEventRecord(
@@ -723,14 +767,16 @@ def generate_schedule(
                 plugged_in=plugged,
                 charger_kw=charger_kw,
                 refueled=False,
-                ambient_temp_start_c=temp_model.temperature_at(cur_time, lat=loc.lat),
-                ambient_temp_end_c=temp_model.temperature_at(schedule_end, lat=loc.lat),
+                ambient_temp_start_c=amb_fin_s,
+                ambient_temp_end_c=amb_fin_e,
                 ground_truth={
                     "location_id": cur_loc_id,
                     "location_type": loc.location_type,
                     "in_habit_shift": False,
                     "plug_reason": plug_reason,
                     "elevation_m": round(last_elev_m, 1),
+                    "pack_temp_start_c": round(float(pack_t_before_fin), 1),
+                    "pack_temp_end_c": round(float(cur_pack_temp_c), 1),
                     **chg_stats,
                 },
             )
@@ -851,18 +897,38 @@ def _plan_vehicle_road_trip_stops(
     used_station_ids: set[str] = set()
     cur_day_drive_s = float(daily_drive_s)
 
-    def _make_station_stop(lat_i: float, lon_i: float, kind: StationKind, mode: StopMode, fallback_prefix: str) -> WaypointStop:
-        st = finder.find_nearest(lat_i, lon_i, kind=kind, max_radius_km=40.0)
+    def _hav_km(la1: float, lo1: float, la2: float, lo2: float) -> float:
+        p1, p2 = math.radians(la1), math.radians(la2)
+        a_h = math.sin(0.5 * (p2 - p1)) ** 2 + math.cos(p1) * math.cos(p2) * math.sin(0.5 * math.radians(lo2 - lo1)) ** 2
+        return 2.0 * 6371.0 * math.asin(min(1.0, math.sqrt(a_h)))
+
+    end_lat, end_lon = float(leg_points[-1].lat), float(leg_points[-1].lon)
+
+    def _make_station_stop(
+        lat_i: float,
+        lon_i: float,
+        kind: StationKind,
+        mode: StopMode,
+        fallback_prefix: str,
+        max_forward_km: float = 12.0,
+    ) -> WaypointStop:
+        dist_trig_to_end = _hav_km(lat_i, lon_i, end_lat, end_lon)
+        st = finder.find_nearest(lat_i, lon_i, kind=kind, max_radius_km=28.0)
         if st is not None and st.id not in used_station_ids:
-            used_station_ids.add(st.id)
-            gp = st.to_geopoint()
-            station_by_wp_id[gp.id] = st
-            return WaypointStop(
-                point=gp,
-                dwell_min=None,
-                mode=mode,
-                charger_kw=(7.2 if mode == "hotel" else (st.power_kw if st.power_kw > 0.0 else None)),
-            )
+            dist_st_to_end = _hav_km(st.lat, st.lon, end_lat, end_lon)
+            forward_jump_km = dist_trig_to_end - dist_st_to_end
+            # Reject snapped stations that jump too far forward (eating the battery buffer)
+            # or sit right next to the leg destination/hotel (< 12 km away).
+            if forward_jump_km <= max_forward_km and dist_st_to_end >= 12.0:
+                used_station_ids.add(st.id)
+                gp = st.to_geopoint()
+                station_by_wp_id[gp.id] = st
+                return WaypointStop(
+                    point=gp,
+                    dwell_min=None,
+                    mode=mode,
+                    charger_kw=(7.2 if mode == "hotel" else (st.power_kw if st.power_kw > 0.0 else None)),
+                )
         idx_n = id_offset + len(mid_stops) + 1
         gp = GeoPoint(
             id=f"{fallback_prefix}_{idx_n}",
@@ -881,6 +947,9 @@ def _plan_vehicle_road_trip_stops(
     if vehicle.vehicle_type == "bev" and vehicle.usable_ev_kwh > 0.0:
         p_w = preview.wheel_power_kw if preview.wheel_power_kw is not None else np.zeros_like(preview.time_s)
         ev_eff = propulsion_efficiency_vs_speed(preview.vel_mps, "bev")
+        pack_t_arr = preview.battery_temp_c if preview.battery_temp_c is not None else preview.ambient_temp_c
+        cold_dis_arr = np.array([cold_pack_discharge_eff_factor(float(tc)) for tc in pack_t_arr], dtype=float)
+        cold_reg_arr = np.array([cold_regen_power_scale(float(tc)) for tc in pack_t_arr], dtype=float)
         aux_kw = (
             preview.aux_power_kw
             if preview.aux_power_kw is not None
@@ -892,10 +961,11 @@ def _plan_vehicle_road_trip_stops(
             )
         )
         dt_h = dt_arr / 3600.0
-        pos_kwh = (np.maximum(0.0, p_w) / ev_eff + aux_kw) * dt_h
+        eff_ev = np.maximum(0.55, ev_eff * cold_dis_arr)
+        pos_kwh = (np.maximum(0.0, p_w) / eff_ev + aux_kw) * dt_h
         reg_kwh = np.where(
             (p_w < -0.2) & (preview.vel_mps > 1.4),
-            np.minimum((-p_w) * vehicle.regen_efficiency, vehicle.regen_power_cap_kw) * dt_h,
+            np.minimum((-p_w) * vehicle.regen_efficiency, vehicle.regen_power_cap_kw * cold_reg_arr) * dt_h,
             0.0,
         )
         step_net_kwh = pos_kwh - reg_kwh
@@ -903,15 +973,21 @@ def _plan_vehicle_road_trip_stops(
 
         rem_kwh = vehicle.usable_ev_kwh * float(np.clip(init_ev_frac, 0.05, 1.0))
         buf_mi = float(rng.uniform(vehicle.long_trip_ev_buffer_min_mi, vehicle.long_trip_ev_buffer_max_mi))
-        buf_kwh = buf_mi * avg_kwh_per_mi
+        min_buf_kwh = (0.18 * vehicle.usable_ev_kwh) if total_mi > 350.0 else 0.0
+        buf_kwh = max(min_buf_kwh, buf_mi * avg_kwh_per_mi)
         last_stop_mi = 0.0
 
         for i in range(len(preview.time_s)):
-            rem_kwh -= float(step_net_kwh[i])
+            soc_here = rem_kwh / max(vehicle.usable_ev_kwh, 1e-6)
+            step_use = float(pos_kwh[i]) - (0.0 if soc_here >= vehicle.regen_soc_cutoff else float(reg_kwh[i]))
+            rem_kwh -= step_use
             cur_day_drive_s += float(dt_arr[i])
             dist_left_mi = total_mi - float(cum_mi[i])
             since_last_mi = float(cum_mi[i]) - last_stop_mi
-            need_charge = rem_kwh <= buf_kwh and dist_left_mi > 12.0 and since_last_mi > 25.0
+            # Skip redundant stop right before leg end if remaining energy safely reaches destination
+            rem_to_end_kwh = float(np.sum(step_net_kwh[i + 1 :])) if dist_left_mi <= 35.0 else 1e9
+            can_reach_end_safely = (rem_kwh - rem_to_end_kwh) >= (0.05 * vehicle.usable_ev_kwh)
+            need_charge = rem_kwh <= buf_kwh and dist_left_mi > 12.0 and since_last_mi > 25.0 and not can_reach_end_safely
             need_hotel = (
                 max_daily_drive_s is not None
                 and cur_day_drive_s >= max_daily_drive_s
@@ -921,29 +997,24 @@ def _plan_vehicle_road_trip_stops(
             if need_charge or need_hotel:
                 lat_i = float(preview.lat[i])
                 lon_i = float(preview.lon[i])
-                # Upgrade to overnight hotel if we are near or past the daily drive limit
                 make_hotel = need_hotel or (
                     max_daily_drive_s is not None
                     and cur_day_drive_s >= max_daily_drive_s * 0.82
                     and dist_left_mi > 40.0
                 )
+                max_fwd_km = max(4.0, min(14.0, (rem_kwh / max(avg_kwh_per_mi, 0.15)) * 1.609 * 0.45))
                 if make_hotel:
-                    mid_stops.append(_make_station_stop(lat_i, lon_i, "ev_dc_fast", "hotel", "corridor_hotel"))
-                    rem_kwh = vehicle.usable_ev_kwh * 1.0  # Overnight L2 hotel charge wakes up at 100%
+                    mid_stops.append(_make_station_stop(lat_i, lon_i, "ev_dc_fast", "hotel", "corridor_hotel", max_forward_km=max_fwd_km))
+                    # Realistic 8.5-hr hotel 7.2 kW L2 charge addition (rather than assuming infinite instant 100%)
+                    rem_kwh = min(vehicle.usable_ev_kwh, rem_kwh + 7.2 * 0.90 * 8.5)
                     cur_day_drive_s = 0.0
                 else:
-                    mid_stops.append(_make_station_stop(lat_i, lon_i, "ev_dc_fast", "charge", "corridor_dc"))
-                    rem_trip_kwh = float(np.sum(step_net_kwh[i + 1 :]))
-                    target_soc = 0.80
-                    if (
-                        rem_trip_kwh + buf_kwh > 0.80 * vehicle.usable_ev_kwh
-                        and rem_trip_kwh + buf_kwh <= 0.92 * vehicle.usable_ev_kwh
-                    ):
-                        target_soc = min(0.92, (rem_trip_kwh + buf_kwh) / vehicle.usable_ev_kwh + 0.03)
-                    rem_kwh = vehicle.usable_ev_kwh * target_soc
+                    mid_stops.append(_make_station_stop(lat_i, lon_i, "ev_dc_fast", "charge", "corridor_dc", max_forward_km=max_fwd_km))
+                    # Align planner target SOC (0.85) with generate_road_trip DCFC executor target (0.85)
+                    rem_kwh = vehicle.usable_ev_kwh * 0.85
                 last_stop_mi = float(cum_mi[i])
                 buf_mi = float(rng.uniform(vehicle.long_trip_ev_buffer_min_mi, vehicle.long_trip_ev_buffer_max_mi))
-                buf_kwh = buf_mi * avg_kwh_per_mi
+                buf_kwh = max(min_buf_kwh, buf_mi * avg_kwh_per_mi)
     else:
         # ICE / Hybrid / PHEV: fuel up every 200-300 miles (stochastic) + optional overnight hotel stops
         next_stop_mi = max(
@@ -1018,6 +1089,7 @@ def generate_road_trip(
     route_provider: RouteProvider,
     start_time: datetime | None = None,
     style: DrivingStyle | str = "moderate",
+    traffic: TrafficProfile | str | None = None,
     weather: str = "climatology",
     weather_condition: WeatherCondition | str = "dry",
     temp_model: TemperatureModel | None = None,
@@ -1113,6 +1185,7 @@ def generate_road_trip(
     cur_fuel_frac = 1.0 if vspec.usable_fuel_gal > 0.0 else 0.0
     cur_pack_temp_c_rt: float | None = None
     last_soak_plugged_rt: bool = False
+    prior_soak_min_rt: float = 480.0
     last_elev_m = float(region.reference_elevation_m)
     daily_drive_s = 0.0
     miles_since_refuel = 0.0
@@ -1180,18 +1253,41 @@ def generate_road_trip(
             station_by_wp_id.update(planned_stations)
             auto_mids = planned_mids
 
-        # Build sub-legs inside this macro-leg
+        # Build sub-legs inside this macro-leg, preserving any user pass-through (`via`) waypoints
         sub_legs: list[tuple[list[GeoPoint], WaypointStop, bool, str]] = []
         if not auto_mids:
             sub_legs.append((macro_chain, resolved_end_stop, is_final_macro, "manual"))
         else:
-            # First sub-leg keeps via_pts only if none conflict; otherwise pass straight through auto stops
+            # Order user `m_vias` into the right sub-leg interval by projection along m_start -> end
+            if m_vias:
+                lat_a, lon_a = m_start.lat, m_start.lon
+                lat_b, lon_b = resolved_end_stop.point.lat, resolved_end_stop.point.lon
+                dlat = lat_b - lat_a
+                dlon = (lon_b - lon_a) * max(0.2, math.cos(math.radians(0.5 * (lat_a + lat_b))))
+                denom = max(1e-9, dlat * dlat + dlon * dlon)
+
+                def _proj_t(pt: GeoPoint) -> float:
+                    pl = pt.lat - lat_a
+                    pn = (pt.lon - lon_a) * max(0.2, math.cos(math.radians(0.5 * (lat_a + lat_b))))
+                    return (pl * dlat + pn * dlon) / denom
+
+                auto_ts = [_proj_t(aws.point) for aws in auto_mids]
+                via_buckets: list[list[GeoPoint]] = [[] for _ in range(len(auto_mids) + 1)]
+                for vp in m_vias:
+                    vt = _proj_t(vp)
+                    b_idx = 0
+                    while b_idx < len(auto_ts) and vt > auto_ts[b_idx]:
+                        b_idx += 1
+                    via_buckets[b_idx].append(vp)
+            else:
+                via_buckets = [[] for _ in range(len(auto_mids) + 1)]
+
             prev_pt = m_start
             for a_idx, auto_ws in enumerate(auto_mids):
-                sub_pts = [prev_pt, auto_ws.point]
+                sub_pts = [prev_pt, *via_buckets[a_idx], auto_ws.point]
                 sub_legs.append((sub_pts, auto_ws, False, "auto_hotel" if auto_ws.mode == "hotel" else "auto_range"))
                 prev_pt = auto_ws.point
-            sub_legs.append(([prev_pt, resolved_end_stop.point], resolved_end_stop, is_final_macro, "manual"))
+            sub_legs.append(([prev_pt, *via_buckets[-1], resolved_end_stop.point], resolved_end_stop, is_final_macro, "manual"))
 
         sub_start = macro_lo + (0.25 * (macro_hi - macro_lo) if auto_vehicle_stops else 0.08 * (macro_hi - macro_lo))
         n_subs = max(1, len(sub_legs))
@@ -1210,7 +1306,7 @@ def generate_road_trip(
                     trip_id=trip_id,
                     start_time=cur_time,
                     style=style_obj,
-                    traffic=None,
+                    traffic=traffic,
                     temp_model=temp_model,
                     dt_out_s=dt_s,
                     rng=rng,
@@ -1222,6 +1318,7 @@ def generate_road_trip(
                     vehicle=vspec,
                     init_ev_frac=cur_ev_frac,
                     init_fuel_frac=cur_fuel_frac,
+                    prior_soak_min=prior_soak_min_rt,
                     init_pack_temp_c=cur_pack_temp_c_rt,
                     prior_plugged_in=last_soak_plugged_rt,
                 )
@@ -1306,7 +1403,12 @@ def generate_road_trip(
 
             if eff_mode == "hotel":
                 plugged = bool(hotel_charge and vspec.vehicle_type in ("bev", "phev") and vspec.usable_ev_kwh > 0.0)
-                refueled_here = False
+                # ICE/Hybrid/PHEV travelers top off fuel at/near overnight hotel when tank is down
+                refueled_here = bool(
+                    vspec.vehicle_type in ("ice", "hybrid", "phev")
+                    and vspec.usable_fuel_gal > 0.0
+                    and (miles_since_refuel >= 120.0 or cur_fuel_frac < 0.65)
+                )
                 charger_kw = float(stop_spec.charger_kw or (7.2 if plugged else 0.0))
                 if stop_spec.dwell_min is not None and stop_spec.dwell_min > 0.0:
                     dwell_s = float(stop_spec.dwell_min) * 60.0
@@ -1355,8 +1457,8 @@ def generate_road_trip(
                 elif (explicit_vehicle or eff_mode == "refuel") and refueled_here and not plugged:
                     dwell_s = float(rng.uniform(360.0, 600.0))
                 elif (explicit_vehicle or eff_mode == "charge") and plugged and vspec.usable_ev_kwh > 0.0:
-                    needed_kwh = max(0.0, (0.82 - cur_ev_frac) * vspec.usable_ev_kwh)
-                    dwell_s = float(np.clip((needed_kwh / max(charger_kw * 0.78, 30.0)) * 3600.0 + 180.0, 600.0, 3300.0))
+                    needed_kwh = max(0.0, (0.85 - cur_ev_frac) * vspec.usable_ev_kwh)
+                    dwell_s = float(np.clip((needed_kwh / max(charger_kw * 0.78, 30.0)) * 3600.0 + 180.0, 600.0, 3600.0))
                 else:
                     dwell_s = max(300.0, float(rng.normal(stop_dwell_min, min(4.0, stop_dwell_min * 0.15))) * 60.0)
 
@@ -1420,8 +1522,8 @@ def generate_road_trip(
                         "station_detour_km": snapped.detour_km,
                     }
                 )
-            amb_s_rt = temp_model.temperature_at(cur_time, lat=dest_pt.lat, lon=dest_pt.lon)
-            amb_e_rt = temp_model.temperature_at(soak_end, lat=dest_pt.lat, lon=dest_pt.lon)
+            amb_s_rt = temp_model.temperature_at(cur_time, elevation_m=last_elev_m, lat=dest_pt.lat, lon=dest_pt.lon)
+            amb_e_rt = temp_model.temperature_at(soak_end, elevation_m=last_elev_m, lat=dest_pt.lat, lon=dest_pt.lon)
             pack_t_before_rt = cur_pack_temp_c_rt if cur_pack_temp_c_rt is not None else amb_s_rt
             cur_pack_temp_c_rt = soak_battery_pack_temp_c(
                 pack_t_before_rt,
@@ -1432,6 +1534,7 @@ def generate_road_trip(
                 charger_kw=charger_kw if plugged else 0.0,
             )
             last_soak_plugged_rt = bool(plugged)
+            prior_soak_min_rt = max(1.0, dwell_s / 60.0)
             stop_gt["pack_temp_start_c"] = round(float(pack_t_before_rt), 1)
             stop_gt["pack_temp_end_c"] = round(float(cur_pack_temp_c_rt), 1)
             events.append(
@@ -1737,9 +1840,10 @@ def generate_fleet(
     precomputed_routes: dict[tuple[str, str], Any] = {}
     if route_provider.provider_name == "osrm" and len(unique_pairs) > 2:
         def _route_one(pair: tuple[str, str]) -> tuple[tuple[str, str], Any]:
-            check_active_cancelled()
-            a, b = pair
-            return pair, route_provider.route(region.anchors[a], region.anchors[b], region)
+            with activate_progress(prog_fleet):
+                check_active_cancelled()
+                a, b = pair
+                return pair, route_provider.route(region.anchors[a], region.anchors[b], region)
 
         with ThreadPoolExecutor(max_workers=min(8, len(unique_pairs))) as rt_pool:
             futs = [rt_pool.submit(_route_one, pair) for pair in unique_pairs]
@@ -1749,6 +1853,8 @@ def generate_fleet(
                 try:
                     pair, rt_obj = fut.result()
                     precomputed_routes[pair] = rt_obj
+                except SimulationCancelled:
+                    raise
                 except Exception:
                     pass
                 done_r += 1
@@ -1760,6 +1866,8 @@ def generate_fleet(
             check_active_cancelled()
             try:
                 precomputed_routes[(a, b)] = route_provider.route(region.anchors[a], region.anchors[b], region)
+            except SimulationCancelled:
+                raise
             except Exception:
                 pass
             if prog_fleet is not None and (r_i == len(unique_pairs) or r_i % max(1, len(unique_pairs) // 6) == 0):
@@ -1816,20 +1924,23 @@ def generate_fleet(
                     str(cache_dir),
                 ),
             )
-            futs = [proc_pool.submit(_fleet_worker_exec, t) for t in worker_tasks]
+            pending = {proc_pool.submit(_fleet_worker_exec, t) for t in worker_tasks}
             done_n = 0
-            for fut in as_completed(futs):
+            while pending:
                 check_active_cancelled()
-                d_idx, _did, sched = fut.result()
-                schedules_by_idx[d_idx] = sched
-                done_n += 1
-                if prog_fleet is not None:
-                    pct = 22.0 + 73.0 * (done_n / max(1, n_drivers))
-                    prog_fleet.report(
-                        pct,
-                        f"Simulated {done_n}/{n_drivers} drivers ({eff_workers} cores)…",
-                        force=(done_n == n_drivers or done_n % max(1, n_drivers // 20) == 0),
-                    )
+                finished, pending = wait(pending, timeout=0.25, return_when=FIRST_COMPLETED)
+                for fut in finished:
+                    check_active_cancelled()
+                    d_idx, _did, sched = fut.result()
+                    schedules_by_idx[d_idx] = sched
+                    done_n += 1
+                    if prog_fleet is not None:
+                        pct = 22.0 + 73.0 * (done_n / max(1, n_drivers))
+                        prog_fleet.report(
+                            pct,
+                            f"Simulated {done_n}/{n_drivers} drivers ({eff_workers} cores)…",
+                            force=(done_n == n_drivers or done_n % max(1, n_drivers // 20) == 0),
+                        )
             ran_parallel = True
         except BaseException as exc:
             from drivecycle_gen.progress import SimulationCancelled

@@ -117,179 +117,213 @@ def serialize_schedule_for_ui(
     n_legs = max(1, len(trips))
     pts_per_leg = max(18 if dedupe_map_legs else 45, max_points // n_legs)
 
-    soak_iter = iter(soaks)
-    for leg_idx, trip_rec in enumerate(trips):
-        cyc: DriveCycle = sched.cycles[trip_rec.trip_id]
-        m = trip_rec.summary_metrics
-        gt = trip_rec.ground_truth
+    # Iterate chronologically over events so pre-Trip-1 soaks and consecutive soaks never shift alignment
+    all_events = sched.manifest.events
+    next_trip_by_ev: dict[int, TripEventRecord | None] = {}
+    nxt_t: TripEventRecord | None = None
+    for idx_rev in range(len(all_events) - 1, -1, -1):
+        next_trip_by_ev[idx_rev] = nxt_t
+        if isinstance(all_events[idx_rev], TripEventRecord):
+            nxt_t = all_events[idx_rev]
 
-        # Merge adjacent same-color road segments for compact map rendering
-        leg_pair = (str(gt.get("origin_id", "")), str(gt.get("destination_id", "")))
-        emit_map_segs = not (dedupe_map_legs and leg_pair in seen_leg_pairs)
-        seen_leg_pairs.add(leg_pair)
-        if emit_map_segs:
-            for seg in cyc.route_segments_summary:
-                c_idx = _traffic_color_idx(float(seg.get("traffic_ratio", 1.0)))
-                coords = seg.get("coords") or []
-                if len(coords) < 2:
-                    continue
-                flat: list[float] = []
-                for pt in coords:
-                    flat.extend([round(float(pt[0]), 5), round(float(pt[1]), 5)])
-                if segs_out and segs_out[-1][1] == c_idx and len(segs_out[-1][0]) < 28:
-                    prev = segs_out[-1][0]
-                    if prev[-2] == flat[0] and prev[-1] == flat[1]:
-                        prev.extend(flat[2:])
+    seen_first_trip = False
+    for ev_i, ev in enumerate(all_events):
+        if isinstance(ev, TripEventRecord):
+            seen_first_trip = True
+            trip_rec = ev
+            cyc: DriveCycle = sched.cycles[trip_rec.trip_id]
+            m = trip_rec.summary_metrics
+            gt = trip_rec.ground_truth
+
+            # Merge adjacent same-color road segments for compact map rendering
+            leg_pair = (str(gt.get("origin_id", "")), str(gt.get("destination_id", "")))
+            emit_map_segs = not (dedupe_map_legs and leg_pair in seen_leg_pairs)
+            seen_leg_pairs.add(leg_pair)
+            if emit_map_segs:
+                for seg in cyc.route_segments_summary:
+                    c_idx = _traffic_color_idx(float(seg.get("traffic_ratio", 1.0)))
+                    coords = seg.get("coords") or []
+                    if len(coords) < 2:
+                        continue
+                    flat: list[float] = []
+                    for pt in coords:
+                        flat.extend([round(float(pt[0]), 5), round(float(pt[1]), 5)])
+                    if segs_out and segs_out[-1][1] == c_idx and len(segs_out[-1][0]) < 28:
+                        prev = segs_out[-1][0]
+                        if prev[-2] == flat[0] and prev[-1] == flat[1]:
+                            prev.extend(flat[2:])
+                        else:
+                            segs_out.append([flat, c_idx])
                     else:
                         segs_out.append([flat, c_idx])
+
+            # Integrate distance & use native elevation array when present
+            dt_arr = np.diff(cyc.time_s, prepend=cyc.time_s[0])
+            s_m = np.cumsum(cyc.vel_mps * dt_arr)
+            if cyc.elevation_m is not None and len(cyc.elevation_m) == len(cyc.time_s):
+                elev_arr = cyc.elevation_m
+            else:
+                elev_start = float(cyc.metadata.get("elev_min_m", 200.0))
+                de = cyc.vel_mps * dt_arr * (cyc.grade_pct / 100.0)
+                elev_rel = np.cumsum(de)
+                e_min_meta = float(cyc.metadata.get("elev_min_m", 0.0))
+                e_max_meta = float(cyc.metadata.get("elev_max_m", 0.0))
+                elev_arr = (elev_rel - float(np.min(elev_rel)) + e_min_meta) if e_max_meta > e_min_meta + 1.0 else np.full_like(cyc.time_s, elev_start)
+
+            n_cyc = len(cyc.time_s)
+            base_idx = np.linspace(0, n_cyc - 1, min(pts_per_leg, n_cyc)).astype(int)
+            # Preserve exact stop-entry/exit and low-speed creep transitions so zoomed-in plots show true decel ramps
+            if n_cyc > 4 and not dedupe_map_legs:
+                stopped = cyc.vel_mps < 0.15
+                edges = np.flatnonzero(stopped[1:] != stopped[:-1])
+                dt_step = max(float(cyc.dt_s), 0.1)
+                one_s = max(1, int(round(1.0 / dt_step)))
+                two_s = max(2, int(round(2.0 / dt_step)))
+                extra: list[int] = []
+                for e in edges[:60]:
+                    for off in (-two_s, -one_s, 0, 1, one_s, two_s):
+                        j = int(e) + off
+                        if 0 <= j < n_cyc:
+                            extra.append(j)
+                idx_sample = np.unique(np.concatenate([base_idx, np.asarray(extra, dtype=int)])) if extra else base_idx
+            else:
+                idx_sample = base_idx
+            vtype_leg = str(cyc.metadata.get("vehicle_type", "bev"))
+            for k in idx_sample:
+                dist_all.append(round(cum_dist_km + float(s_m[k]) / 1000.0, 2))
+                time_all.append(round(cum_time_s + float(cyc.time_s[k]), 1))
+                spd_all.append(round(float(cyc.vel_mps[k] * 3.6), 1))
+                elev_all.append(round(float(elev_arr[k]), 1))
+                grade_all.append(round(float(cyc.grade_pct[k]), 2))
+                temp_all.append(round(float(cyc.ambient_temp_c[k]), 1))
+                lat_all.append(round(float(cyc.lat[k]), 5) if cyc.lat is not None else 0.0)
+                lon_all.append(round(float(cyc.lon[k]), 5) if cyc.lon is not None else 0.0)
+                sl_all.append(round(float(cyc.speed_limit_mps[k] * 3.6), 1) if cyc.speed_limit_mps is not None else 90.0)
+                wp_all.append(round(float(cyc.wheel_power_kw[k]), 1) if cyc.wheel_power_kw is not None else 0.0)
+                aux_all.append(round(float(cyc.aux_power_kw[k]), 2) if cyc.aux_power_kw is not None else 0.0)
+                batt_all.append(round(float(cyc.battery_temp_c[k]), 1) if cyc.battery_temp_c is not None else round(float(cyc.ambient_temp_c[k]), 1))
+                hw_all.append(round(float(cyc.headwind_mps[k]), 2) if cyc.headwind_mps is not None else 0.0)
+                tot_r = round(float(cyc.est_range_mi[k]), 1) if cyc.est_range_mi is not None else 0.0
+                rng_all.append(tot_r)
+                if cyc.ev_range_rem_mi is not None:
+                    ev_rng_all.append(round(float(cyc.ev_range_rem_mi[k]), 1))
                 else:
-                    segs_out.append([flat, c_idx])
+                    ev_rng_all.append(tot_r if vtype_leg == "bev" else 0.0)
+                if cyc.fuel_range_rem_mi is not None:
+                    fl_rng_all.append(round(float(cyc.fuel_range_rem_mi[k]), 1))
+                else:
+                    fl_rng_all.append(0.0 if vtype_leg == "bev" else tot_r)
+                en_pct_all.append(round(float(cyc.energy_pct[k]), 1) if cyc.energy_pct is not None else 0.0)
+                plug_all.append(int(round(float(cyc.plugged_in[k]))) if cyc.plugged_in is not None else 0)
+                chg_kw_all.append(round(float(cyc.charger_kw[k]), 1) if cyc.charger_kw is not None else 0.0)
+                refuel_all.append(int(round(float(cyc.refueling[k]))) if cyc.refueling is not None else 0)
 
-        # Integrate distance & use native elevation array when present
-        dt_arr = np.diff(cyc.time_s, prepend=cyc.time_s[0])
-        s_m = np.cumsum(cyc.vel_mps * dt_arr)
-        if cyc.elevation_m is not None and len(cyc.elevation_m) == len(cyc.time_s):
-            elev_arr = cyc.elevation_m
-        else:
-            elev_start = float(cyc.metadata.get("elev_min_m", 200.0))
-            de = cyc.vel_mps * dt_arr * (cyc.grade_pct / 100.0)
-            elev_rel = np.cumsum(de)
-            e_min_meta = float(cyc.metadata.get("elev_min_m", 0.0))
-            e_max_meta = float(cyc.metadata.get("elev_max_m", 0.0))
-            elev_arr = (elev_rel - float(np.min(elev_rel)) + e_min_meta) if e_max_meta > e_min_meta + 1.0 else np.full_like(cyc.time_s, elev_start)
+            leg_records.append(
+                {
+                    "trip_id": trip_rec.trip_id,
+                    "origin_id": gt.get("origin_id", ""),
+                    "destination_id": gt.get("destination_id", ""),
+                    "distance_km": m["distance_km"],
+                    "duration_min": round(m["duration_s"] / 60.0, 1),
+                    "mean_speed_kph": m["mean_speed_kph"],
+                    "max_speed_kph": m["max_speed_kph"],
+                    "grade_min_pct": m["grade_min_pct"],
+                    "grade_max_pct": m["grade_max_pct"],
+                    "amb_temp_mean_c": m["amb_temp_mean_c"],
+                    "weather_condition": cyc.metadata.get("weather_condition", "dry"),
+                    "road_friction_mu": cyc.metadata.get("road_friction_mu", 0.85),
+                    "idm_active_share": cyc.metadata.get("idm_active_share", 0.0),
+                    "elevation_gain_m": cyc.metadata.get("elevation_gain_m", 0.0),
+                    "elev_max_m": cyc.metadata.get("elev_max_m", 0.0),
+                }
+            )
 
-        n_cyc = len(cyc.time_s)
-        base_idx = np.linspace(0, n_cyc - 1, min(pts_per_leg, n_cyc)).astype(int)
-        # Preserve exact stop-entry/exit and low-speed creep transitions so zoomed-in plots show true decel ramps
-        if n_cyc > 4 and not dedupe_map_legs:
-            stopped = cyc.vel_mps < 0.15
-            edges = np.flatnonzero(stopped[1:] != stopped[:-1])
-            dt_step = max(float(cyc.dt_s), 0.1)
-            one_s = max(1, int(round(1.0 / dt_step)))
-            two_s = max(2, int(round(2.0 / dt_step)))
-            extra: list[int] = []
-            for e in edges[:60]:
-                for off in (-two_s, -one_s, 0, 1, one_s, two_s):
-                    j = int(e) + off
-                    if 0 <= j < n_cyc:
-                        extra.append(j)
-            idx_sample = np.unique(np.concatenate([base_idx, np.asarray(extra, dtype=int)])) if extra else base_idx
-        else:
-            idx_sample = base_idx
-        vtype_leg = str(cyc.metadata.get("vehicle_type", "bev"))
-        for k in idx_sample:
-            dist_all.append(round(cum_dist_km + float(s_m[k]) / 1000.0, 2))
-            time_all.append(round(cum_time_s + float(cyc.time_s[k]), 1))
-            spd_all.append(round(float(cyc.vel_mps[k] * 3.6), 1))
-            elev_all.append(round(float(elev_arr[k]), 1))
-            grade_all.append(round(float(cyc.grade_pct[k]), 2))
-            temp_all.append(round(float(cyc.ambient_temp_c[k]), 1))
-            lat_all.append(round(float(cyc.lat[k]), 5) if cyc.lat is not None else 0.0)
-            lon_all.append(round(float(cyc.lon[k]), 5) if cyc.lon is not None else 0.0)
-            sl_all.append(round(float(cyc.speed_limit_mps[k] * 3.6), 1) if cyc.speed_limit_mps is not None else 90.0)
-            wp_all.append(round(float(cyc.wheel_power_kw[k]), 1) if cyc.wheel_power_kw is not None else 0.0)
-            aux_all.append(round(float(cyc.aux_power_kw[k]), 2) if cyc.aux_power_kw is not None else 0.0)
-            batt_all.append(round(float(cyc.battery_temp_c[k]), 1) if cyc.battery_temp_c is not None else round(float(cyc.ambient_temp_c[k]), 1))
-            hw_all.append(round(float(cyc.headwind_mps[k]), 2) if cyc.headwind_mps is not None else 0.0)
-            tot_r = round(float(cyc.est_range_mi[k]), 1) if cyc.est_range_mi is not None else 0.0
-            rng_all.append(tot_r)
-            if cyc.ev_range_rem_mi is not None:
-                ev_rng_all.append(round(float(cyc.ev_range_rem_mi[k]), 1))
-            else:
-                ev_rng_all.append(tot_r if vtype_leg == "bev" else 0.0)
-            if cyc.fuel_range_rem_mi is not None:
-                fl_rng_all.append(round(float(cyc.fuel_range_rem_mi[k]), 1))
-            else:
-                fl_rng_all.append(0.0 if vtype_leg == "bev" else tot_r)
-            en_pct_all.append(round(float(cyc.energy_pct[k]), 1) if cyc.energy_pct is not None else 0.0)
-            plug_all.append(int(round(float(cyc.plugged_in[k]))) if cyc.plugged_in is not None else 0)
-            chg_kw_all.append(round(float(cyc.charger_kw[k]), 1) if cyc.charger_kw is not None else 0.0)
-            refuel_all.append(int(round(float(cyc.refueling[k]))) if cyc.refueling is not None else 0)
-
-        leg_records.append(
-            {
-                "trip_id": trip_rec.trip_id,
-                "origin_id": gt.get("origin_id", ""),
-                "destination_id": gt.get("destination_id", ""),
-                "distance_km": m["distance_km"],
-                "duration_min": round(m["duration_s"] / 60.0, 1),
-                "mean_speed_kph": m["mean_speed_kph"],
-                "max_speed_kph": m["max_speed_kph"],
-                "grade_min_pct": m["grade_min_pct"],
-                "grade_max_pct": m["grade_max_pct"],
-                "amb_temp_mean_c": m["amb_temp_mean_c"],
-                "weather_condition": cyc.metadata.get("weather_condition", "dry"),
-                "road_friction_mu": cyc.metadata.get("road_friction_mu", 0.85),
-                "idm_active_share": cyc.metadata.get("idm_active_share", 0.0),
-                "elevation_gain_m": cyc.metadata.get("elevation_gain_m", 0.0),
-                "elev_max_m": cyc.metadata.get("elev_max_m", 0.0),
-            }
-        )
-
-        cum_dist_km += m["distance_km"]
-        cum_time_s += m["duration_s"]
-
-        if leg_idx < len(trips) - 1:
-            sk = next(soak_iter, None)
-            if sk is not None:
-                sgt = sk.ground_truth
-                s_lat = float(sgt.get("lat") or sgt.get("station_lat") or (lat_all[-1] if lat_all else 0.0))
-                s_lon = float(sgt.get("lon") or sgt.get("station_lon") or (lon_all[-1] if lon_all else 0.0))
-                stops_out.append(
-                    {
-                        "dist_km": round(cum_dist_km, 2),
-                        "start_time_s": round(cum_time_s, 1),
-                        "end_time_s": round(cum_time_s + sk.duration_s, 1),
-                        "stop_type": sk.stop_type,
-                        "duration_min": round(sk.duration_s / 60.0, 1),
-                        "charger_kw": sk.charger_kw,
-                        "plugged_in": sk.plugged_in,
-                        "refueled": sk.refueled,
-                        "lat": round(s_lat, 5),
-                        "lon": round(s_lon, 5),
-                        "name": str(sgt.get("station_name") or sgt.get("location_name") or sgt.get("location_id") or "Stop"),
-                        "brand": str(sgt.get("station_brand") or ""),
-                        "plugs": list(sgt.get("station_plugs") or []),
-                        "source": str(sgt.get("station_source") or "anchor"),
-                        "detour_km": float(sgt.get("station_detour_km") or 0.0),
-                    }
+            cum_dist_km += m["distance_km"]
+            cum_time_s += m["duration_s"]
+        elif isinstance(ev, SoakEventRecord) and seen_first_trip:
+            sk = ev
+            next_trip_rec = next_trip_by_ev.get(ev_i)
+            # Only emit stop card / ramp for intermediate soaks (before another trip) or charging/refuel stops
+            if next_trip_rec is None and not (sk.plugged_in or sk.refueled):
+                continue
+            sgt = sk.ground_truth
+            s_lat = float(sgt.get("lat") or sgt.get("station_lat") or (lat_all[-1] if lat_all else 0.0))
+            s_lon = float(sgt.get("lon") or sgt.get("station_lon") or (lon_all[-1] if lon_all else 0.0))
+            stops_out.append(
+                {
+                    "dist_km": round(cum_dist_km, 2),
+                    "start_time_s": round(cum_time_s, 1),
+                    "end_time_s": round(cum_time_s + sk.duration_s, 1),
+                    "stop_type": sk.stop_type,
+                    "duration_min": round(sk.duration_s / 60.0, 1),
+                    "charger_kw": sk.charger_kw,
+                    "plugged_in": sk.plugged_in,
+                    "refueled": sk.refueled,
+                    "lat": round(s_lat, 5),
+                    "lon": round(s_lon, 5),
+                    "name": str(sgt.get("station_name") or sgt.get("location_name") or sgt.get("location_id") or "Stop"),
+                    "brand": str(sgt.get("station_brand") or ""),
+                    "plugs": list(sgt.get("station_plugs") or []),
+                    "source": str(sgt.get("station_source") or "anchor"),
+                    "detour_km": float(sgt.get("station_detour_km") or 0.0),
+                }
+            )
+            if sk.duration_s > 0.5 and dist_all:
+                next_is_trip = (ev_i + 1 < len(all_events)) and isinstance(all_events[ev_i + 1], TripEventRecord)
+                next_cyc = sched.cycles[all_events[ev_i + 1].trip_id] if next_is_trip else None  # type: ignore[union-attr]
+                end_rng = (
+                    round(float(sgt["range_mi_end"]), 1)
+                    if "range_mi_end" in sgt
+                    else (round(float(next_cyc.est_range_mi[0]), 1) if (next_cyc is not None and next_cyc.est_range_mi is not None) else rng_all[-1])
                 )
-                # Emit soak start & end telemetry points so Time & Range plots display plug-in / refuel ramps cleanly
-                if sk.duration_s > 0.5 and dist_all:
-                    next_cyc = sched.cycles[trips[leg_idx + 1].trip_id]
-                    end_rng = round(float(next_cyc.est_range_mi[0]), 1) if next_cyc.est_range_mi is not None else rng_all[-1]
-                    end_ev_r = round(float(next_cyc.ev_range_rem_mi[0]), 1) if next_cyc.ev_range_rem_mi is not None else ev_rng_all[-1]
-                    end_fl_r = round(float(next_cyc.fuel_range_rem_mi[0]), 1) if next_cyc.fuel_range_rem_mi is not None else fl_rng_all[-1]
-                    end_en = round(float(next_cyc.energy_pct[0]), 1) if next_cyc.energy_pct is not None else en_pct_all[-1]
-                    end_bt = round(float(next_cyc.battery_temp_c[0]), 1) if next_cyc.battery_temp_c is not None else batt_all[-1]
-                    is_plug = 1 if sk.plugged_in else 0
-                    c_kw = round(float(sk.charger_kw), 1) if sk.plugged_in else 0.0
-                    is_ref = 1 if sk.refueled else 0
-                    for t_pt, r_pt, ev_pt, fl_pt, en_pt, bt_pt in (
-                        (cum_time_s, rng_all[-1], ev_rng_all[-1], fl_rng_all[-1], en_pct_all[-1], batt_all[-1]),
-                        (cum_time_s + sk.duration_s, end_rng, end_ev_r, end_fl_r, end_en, end_bt),
-                    ):
-                        dist_all.append(round(cum_dist_km, 2))
-                        time_all.append(round(t_pt, 1))
-                        spd_all.append(0.0)
-                        elev_all.append(elev_all[-1])
-                        grade_all.append(0.0)
-                        temp_all.append(temp_all[-1])
-                        lat_all.append(round(s_lat, 5))
-                        lon_all.append(round(s_lon, 5))
-                        sl_all.append(0.0)
-                        wp_all.append(0.0)
-                        aux_all.append(0.0)
-                        batt_all.append(bt_pt)
-                        hw_all.append(0.0)
-                        rng_all.append(r_pt)
-                        ev_rng_all.append(ev_pt)
-                        fl_rng_all.append(fl_pt)
-                        en_pct_all.append(en_pt)
-                        plug_all.append(is_plug)
-                        chg_kw_all.append(c_kw)
-                        refuel_all.append(is_ref)
-                cum_time_s += sk.duration_s
+                end_en = (
+                    round(float(sgt["energy_pct_end"]), 1)
+                    if "energy_pct_end" in sgt
+                    else (round(float(next_cyc.energy_pct[0]), 1) if (next_cyc is not None and next_cyc.energy_pct is not None) else en_pct_all[-1])
+                )
+                end_ev_r = (
+                    round(float(next_cyc.ev_range_rem_mi[0]), 1)
+                    if (next_cyc is not None and next_cyc.ev_range_rem_mi is not None)
+                    else (end_rng if sk.plugged_in and fl_rng_all[-1] <= 0.1 else ev_rng_all[-1])
+                )
+                end_fl_r = (
+                    round(float(next_cyc.fuel_range_rem_mi[0]), 1)
+                    if (next_cyc is not None and next_cyc.fuel_range_rem_mi is not None)
+                    else (end_rng if sk.refueled and ev_rng_all[-1] <= 0.1 else fl_rng_all[-1])
+                )
+                end_bt = (
+                    round(float(sgt["pack_temp_end_c"]), 1)
+                    if "pack_temp_end_c" in sgt
+                    else (round(float(next_cyc.battery_temp_c[0]), 1) if (next_cyc is not None and next_cyc.battery_temp_c is not None) else batt_all[-1])
+                )
+                is_plug = 1 if sk.plugged_in else 0
+                c_kw = round(float(sk.charger_kw), 1) if sk.plugged_in else 0.0
+                is_ref = 1 if sk.refueled else 0
+                for t_pt, r_pt, ev_pt, fl_pt, en_pt, bt_pt in (
+                    (cum_time_s, rng_all[-1], ev_rng_all[-1], fl_rng_all[-1], en_pct_all[-1], batt_all[-1]),
+                    (cum_time_s + sk.duration_s, end_rng, end_ev_r, end_fl_r, end_en, end_bt),
+                ):
+                    dist_all.append(round(cum_dist_km, 2))
+                    time_all.append(round(t_pt, 1))
+                    spd_all.append(0.0)
+                    elev_all.append(elev_all[-1])
+                    grade_all.append(0.0)
+                    temp_all.append(round(float(sk.ambient_temp_start_c if t_pt == cum_time_s else sk.ambient_temp_end_c), 1))
+                    lat_all.append(round(s_lat, 5))
+                    lon_all.append(round(s_lon, 5))
+                    sl_all.append(0.0)
+                    wp_all.append(0.0)
+                    aux_all.append(0.0)
+                    batt_all.append(bt_pt)
+                    hw_all.append(0.0)
+                    rng_all.append(r_pt)
+                    ev_rng_all.append(ev_pt)
+                    fl_rng_all.append(fl_pt)
+                    en_pct_all.append(en_pt)
+                    plug_all.append(is_plug)
+                    chg_kw_all.append(c_kw)
+                    refuel_all.append(is_ref)
+            cum_time_s += sk.duration_s
 
     total_km = round(sum(t.distance_km for t in trips), 2)
     total_drive_s = sum(t.duration_s for t in trips)
@@ -495,7 +529,7 @@ def _config_payload() -> dict[str, Any]:
         "regions": regions_out,
         "styles": list(DRIVING_STYLES.keys()) + ["sample"],
         "traffic_profiles": ["auto", *sorted(TRAFFIC_PROFILES.keys())],
-        "weather_modes": ["climatology", *sorted(SEASON_PRESETS.keys())],
+        "weather_modes": ["nasa_power", "historical", "climatology", *sorted(SEASON_PRESETS.keys())],
         "conditions": {k: v.model_dump() for k, v in WEATHER_CONDITIONS.items()},
         "personas": {k: {"name": v.name, "description": v.description} for k, v in PERSONAS.items()},
         "fleet_archetypes": FLEET_ARCHETYPES,
@@ -712,6 +746,7 @@ class _StudioState:
                         route_provider=provider,
                         start_time=dt,
                         style=style_name,
+                        traffic=traffic_val,
                         weather=weather_mode,
                         weather_condition=condition,
                         stop_dwell_min=5.0,
@@ -741,6 +776,7 @@ class _StudioState:
                             route_provider=provider,
                             start_time=dt,
                             style=style_name,
+                            traffic=traffic_val,
                             weather=weather_mode,
                             weather_condition=condition,
                             stop_dwell_min=5.0,
@@ -841,7 +877,7 @@ class _StudioState:
             seed=seed,
             days=1,
             start_time=dt,
-            dt_s=0.2,
+            dt_s=cyc.dt_s,
             events=[rec],
             ground_truth={"mode": "trip"},
         )
@@ -875,13 +911,15 @@ class _StudioState:
         all_pts = [orig, *(s.point for s in ui_stops), dest]
         dt = datetime.fromisoformat(str(body.get("datetime", "2026-07-11T08:30")))
         style_name = str(body.get("style", "moderate"))
+        rt_traffic_raw = body.get("traffic")
+        rt_traffic = None if rt_traffic_raw in (None, "", "auto") else str(rt_traffic_raw)
         weather_mode = str(body.get("weather", "climatology"))
         condition = str(body.get("condition", "dry"))
         load_factor = float(body.get("load_factor", 1.0))
         stop_mode = str(body.get("stop_mode", "both"))
         plug = stop_mode in ("charge", "both")
         refuel = stop_mode in ("refuel", "both")
-        stop_dwell = float(body.get("stop_min", 22.0))
+        stop_dwell = float(body.get("stop_min", 20.0))
         auto_km = body.get("auto_stops_km")
         auto_km_f = float(auto_km) if auto_km not in (None, "", 0, "0") else None
         max_hrs = body.get("max_drive_hours")
@@ -929,6 +967,7 @@ class _StudioState:
                 route_provider=provider,
                 start_time=dt,
                 style=style_name,
+                traffic=rt_traffic,
                 weather=weather_mode,
                 weather_condition=condition,
                 stop_dwell_min=stop_dwell,
@@ -1366,16 +1405,16 @@ def _make_handler(state: _StudioState) -> type[BaseHTTPRequestHandler]:
                 return
             rel = "index.html" if parsed.path in ("/", "") else parsed.path.lstrip("/")
             target = (state.docs_dir / rel).resolve()
-            if not str(target).startswith(str(state.docs_dir.resolve())):
+            if not target.is_relative_to(state.docs_dir.resolve()):
                 self.send_error(HTTPStatus.FORBIDDEN)
                 return
             self._send_file(target)
 
         def do_POST(self) -> None:
             parsed = urlparse(self.path)
-            length = int(self.headers.get("Content-Length", "0"))
-            body = json.loads(self.rfile.read(length).decode("utf-8")) if length > 0 else {}
             try:
+                length = int(self.headers.get("Content-Length", "0"))
+                body = json.loads(self.rfile.read(length).decode("utf-8")) if length > 0 else {}
                 if parsed.path == "/api/jobs":
                     kind = str(body.get("kind", "trip"))
                     params = body.get("params") if isinstance(body.get("params"), dict) else body

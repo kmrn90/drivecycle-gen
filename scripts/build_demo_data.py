@@ -41,14 +41,14 @@ def _run_trip_demo(
     orig = region.anchors[origin_id]
     dest = region.anchors[dest_id]
     dt = datetime.fromisoformat(dt_str)
-    rng = np.random.default_rng(42)
+    rng = np.random.default_rng(83)
     vspec = build_vehicle_spec(segment=vehicle_segment, vehicle_type=vehicle_type)  # type: ignore[arg-type]
     elev = OpenTopoDataProvider(cache_dir=cache_dir) if region_name != "metro_detroit_north" else MetroDetroitTerrainProvider()
     prov = OSMnxRouteProvider(cache_dir=cache_dir, elevation_provider=elev)
     temp_model = get_temperature_model(
         mode=weather,
         reference_elevation_m=region.reference_elevation_m,
-        seed=42,
+        seed=83,
         lat=0.5 * (orig.lat + dest.lat),
         lon=0.5 * (orig.lon + dest.lon),
         cache_dir=cache_dir,
@@ -91,7 +91,7 @@ def _run_trip_demo(
     )
     manifest = ScheduleManifest(
         region=region.name,
-        seed=42,
+        seed=83,
         days=1,
         start_time=dt,
         dt_s=0.2,
@@ -190,7 +190,7 @@ def _run_roadtrip_demo(
         snap_stops=snap_stops,
         use_overpass=False,
         dt_s=dt_s,
-        seed=42,
+        seed=83,
         cache_dir=cache_dir,
     )
     stop_tokens = [
@@ -404,7 +404,7 @@ def main() -> None:
         weather="climatology",
         weather_condition="auto",
         dt_s=0.35,
-        seed=42,
+        seed=83,
         cache_dir=cache_dir,
     )
     sample_fleet_payload = serialize_fleet_for_ui(

@@ -62,8 +62,14 @@ def export_cycle_npz(
         payload["battery_temp_c"] = cycle.battery_temp_c.astype(np.float64)
     if cycle.headwind_mps is not None:
         payload["headwind_mps"] = cycle.headwind_mps.astype(np.float64)
+    if cycle.crosswind_mps is not None:
+        payload["crosswind_mps"] = cycle.crosswind_mps.astype(np.float64)
     if cycle.est_range_mi is not None:
         payload["est_range_mi"] = cycle.est_range_mi.astype(np.float64)
+    if cycle.ev_range_rem_mi is not None:
+        payload["ev_range_rem_mi"] = cycle.ev_range_rem_mi.astype(np.float64)
+    if cycle.fuel_range_rem_mi is not None:
+        payload["fuel_range_rem_mi"] = cycle.fuel_range_rem_mi.astype(np.float64)
     if cycle.energy_pct is not None:
         payload["energy_pct"] = cycle.energy_pct.astype(np.float64)
     if cycle.lat is not None and cycle.lon is not None:
@@ -158,8 +164,14 @@ def export_cycle_mat(
         mat_payload["cyc_battery_temp_c"] = cycle.battery_temp_c.reshape(-1, 1).astype(np.float64)
     if cycle.headwind_mps is not None:
         mat_payload["cyc_headwind_mps"] = cycle.headwind_mps.reshape(-1, 1).astype(np.float64)
+    if cycle.crosswind_mps is not None:
+        mat_payload["cyc_crosswind_mps"] = cycle.crosswind_mps.reshape(-1, 1).astype(np.float64)
     if cycle.est_range_mi is not None:
         mat_payload["cyc_est_range_mi"] = cycle.est_range_mi.reshape(-1, 1).astype(np.float64)
+    if cycle.ev_range_rem_mi is not None:
+        mat_payload["cyc_ev_range_rem_mi"] = cycle.ev_range_rem_mi.reshape(-1, 1).astype(np.float64)
+    if cycle.fuel_range_rem_mi is not None:
+        mat_payload["cyc_fuel_range_rem_mi"] = cycle.fuel_range_rem_mi.reshape(-1, 1).astype(np.float64)
     if cycle.energy_pct is not None:
         mat_payload["cyc_energy_pct"] = cycle.energy_pct.reshape(-1, 1).astype(np.float64)
     savemat(out_path, mat_payload, do_compression=True)
@@ -485,8 +497,14 @@ def export_cycle_npz_bytes(
         payload["battery_temp_c"] = cycle.battery_temp_c.astype(np.float64)
     if cycle.headwind_mps is not None:
         payload["headwind_mps"] = cycle.headwind_mps.astype(np.float64)
+    if cycle.crosswind_mps is not None:
+        payload["crosswind_mps"] = cycle.crosswind_mps.astype(np.float64)
     if cycle.est_range_mi is not None:
         payload["est_range_mi"] = cycle.est_range_mi.astype(np.float64)
+    if cycle.ev_range_rem_mi is not None:
+        payload["ev_range_rem_mi"] = cycle.ev_range_rem_mi.astype(np.float64)
+    if cycle.fuel_range_rem_mi is not None:
+        payload["fuel_range_rem_mi"] = cycle.fuel_range_rem_mi.astype(np.float64)
     if cycle.energy_pct is not None:
         payload["energy_pct"] = cycle.energy_pct.astype(np.float64)
     if cycle.lat is not None and cycle.lon is not None:
@@ -545,8 +563,14 @@ def export_cycle_mat_bytes(
         mat_payload["cyc_battery_temp_c"] = cycle.battery_temp_c.reshape(-1, 1).astype(np.float64)
     if cycle.headwind_mps is not None:
         mat_payload["cyc_headwind_mps"] = cycle.headwind_mps.reshape(-1, 1).astype(np.float64)
+    if cycle.crosswind_mps is not None:
+        mat_payload["cyc_crosswind_mps"] = cycle.crosswind_mps.reshape(-1, 1).astype(np.float64)
     if cycle.est_range_mi is not None:
         mat_payload["cyc_est_range_mi"] = cycle.est_range_mi.reshape(-1, 1).astype(np.float64)
+    if cycle.ev_range_rem_mi is not None:
+        mat_payload["cyc_ev_range_rem_mi"] = cycle.ev_range_rem_mi.reshape(-1, 1).astype(np.float64)
+    if cycle.fuel_range_rem_mi is not None:
+        mat_payload["cyc_fuel_range_rem_mi"] = cycle.fuel_range_rem_mi.reshape(-1, 1).astype(np.float64)
     if cycle.energy_pct is not None:
         mat_payload["cyc_energy_pct"] = cycle.energy_pct.reshape(-1, 1).astype(np.float64)
     buf = io.BytesIO()
