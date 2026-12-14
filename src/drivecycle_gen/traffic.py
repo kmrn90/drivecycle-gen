@@ -52,14 +52,26 @@ def _direction_weight(travel_bearing_deg: float, peak_bearing_deg: float | None)
     return 0.55 + 0.45 * align
 
 
+_MOTORWAY_CONG_CLASSES = {"motorway", "motorway_link"}
+_ARTERIAL_CONG_CLASSES = {"trunk", "trunk_link", "primary", "primary_link"}
+_COLLECTOR_CONG_CLASSES = {"secondary", "secondary_link", "tertiary", "tertiary_link"}
+
+
 def time_of_day_weights(dt: datetime, traffic: TrafficProfile | None = None) -> tuple[float, float, float]:
     """Return continuous (am_peak, pm_peak, midday) congestion weights in [0, 1].
+
+    Calibrated to empirical U.S. weekday/weekend probe-speed profiles:
+    - Mon: 0.96x AM, 0.97x PM
+    - Tue-Thu: full commuter baseline (Thu PM slightly elevated)
+    - Fri: lighter AM (0.84x), earlier & broader PM peak (~16:15), heavier midday
+    - Sat: strong midday retail/errand peak (~13:45), quiet early morning
+    - Sun: quiet morning, moderate afternoon return wave (~14:30)
 
     If `traffic` is explicitly forced (e.g. --traffic rush_hour or free_flow),
     the weights reflect that regime while keeping AM/PM directional orientation from `dt`.
     """
     hour = dt.hour + dt.minute / 60.0
-    is_weekday = dt.weekday() < 5
+    wd = dt.weekday()  # 0=Mon .. 4=Fri, 5=Sat, 6=Sun
 
     if traffic is not None:
         if traffic.name == "free_flow":
@@ -71,15 +83,55 @@ def time_of_day_weights(dt: datetime, traffic: TrafficProfile | None = None) -> 
                 return 0.95, 0.0, 0.35
             return 0.0, 0.98, 0.35
 
-    if is_weekday:
-        am = math.exp(-0.5 * ((hour - 8.0) / 0.95) ** 2)
-        pm = math.exp(-0.5 * ((hour - 17.25) / 1.10) ** 2)
-        midday = 0.55 * math.exp(-0.5 * ((hour - 13.0) / 3.0) ** 2)
+    if wd < 5:
+        if wd == 0:  # Monday
+            am = 0.96 * math.exp(-0.5 * ((hour - 8.0) / 0.95) ** 2)
+            pm = 0.97 * math.exp(-0.5 * ((hour - 17.25) / 1.10) ** 2)
+            midday = 0.52 * math.exp(-0.5 * ((hour - 13.0) / 3.0) ** 2)
+        elif wd == 4:  # Friday: lighter AM, earlier & wider PM rush, heavier midday
+            am = 0.84 * math.exp(-0.5 * ((hour - 8.05) / 0.95) ** 2)
+            pm = min(1.0, 1.05 * math.exp(-0.5 * ((hour - 16.25) / 1.45) ** 2))
+            midday = 0.68 * math.exp(-0.5 * ((hour - 13.0) / 3.1) ** 2)
+        else:  # Tue / Wed / Thu
+            pm_scale = 1.03 if wd == 3 else 1.00
+            am = math.exp(-0.5 * ((hour - 8.0) / 0.95) ** 2)
+            pm = min(1.0, pm_scale * math.exp(-0.5 * ((hour - 17.25) / 1.12) ** 2))
+            midday = 0.56 * math.exp(-0.5 * ((hour - 13.0) / 3.0) ** 2)
         return am, pm, midday
 
-    # Weekend: midday retail/recreation bump, minimal AM/PM commuter peak
-    weekend_mid = 0.55 * math.exp(-0.5 * ((hour - 14.0) / 3.0) ** 2)
-    return 0.0, 0.0, weekend_mid
+    if wd == 5:  # Saturday: strong midday retail/errand peak
+        sat_mid = 0.78 * math.exp(-0.5 * ((hour - 13.75) / 2.55) ** 2)
+        return 0.0, 0.0, sat_mid
+
+    # Sunday: quiet morning, moderate afternoon return peak
+    sun_mid = 0.52 * math.exp(-0.5 * ((hour - 14.5) / 2.75) ** 2)
+    return 0.0, 0.0, sun_mid
+
+
+def road_class_congestion_baseline(
+    highway_type: str,
+    am_w: float,
+    pm_w: float,
+    mid_w: float,
+    surge_w: float,
+    weather_boost: float,
+    is_weekend: bool,
+) -> float:
+    """Return ambient baseline congestion c0(road_class, time, day) before localized bottlenecks.
+
+    Differentiates urban arterials (high midday/Saturday retail & commute corridor friction),
+    suburban collectors, interstates (bottleneck-driven), and quiet residential streets.
+    """
+    peak_w = max(am_w, pm_w)
+    if highway_type in _MOTORWAY_CONG_CLASSES:
+        return 0.03 * mid_w + 0.09 * peak_w + 0.16 * surge_w + 0.55 * weather_boost
+    if highway_type in _ARTERIAL_CONG_CLASSES:
+        mid_coeff = 0.26 if is_weekend else 0.16
+        return mid_coeff * mid_w + 0.28 * peak_w + 0.08 * surge_w + 0.60 * weather_boost
+    if highway_type in _COLLECTOR_CONG_CLASSES:
+        mid_coeff = 0.15 if is_weekend else 0.09
+        return mid_coeff * mid_w + 0.17 * peak_w + 0.04 * surge_w + 0.48 * weather_boost
+    return 0.015 * mid_w + 0.03 * peak_w + 0.22 * weather_boost
 
 
 def seasonal_corridor_surge(
@@ -162,9 +214,17 @@ def compute_route_congestion(
         if k2 > k1:
             bearings[k] = _bearing_deg(float(lat_grid[k1]), float(lon_grid[k1]), float(lat_grid[k2]), float(lon_grid[k2]))
 
-    # Ambient corridor baseline (elevated under rain/snow/ice or seasonal ski/vacation surges)
-    base_level = 0.03 * mid_w + 0.09 * max(am_w, pm_w) + 0.14 * surge_w + 0.55 * weather_boost
-    cong = np.full(n, base_level * day_factor, dtype=float)
+    # Road-class-specific ambient baseline (urban arterials vs collectors vs interstates vs local)
+    is_weekend = dt.weekday() >= 5
+    hw_base_cache: dict[str, float] = {}
+    cong = np.empty(n, dtype=float)
+    for k in range(n):
+        hw_k = hw_grid[k]
+        b = hw_base_cache.get(hw_k)
+        if b is None:
+            b = road_class_congestion_baseline(hw_k, am_w, pm_w, mid_w, surge_w, weather_boost, is_weekend)
+            hw_base_cache[hw_k] = b
+        cong[k] = b * day_factor
 
     # Spatial bottleneck contributions (sample every 10th grid point = 50 m and interpolate for speed)
     sample_idx = np.arange(0, n, 10)

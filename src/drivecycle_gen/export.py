@@ -58,6 +58,8 @@ def export_cycle_npz(
         payload["wheel_power_kw"] = cycle.wheel_power_kw.astype(np.float64)
     if cycle.aux_power_kw is not None:
         payload["aux_power_kw"] = cycle.aux_power_kw.astype(np.float64)
+    if cycle.battery_temp_c is not None:
+        payload["battery_temp_c"] = cycle.battery_temp_c.astype(np.float64)
     if cycle.headwind_mps is not None:
         payload["headwind_mps"] = cycle.headwind_mps.astype(np.float64)
     if cycle.est_range_mi is not None:
@@ -152,6 +154,8 @@ def export_cycle_mat(
         mat_payload["cyc_wheel_power_kw"] = cycle.wheel_power_kw.reshape(-1, 1).astype(np.float64)
     if cycle.aux_power_kw is not None:
         mat_payload["cyc_aux_power_kw"] = cycle.aux_power_kw.reshape(-1, 1).astype(np.float64)
+    if cycle.battery_temp_c is not None:
+        mat_payload["cyc_battery_temp_c"] = cycle.battery_temp_c.reshape(-1, 1).astype(np.float64)
     if cycle.headwind_mps is not None:
         mat_payload["cyc_headwind_mps"] = cycle.headwind_mps.reshape(-1, 1).astype(np.float64)
     if cycle.est_range_mi is not None:
@@ -185,6 +189,7 @@ def stitch_continuous_cycle(
     ref_parts: list[np.ndarray] = []
     wp_parts: list[np.ndarray] = []
     aux_parts: list[np.ndarray] = []
+    batt_parts: list[np.ndarray] = []
     hw_parts: list[np.ndarray] = []
     rng_parts: list[np.ndarray] = []
     en_parts: list[np.ndarray] = []
@@ -193,6 +198,7 @@ def stitch_continuous_cycle(
     last_elev = 200.0
     last_range = 0.0
     last_energy_pct = 100.0
+    last_batt_temp = 20.0
 
     # Prime initial elevation / range from the first trip if a soak precedes it
     for ev in generated.manifest.events:
@@ -204,6 +210,10 @@ def stitch_continuous_cycle(
                 last_range = float(c0.est_range_mi[0])
             if c0.energy_pct is not None and len(c0.energy_pct):
                 last_energy_pct = float(c0.energy_pct[0])
+            if c0.battery_temp_c is not None and len(c0.battery_temp_c):
+                last_batt_temp = float(c0.battery_temp_c[0])
+            elif len(c0.ambient_temp_c):
+                last_batt_temp = float(c0.ambient_temp_c[0])
             break
 
     def _append_block(
@@ -218,6 +228,7 @@ def stitch_continuous_cycle(
         ref_b: np.ndarray,
         wp_b: np.ndarray,
         aux_b: np.ndarray,
+        batt_b: np.ndarray,
         hw_b: np.ndarray,
         rng_b: np.ndarray,
         en_b: np.ndarray,
@@ -239,6 +250,7 @@ def stitch_continuous_cycle(
         ref_parts.append(ref_b[mask])
         wp_parts.append(wp_b[mask])
         aux_parts.append(aux_b[mask])
+        batt_parts.append(batt_b[mask])
         hw_parts.append(hw_b[mask])
         rng_parts.append(rng_b[mask])
         en_parts.append(en_b[mask])
@@ -256,14 +268,16 @@ def stitch_continuous_cycle(
             ref_b = cyc.refueling if cyc.refueling is not None else np.zeros(n, dtype=float)
             wp_b = cyc.wheel_power_kw if cyc.wheel_power_kw is not None else np.zeros(n, dtype=float)
             aux_b = cyc.aux_power_kw if cyc.aux_power_kw is not None else np.zeros(n, dtype=float)
+            batt_b = cyc.battery_temp_c if cyc.battery_temp_c is not None else cyc.ambient_temp_c
             hw_b = cyc.headwind_mps if cyc.headwind_mps is not None else np.zeros(n, dtype=float)
             rng_b = cyc.est_range_mi if cyc.est_range_mi is not None else np.full(n, last_range, dtype=float)
             en_b = cyc.energy_pct if cyc.energy_pct is not None else np.full(n, last_energy_pct, dtype=float)
-            _append_block(t_b, cyc.vel_mps, cyc.accel_mps2, cyc.grade_pct, e_b, cyc.ambient_temp_c, plug_b, chg_b, ref_b, wp_b, aux_b, hw_b, rng_b, en_b)
+            _append_block(t_b, cyc.vel_mps, cyc.accel_mps2, cyc.grade_pct, e_b, cyc.ambient_temp_c, plug_b, chg_b, ref_b, wp_b, aux_b, batt_b, hw_b, rng_b, en_b)
             if n > 0:
                 last_elev = float(e_b[-1])
                 last_range = float(rng_b[-1])
                 last_energy_pct = float(en_b[-1])
+                last_batt_temp = float(batt_b[-1])
         elif isinstance(ev, SoakEventRecord):
             dur = max(1.0, float(ev.duration_s))
             step = max(1.0, float(soak_dt_s))
@@ -309,11 +323,16 @@ def stitch_continuous_cycle(
             en_b = start_en + ramp * (end_en - start_en)
             rng_b = start_rng + ramp * (end_rng - start_rng)
 
+            start_bt = float(gt.get("pack_temp_start_c", last_batt_temp))
+            end_bt = float(gt.get("pack_temp_end_c", ev.ambient_temp_end_c))
+            batt_b = start_bt + frac * (end_bt - start_bt)
+
             z = np.zeros(n, dtype=float)
-            _append_block(t_b, z, z, z, e_b, amb_b, plug_b, chg_b, ref_b, z, z, z, rng_b, en_b)
+            _append_block(t_b, z, z, z, e_b, amb_b, plug_b, chg_b, ref_b, z, z, batt_b, z, rng_b, en_b)
             last_elev = soak_elev
             last_energy_pct = end_en
             last_range = end_rng
+            last_batt_temp = end_bt
 
     if not t_parts:
         raise ValueError("Cannot stitch an empty schedule with zero events")
@@ -332,6 +351,7 @@ def stitch_continuous_cycle(
         refueling=np.concatenate(ref_parts),
         wheel_power_kw=np.concatenate(wp_parts),
         aux_power_kw=np.concatenate(aux_parts),
+        battery_temp_c=np.concatenate(batt_parts),
         headwind_mps=np.concatenate(hw_parts),
         est_range_mi=np.concatenate(rng_parts),
         energy_pct=np.concatenate(en_parts),
@@ -398,6 +418,7 @@ def export_cycle_csv_bytes(cycle: DriveCycle) -> bytes:
     hw = cycle.headwind_mps if cycle.headwind_mps is not None else np.zeros(n, dtype=np.float64)
     wp = cycle.wheel_power_kw if cycle.wheel_power_kw is not None else np.zeros(n, dtype=np.float64)
     aux = cycle.aux_power_kw if cycle.aux_power_kw is not None else np.zeros(n, dtype=np.float64)
+    batt = cycle.battery_temp_c if cycle.battery_temp_c is not None else cycle.ambient_temp_c
     plug = cycle.plugged_in if cycle.plugged_in is not None else np.zeros(n, dtype=np.float64)
     chg = cycle.charger_kw if cycle.charger_kw is not None else np.zeros(n, dtype=np.float64)
     ref = cycle.refueling if cycle.refueling is not None else np.zeros(n, dtype=np.float64)
@@ -406,13 +427,13 @@ def export_cycle_csv_bytes(cycle: DriveCycle) -> bytes:
 
     sio = io.StringIO()
     sio.write(
-        "time_s,vel_mps,accel_mps2,grade_pct,elevation_m,ambient_temp_c,"
+        "time_s,vel_mps,accel_mps2,grade_pct,elevation_m,ambient_temp_c,battery_temp_c,"
         "headwind_mps,wheel_power_kw,aux_power_kw,plugged_in,charger_kw,"
         "refueling,est_range_mi,energy_pct\n"
     )
     rows = [
         f"{cycle.time_s[i]:.2f},{cycle.vel_mps[i]:.4f},{cycle.accel_mps2[i]:.4f},"
-        f"{cycle.grade_pct[i]:.3f},{elev[i]:.2f},{cycle.ambient_temp_c[i]:.2f},"
+        f"{cycle.grade_pct[i]:.3f},{elev[i]:.2f},{cycle.ambient_temp_c[i]:.2f},{batt[i]:.2f},"
         f"{hw[i]:.3f},{wp[i]:.3f},{aux[i]:.3f},{int(round(plug[i]))},{chg[i]:.2f},"
         f"{int(round(ref[i]))},{rng[i]:.2f},{en[i]:.2f}\n"
         for i in range(n)
@@ -460,6 +481,8 @@ def export_cycle_npz_bytes(
         payload["wheel_power_kw"] = cycle.wheel_power_kw.astype(np.float64)
     if cycle.aux_power_kw is not None:
         payload["aux_power_kw"] = cycle.aux_power_kw.astype(np.float64)
+    if cycle.battery_temp_c is not None:
+        payload["battery_temp_c"] = cycle.battery_temp_c.astype(np.float64)
     if cycle.headwind_mps is not None:
         payload["headwind_mps"] = cycle.headwind_mps.astype(np.float64)
     if cycle.est_range_mi is not None:
@@ -518,6 +541,8 @@ def export_cycle_mat_bytes(
         mat_payload["cyc_wheel_power_kw"] = cycle.wheel_power_kw.reshape(-1, 1).astype(np.float64)
     if cycle.aux_power_kw is not None:
         mat_payload["cyc_aux_power_kw"] = cycle.aux_power_kw.reshape(-1, 1).astype(np.float64)
+    if cycle.battery_temp_c is not None:
+        mat_payload["cyc_battery_temp_c"] = cycle.battery_temp_c.reshape(-1, 1).astype(np.float64)
     if cycle.headwind_mps is not None:
         mat_payload["cyc_headwind_mps"] = cycle.headwind_mps.reshape(-1, 1).astype(np.float64)
     if cycle.est_range_mi is not None:

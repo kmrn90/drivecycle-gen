@@ -99,6 +99,7 @@ def serialize_schedule_for_ui(
     sl_all: list[float] = []
     wp_all: list[float] = []
     aux_all: list[float] = []
+    batt_all: list[float] = []
     hw_all: list[float] = []
     rng_all: list[float] = []
     ev_rng_all: list[float] = []
@@ -188,6 +189,7 @@ def serialize_schedule_for_ui(
             sl_all.append(round(float(cyc.speed_limit_mps[k] * 3.6), 1) if cyc.speed_limit_mps is not None else 90.0)
             wp_all.append(round(float(cyc.wheel_power_kw[k]), 1) if cyc.wheel_power_kw is not None else 0.0)
             aux_all.append(round(float(cyc.aux_power_kw[k]), 2) if cyc.aux_power_kw is not None else 0.0)
+            batt_all.append(round(float(cyc.battery_temp_c[k]), 1) if cyc.battery_temp_c is not None else round(float(cyc.ambient_temp_c[k]), 1))
             hw_all.append(round(float(cyc.headwind_mps[k]), 2) if cyc.headwind_mps is not None else 0.0)
             tot_r = round(float(cyc.est_range_mi[k]), 1) if cyc.est_range_mi is not None else 0.0
             rng_all.append(tot_r)
@@ -259,12 +261,13 @@ def serialize_schedule_for_ui(
                     end_ev_r = round(float(next_cyc.ev_range_rem_mi[0]), 1) if next_cyc.ev_range_rem_mi is not None else ev_rng_all[-1]
                     end_fl_r = round(float(next_cyc.fuel_range_rem_mi[0]), 1) if next_cyc.fuel_range_rem_mi is not None else fl_rng_all[-1]
                     end_en = round(float(next_cyc.energy_pct[0]), 1) if next_cyc.energy_pct is not None else en_pct_all[-1]
+                    end_bt = round(float(next_cyc.battery_temp_c[0]), 1) if next_cyc.battery_temp_c is not None else batt_all[-1]
                     is_plug = 1 if sk.plugged_in else 0
                     c_kw = round(float(sk.charger_kw), 1) if sk.plugged_in else 0.0
                     is_ref = 1 if sk.refueled else 0
-                    for t_pt, r_pt, ev_pt, fl_pt, en_pt in (
-                        (cum_time_s, rng_all[-1], ev_rng_all[-1], fl_rng_all[-1], en_pct_all[-1]),
-                        (cum_time_s + sk.duration_s, end_rng, end_ev_r, end_fl_r, end_en),
+                    for t_pt, r_pt, ev_pt, fl_pt, en_pt, bt_pt in (
+                        (cum_time_s, rng_all[-1], ev_rng_all[-1], fl_rng_all[-1], en_pct_all[-1], batt_all[-1]),
+                        (cum_time_s + sk.duration_s, end_rng, end_ev_r, end_fl_r, end_en, end_bt),
                     ):
                         dist_all.append(round(cum_dist_km, 2))
                         time_all.append(round(t_pt, 1))
@@ -277,6 +280,7 @@ def serialize_schedule_for_ui(
                         sl_all.append(0.0)
                         wp_all.append(0.0)
                         aux_all.append(0.0)
+                        batt_all.append(bt_pt)
                         hw_all.append(0.0)
                         rng_all.append(r_pt)
                         ev_rng_all.append(ev_pt)
@@ -326,6 +330,11 @@ def serialize_schedule_for_ui(
         "trailer_type": str(first_cyc.metadata.get("trailer_type", "auto")) if first_cyc else "auto",
         "road_load_mult_70mph": round(float(first_cyc.metadata.get("road_load_mult_70mph", 1.0)), 2) if first_cyc else 1.0,
         "mean_headwind_mps": round(float(np.mean([sched.cycles[t.trip_id].metadata.get("mean_headwind_mps", 0.0) for t in trips])), 2) if trips else 0.0,
+        "pack_temp_start_c": round(float(first_cyc.metadata.get("pack_temp_start_c", temp_all[0] if temp_all else 20.0)), 1) if first_cyc else 20.0,
+        "pack_temp_end_c": round(float(last_cyc.metadata.get("pack_temp_end_c", temp_all[-1] if temp_all else 20.0)), 1) if last_cyc else 20.0,
+        "cold_regen_derated_s": round(sum(float(sched.cycles[t.trip_id].metadata.get("cold_regen_derated_s", 0.0)) for t in trips), 1),
+        "curve_limited_pct": round(float(np.mean([sched.cycles[t.trip_id].metadata.get("curve_limited_pct", 0.0) for t in trips])), 2) if trips else 0.0,
+        "min_curve_radius_m": round(min((float(sched.cycles[t.trip_id].metadata.get("min_curve_radius_m", 9999.0)) for t in trips), default=9999.0), 1),
         "trip_ev_kwh": total_ev_kwh,
         "trip_fuel_gal": total_fuel_gal,
         "trip_regen_kwh": total_regen_kwh,
@@ -365,6 +374,7 @@ def serialize_schedule_for_ui(
             "speed_limit_kph": sl_all,
             "wheel_power_kw": wp_all,
             "aux_power_kw": aux_all,
+            "battery_temp_c": batt_all,
             "headwind_mps": hw_all,
             "est_range_mi": rng_all,
             "ev_range_mi": ev_rng_all,

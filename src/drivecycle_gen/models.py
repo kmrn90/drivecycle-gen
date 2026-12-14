@@ -108,6 +108,8 @@ class RouteSegment(BaseModel):
     routing_signal_penalty_s: float = 0.0
     routing_turn_penalty_s: float = 0.0
     road_name: str = ""
+    is_bridge: bool = False
+    is_tunnel: bool = False
     start_lat: float = 0.0
     start_lon: float = 0.0
     end_lat: float = 0.0
@@ -280,6 +282,7 @@ class DriveCycle:
     refueling: np.ndarray | None = None
     wheel_power_kw: np.ndarray | None = None
     aux_power_kw: np.ndarray | None = None
+    battery_temp_c: np.ndarray | None = None
     headwind_mps: np.ndarray | None = None
     crosswind_mps: np.ndarray | None = None
     est_range_mi: np.ndarray | None = None
@@ -318,6 +321,7 @@ class DriveCycle:
         ref_new = np.round(np.interp(t_new, self.time_s, self.refueling)) if self.refueling is not None else None
         wp_new = np.interp(t_new, self.time_s, self.wheel_power_kw) if self.wheel_power_kw is not None else None
         aux_new = np.interp(t_new, self.time_s, self.aux_power_kw) if self.aux_power_kw is not None else None
+        batt_new = np.interp(t_new, self.time_s, self.battery_temp_c) if self.battery_temp_c is not None else None
         hw_new = np.interp(t_new, self.time_s, self.headwind_mps) if self.headwind_mps is not None else None
         cw_new = np.interp(t_new, self.time_s, self.crosswind_mps) if self.crosswind_mps is not None else None
         rng_new = np.interp(t_new, self.time_s, self.est_range_mi) if self.est_range_mi is not None else None
@@ -344,6 +348,7 @@ class DriveCycle:
             refueling=ref_new,
             wheel_power_kw=wp_new,
             aux_power_kw=aux_new,
+            battery_temp_c=batt_new,
             headwind_mps=hw_new,
             crosswind_mps=cw_new,
             est_range_mi=rng_new,

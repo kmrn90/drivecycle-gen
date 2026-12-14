@@ -6051,12 +6051,19 @@ function drawEnergyProfile() {
     const auxArr = getAuxArrayForPayload(currentPayload);
     const baseAuxArr = baseRun ? getAuxArrayForPayload(baseRun) : null;
     const temps = p.temp_c || new Array(n).fill(20);
+    const showPackT = (vtype === 'bev' || vtype === 'phev' || vtype === 'hybrid') && p.battery_temp_c && p.battery_temp_c.length === n;
+    const packTemps = showPackT ? p.battery_temp_c : null;
     let maxA = 2.0, minT = Infinity, maxT = -Infinity;
     for (let i = 0; i < n; i++) {
       if (auxArr[i] > maxA) maxA = auxArr[i];
       const td = isImp() ? (temps[i] * 9 / 5 + 32) : temps[i];
       if (td < minT) minT = td;
       if (td > maxT) maxT = td;
+      if (packTemps) {
+        const pd = isImp() ? (packTemps[i] * 9 / 5 + 32) : packTemps[i];
+        if (pd < minT) minT = pd;
+        if (pd > maxT) maxT = pd;
+      }
     }
     if (baseAuxArr) {
       for (let i = 0; i < baseAuxArr.length; i++) {
@@ -6110,6 +6117,18 @@ function drawEnergyProfile() {
     }
     ctx.stroke(); ctx.restore();
 
+    const packCol = cssVar('--ev-stroke');
+    if (packTemps) {
+      ctx.save(); ctx.setLineDash([2, 2]); ctx.strokeStyle = packCol; ctx.lineWidth = 1.55;
+      ctx.beginPath();
+      for (let i = 0; i < n; i++) {
+        const pd = isImp() ? (packTemps[i] * 9 / 5 + 32) : packTemps[i];
+        const x = xOf(xs[i]), y = yTmp(pd);
+        if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
+      }
+      ctx.stroke(); ctx.restore();
+    }
+
     if (showCursor) {
       ctx.strokeStyle = fg; ctx.lineWidth = 1.15;
       ctx.beginPath(); ctx.moveTo(cx, padT); ctx.lineTo(cx, padT + plotH); ctx.stroke();
@@ -6122,14 +6141,18 @@ function drawEnergyProfile() {
           cursorItems.push({ y: yAux(bAux), text: `Base ${bAux.toFixed(2)} kW`, color: CMP_COLOR });
         }
       }
-      cursorItems.push({ y: yTmp(tdCur), text: `${tdCur.toFixed(1)}${tUnit}`, color: tmpCol });
+      if (packTemps) {
+        const pdCur = isImp() ? (packTemps[curIdx] * 9 / 5 + 32) : packTemps[curIdx];
+        cursorItems.push({ y: yTmp(pdCur), text: `Pack ${pdCur.toFixed(1)}${tUnit}`, color: packCol });
+      }
+      cursorItems.push({ y: yTmp(tdCur), text: `Amb ${tdCur.toFixed(1)}${tUnit}`, color: tmpCol });
     }
     drawDragSelection(ctx, canvas, padL, plotW, padT, plotH);
     ctx.restore();
 
     ctx.font = '600 11.5px system-ui, sans-serif';
     ctx.textAlign = 'left'; ctx.fillStyle = auxCol; ctx.fillText(`Aux / HVAC Power (kW) · ${vtype.toUpperCase()}${baseRun ? '  ·  - - Base' : ''}`, padL + 4, 15);
-    ctx.textAlign = 'right'; ctx.fillStyle = tmpCol; ctx.fillText(`- - Ambient Temp (${tUnit})`, w - padR - 4, 15);
+    ctx.textAlign = 'right'; ctx.fillStyle = tmpCol; ctx.fillText(`${packTemps ? '· · Pack Temp  ·  ' : ''}- - Ambient (${tUnit})`, w - padR - 4, 15);
   } else {
     const evR = p.ev_range_mi || [];
     const flR = p.fuel_range_mi || [];
@@ -6449,10 +6472,11 @@ function csvEscapeCell(val) {
 
 function buildSingleCycleCsv(payload) {
   const p = payload.prof;
-  const rows = ['time_s,dist_km,speed_kph,elev_m,grade_pct,ambient_temp_c,headwind_mps,wheel_power_kw,aux_power_kw,ev_range_mi,fuel_range_mi,energy_pct,plugged_in,charger_kw,lat,lon'];
+  const rows = ['time_s,dist_km,speed_kph,elev_m,grade_pct,ambient_temp_c,battery_temp_c,headwind_mps,wheel_power_kw,aux_power_kw,ev_range_mi,fuel_range_mi,energy_pct,plugged_in,charger_kw,lat,lon'];
   for (let i = 0; i < p.dist_km.length; i++) {
     rows.push([
       p.time_s[i], p.dist_km[i], p.speed_kph[i], p.elev_m[i], p.grade_pct[i], p.temp_c[i],
+      (p.battery_temp_c && p.battery_temp_c[i]) ?? p.temp_c[i],
       (p.headwind_mps && p.headwind_mps[i]) ?? 0,
       (p.wheel_power_kw && p.wheel_power_kw[i]) ?? 0,
       (p.aux_power_kw && p.aux_power_kw[i]) ?? 0,

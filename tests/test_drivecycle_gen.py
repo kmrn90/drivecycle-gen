@@ -2076,3 +2076,207 @@ def test_fleet_zip_batch_export_csv_mat_npz() -> None:
 
             mat_data = loadmat(io.BytesIO(zf.read(f"drivers/{did}/full_cycle.mat")))
             assert "cyc_time" in mat_data and "cyc_headwind_mps" in mat_data
+
+
+def test_cold_battery_regen_derating_and_thermal_soak() -> None:
+    """Verify cold-pack regen power derating, plugged-in thermal preconditioning, and in-drive pack warming."""
+    from drivecycle_gen.models import DriveCycle
+    from drivecycle_gen.vehicle import (
+        build_vehicle_spec,
+        cold_regen_power_scale,
+        estimate_cycle_energy,
+        soak_battery_pack_temp_c,
+    )
+
+    assert cold_regen_power_scale(20.0) == 1.0
+    assert 0.30 <= cold_regen_power_scale(0.0) <= 0.40
+    assert 0.08 <= cold_regen_power_scale(-10.0) <= 0.12
+    assert cold_regen_power_scale(-20.0) <= 0.05
+
+    # Unplugged overnight cold soak cools toward -15 C; plugged-in L2 keeps pack warm (> 8 C)
+    t_unplugged = soak_battery_pack_temp_c(15.0, -15.0, soak_min=600.0, vehicle_type="bev", plugged_in=False)
+    t_plugged = soak_battery_pack_temp_c(15.0, -15.0, soak_min=600.0, vehicle_type="bev", plugged_in=True, charger_kw=7.2)
+    assert t_unplugged < -5.0
+    assert t_plugged > 8.0
+
+    # Steep descent at 60% SOC: cold-soaked BEV captures far less regen than preconditioned or warm BEV
+    bev = build_vehicle_spec("midsize_suv", "bev")
+    n = 301
+    t = np.linspace(0.0, 300.0, n)
+
+    def _descent(amb_c: float, prior_plugged: bool = False) -> dict[str, object]:
+        cyc = DriveCycle(
+            trip_id="cold_desc",
+            time_s=t,
+            vel_mps=np.full(n, 28.0),
+            accel_mps2=np.zeros(n),
+            grade_pct=np.full(n, -7.0),
+            ambient_temp_c=np.full(n, amb_c),
+            dt_s=1.0,
+            elevation_m=np.linspace(3200.0, 2600.0, n),
+        )
+        return estimate_cycle_energy(cyc, bev, init_ev_frac=0.60, prior_plugged_in=prior_plugged)
+
+    r_warm = _descent(20.0, prior_plugged=False)
+    r_pre = _descent(-15.0, prior_plugged=True)
+    r_cold = _descent(-15.0, prior_plugged=False)
+
+    assert float(r_cold["trip_regen_kwh"]) < float(r_pre["trip_regen_kwh"]) < float(r_warm["trip_regen_kwh"])
+    assert float(r_cold["cold_regen_derated_s"]) > 150.0
+    assert float(r_warm["cold_regen_derated_s"]) == 0.0
+
+    # Cold-soaked winter highway drive warms the pack over time via ohmic + heater thermal input
+    winter_drive = DriveCycle(
+        trip_id="winter_drive",
+        time_s=np.linspace(0.0, 1200.0, 1201),
+        vel_mps=np.full(1201, 29.0),
+        accel_mps2=np.zeros(1201),
+        grade_pct=np.zeros(1201),
+        ambient_temp_c=np.full(1201, -12.0),
+        dt_s=1.0,
+        elevation_m=np.full(1201, 250.0),
+    )
+    r_drv = estimate_cycle_energy(winter_drive, bev, init_ev_frac=0.80, init_pack_temp_c=-12.0)
+    assert float(r_drv["pack_temp_end_c"]) > float(r_drv["pack_temp_start_c"]) + 3.0
+
+
+def test_curvature_lateral_accel_speed_physics() -> None:
+    """Verify polyline curvature caps speed by sqrt(a_lat * R), scaling down in snow and towing."""
+    import math
+
+    # Build a ~600 m highway segment with a smooth 90-deg circular arc of radius R = 70 m in the middle
+    r_arc = 70.0
+    lat0, lon0 = 39.74, -105.00
+    cos_lat = math.cos(math.radians(lat0))
+    pts_xy: list[tuple[float, float]] = []
+    # 250 m straight east
+    for x in np.linspace(0.0, 250.0, 26):
+        pts_xy.append((float(x), 0.0))
+    # 90-deg curve turning north (center at (250, 70))
+    for ang in np.linspace(-math.pi / 2.0, 0.0, 24)[1:]:
+        pts_xy.append((250.0 + r_arc * math.cos(ang), r_arc + r_arc * math.sin(ang)))
+    # 250 m straight north
+    for y in np.linspace(r_arc, r_arc + 250.0, 26)[1:]:
+        pts_xy.append((250.0 + r_arc, float(y)))
+
+    geom_curve = [(lat0 + y / 111_132.9, lon0 + x / (111_320.0 * cos_lat)) for x, y in pts_xy]
+    arc_len = 250.0 + (0.5 * math.pi * r_arc) + 250.0
+
+    route_curve = Route(
+        origin_id="a",
+        destination_id="b",
+        region="test",
+        provider="synthetic",
+        total_distance_m=arc_len,
+        estimated_duration_s=arc_len / 31.0,
+        segments=[
+            RouteSegment(
+                length_m=arc_len,
+                speed_limit_mps=31.3,  # 70 mph
+                highway_type="motorway_link",
+                start_lat=geom_curve[0][0],
+                start_lon=geom_curve[0][1],
+                end_lat=geom_curve[-1][0],
+                end_lon=geom_curve[-1][1],
+                geometry=geom_curve,
+            )
+        ],
+    )
+    geom_straight = [
+        (lat0, lon0),
+        (lat0, lon0 + arc_len / (111_320.0 * cos_lat)),
+    ]
+    route_straight = Route(
+        origin_id="a",
+        destination_id="b",
+        region="test",
+        provider="synthetic",
+        total_distance_m=arc_len,
+        estimated_duration_s=arc_len / 31.0,
+        segments=[
+            RouteSegment(
+                length_m=arc_len,
+                speed_limit_mps=31.3,
+                highway_type="motorway_link",
+                start_lat=geom_straight[0][0],
+                start_lon=geom_straight[0][1],
+                end_lat=geom_straight[-1][0],
+                end_lon=geom_straight[-1][1],
+                geometry=geom_straight,
+            )
+        ],
+    )
+
+    t0 = datetime(2026, 7, 15, 10, 0)
+    c_str = synthesize_drive_cycle(route_straight, "str", t0, style="moderate", traffic="free_flow", dt_out_s=0.2, rng=np.random.default_rng(11))
+    c_dry = synthesize_drive_cycle(route_curve, "dry", t0, style="moderate", traffic="free_flow", dt_out_s=0.2, rng=np.random.default_rng(11))
+    c_tow = synthesize_drive_cycle(route_curve, "tow", t0, style="moderate", traffic="free_flow", grade_load_factor=2.2, dt_out_s=0.2, rng=np.random.default_rng(11))
+    c_snw = synthesize_drive_cycle(route_curve, "snw", t0, style="moderate", traffic="free_flow", weather_condition="snow", dt_out_s=0.2, rng=np.random.default_rng(11))
+
+    assert c_dry.validate() == [] and c_tow.validate() == [] and c_snw.validate() == []
+    assert 55.0 <= float(c_dry.metadata["min_curve_radius_m"]) <= 85.0
+    assert float(c_dry.metadata["curve_limited_pct"]) > 10.0
+    assert float(c_str.metadata["curve_limited_pct"]) == 0.0
+
+    # Measure mid-route speed right through the curve apex (s between 240 m and 360 m)
+    def _apex_min_speed(cyc: object) -> float:
+        s_m = np.cumsum(cyc.vel_mps * cyc.dt_s)  # type: ignore[attr-defined]
+        mask = (s_m >= 230.0) & (s_m <= 370.0)
+        return float(np.min(cyc.vel_mps[mask]))  # type: ignore[attr-defined]
+
+    v_str = _apex_min_speed(c_str)
+    v_dry = _apex_min_speed(c_dry)
+    v_tow = _apex_min_speed(c_tow)
+    v_snw = _apex_min_speed(c_snw)
+    assert v_snw < v_tow < v_dry < v_str - 5.0
+
+
+def test_bridge_overpass_and_tunnel_dem_filtering() -> None:
+    """Verify short bridges/overpasses (>=25 m) and untagged motorway V-dips/tunnel humps are bridged cleanly."""
+    # 1. Tagged 60 m highway overpass with a -12 m river/underpass DEM dip beneath
+    lens = np.full(10, 60.0)
+    raw_elev = np.array([200.0, 200.2, 200.4, 200.6, 188.5, 201.0, 201.2, 201.4, 201.6, 201.8, 202.0])
+    flags = [False, False, False, True, True, False, False, False, False, False]
+    sm_e, gr = compute_smoothed_grades(lens, raw_elev, structure_flags=flags, highway_types=["motorway"] * 10)
+    assert float(np.max(np.abs(gr))) < 1.5
+    assert abs(float(sm_e[4]) - 200.8) < 1.5
+
+    # 2. Untagged motorway bridge V-dip (-14 m dip across 240 m) with structure_flags=None
+    lens2 = np.full(12, 80.0)
+    raw_dip = np.array([250.0, 250.0, 250.0, 250.0, 238.0, 236.0, 250.0, 250.0, 250.0, 250.0, 250.0, 250.0, 250.0])
+    sm_dip, gr_dip = compute_smoothed_grades(lens2, raw_dip, structure_flags=None, highway_types=["motorway"] * 12)
+    assert float(np.max(np.abs(gr_dip))) < 1.5
+    assert float(np.min(sm_dip)) > 248.0
+
+    # 3. Untagged short tunnel ridge hump (+16 m spike across 240 m)
+    raw_hump = np.array([300.0, 300.0, 300.0, 300.0, 314.0, 316.0, 300.0, 300.0, 300.0, 300.0, 300.0, 300.0, 300.0])
+    sm_hump, gr_hump = compute_smoothed_grades(lens2, raw_hump, structure_flags=None, highway_types=["motorway"] * 12)
+    assert float(np.max(np.abs(gr_hump))) < 1.5
+    assert float(np.max(sm_hump)) < 302.0
+
+
+def test_day_of_week_and_road_class_traffic_calibration() -> None:
+    """Verify Fri vs Tue profiles, Sat vs Sun midday retail peaks, and road-class congestion hierarchy."""
+    # Tue Apr 7 vs Fri Apr 10 vs Sat Apr 11 vs Sun Apr 12, 2026
+    tue_am = time_of_day_weights(datetime(2026, 4, 7, 8, 0))
+    fri_am = time_of_day_weights(datetime(2026, 4, 10, 8, 0))
+    tue_pm_early = time_of_day_weights(datetime(2026, 4, 7, 16, 15))
+    fri_pm_early = time_of_day_weights(datetime(2026, 4, 10, 16, 15))
+    sat_mid = time_of_day_weights(datetime(2026, 4, 11, 13, 45))
+    sun_mid = time_of_day_weights(datetime(2026, 4, 12, 13, 45))
+
+    assert fri_am[0] < tue_am[0] - 0.10
+    assert fri_pm_early[1] > tue_pm_early[1] + 0.15
+    assert sat_mid[2] > sun_mid[2] + 0.15
+    assert sat_mid[0] == 0.0 and sun_mid[0] == 0.0
+
+    # Road-class hierarchy with zero bottlenecks: primary arterial > secondary collector > residential
+    n = 100
+    s_grid = np.linspace(0.0, 500.0, n)
+    lat = np.linspace(42.33, 42.335, n)
+    lon = np.full(n, -83.05)
+    dt_sat = datetime(2026, 4, 11, 13, 45)
+    c_prim = compute_route_congestion(s_grid, lat, lon, ["primary"] * n, dt_sat, [], rng=np.random.default_rng(5))
+    c_sec = compute_route_congestion(s_grid, lat, lon, ["secondary"] * n, dt_sat, [], rng=np.random.default_rng(5))
+    c_res = compute_route_congestion(s_grid, lat, lon, ["residential"] * n, dt_sat, [], rng=np.random.default_rng(5))
+    assert float(np.mean(c_prim)) > float(np.mean(c_sec)) > float(np.mean(c_res)) + 0.05

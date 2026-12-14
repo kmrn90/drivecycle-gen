@@ -168,7 +168,7 @@ def compute_smoothed_grades(
             elif hw in _MAJOR_HWY_CLASSES:
                 seg_caps[k] = min(max_grade_pct, 9.5)
 
-    # 1. Interpolate straight across tunnels and long bridges (bypassing overhead mountain DEM)
+    # 1. Interpolate straight across tagged tunnels, bridges, and overpasses (>= 25 m)
     if structure_flags is not None and len(structure_flags) == n_seg:
         i = 0
         while i < n_seg:
@@ -180,29 +180,76 @@ def compute_smoothed_grades(
                 j += 1
             # Contiguous structure spans segments [i..j-1], nodes [i..j]
             struct_len = float(cum_s[j] - cum_s[i])
-            if struct_len >= 120.0:
-                # Step back/forward outside major tunnel portals if DEM cliff bleed spikes > 8.5%
+            if struct_len >= 25.0:
+                # Step outside abutment/portal cliff bleed if DEM drops/spikes steeply right at endpoints
                 a_idx = i
                 b_idx = j
-                if struct_len >= 400.0:
-                    while a_idx > 0 and (cum_s[i] - cum_s[a_idx - 1]) <= 350.0:
-                        seg_g = abs(elev[a_idx] - elev[a_idx - 1]) / max(float(cum_s[a_idx] - cum_s[a_idx - 1]), 1.0)
-                        if seg_g > 0.085:
-                            a_idx -= 1
-                        else:
-                            break
-                    while b_idx < n_seg and (cum_s[b_idx + 1] - cum_s[j]) <= 350.0:
-                        seg_g = abs(elev[b_idx + 1] - elev[b_idx]) / max(float(cum_s[b_idx + 1] - cum_s[b_idx]), 1.0)
-                        if seg_g > 0.085:
-                            b_idx += 1
-                        else:
-                            break
+                max_step_m = 350.0 if struct_len >= 400.0 else 90.0
+                bleed_slope = 0.085 if struct_len >= 400.0 else 0.075
+                while a_idx > 0 and (cum_s[i] - cum_s[a_idx - 1]) <= max_step_m:
+                    seg_g = abs(elev[a_idx] - elev[a_idx - 1]) / max(float(cum_s[a_idx] - cum_s[a_idx - 1]), 1.0)
+                    if seg_g > bleed_slope:
+                        a_idx -= 1
+                    else:
+                        break
+                while b_idx < n_seg and (cum_s[b_idx + 1] - cum_s[j]) <= max_step_m:
+                    seg_g = abs(elev[b_idx + 1] - elev[b_idx]) / max(float(cum_s[b_idx + 1] - cum_s[b_idx]), 1.0)
+                    if seg_g > bleed_slope:
+                        b_idx += 1
+                    else:
+                        break
                 s_span = max(float(cum_s[b_idx] - cum_s[a_idx]), 1.0)
                 e_a, e_b = float(elev[a_idx]), float(elev[b_idx])
                 for k in range(a_idx + 1, b_idx):
                     frac = (float(cum_s[k]) - float(cum_s[a_idx])) / s_span
                     elev[k] = e_a + frac * (e_b - e_a)
             i = j
+
+    # 1b. Suppress untagged overpass/bridge DEM V-dips and short tunnel/cut DEM humps on major roads
+    # Public OSRM often omits `bridge=yes` on highway overpasses and river crossings; a localized
+    # steep dip-and-climb (or ridge spike-and-drop) within <= 650 m is bridged cleanly onto its chord.
+    if n_seg >= 3 and highway_types is not None and len(highway_types) == n_seg:
+        k_start = 0
+        while k_start < n_seg - 2:
+            hw0 = highway_types[k_start]
+            if hw0 not in _MOTORWAY_CLASSES and hw0 not in _MAJOR_HWY_CLASSES:
+                k_start += 1
+                continue
+            slope_thresh = 0.055 if hw0 in _MOTORWAY_CLASSES else 0.070
+            g0 = (elev[k_start + 1] - elev[k_start]) / max(float(segment_lengths_m[k_start]), 1.0)
+            if abs(g0) <= slope_thresh:
+                k_start += 1
+                continue
+            # Look ahead up to 650 m for an opposing steep recovery returning near the entry chord
+            sign0 = 1.0 if g0 > 0 else -1.0
+            bridged_to = -1
+            for k_end in range(k_start + 2, n_seg + 1):
+                span_m = float(cum_s[k_end] - cum_s[k_start])
+                if span_m > 650.0:
+                    break
+                e_a, e_b = float(elev[k_start]), float(elev[k_end])
+                chord_slope = abs(e_b - e_a) / max(span_m, 1.0)
+                if chord_slope > 0.045:
+                    continue
+                # Check peak interior deviation in the direction of initial anomaly
+                max_dev = 0.0
+                for m in range(k_start + 1, k_end):
+                    frac = (float(cum_s[m]) - float(cum_s[k_start])) / max(span_m, 1.0)
+                    dev = (float(elev[m]) - (e_a + frac * (e_b - e_a))) * sign0
+                    if dev > max_dev:
+                        max_dev = dev
+                if max_dev >= 6.0:
+                    bridged_to = k_end
+                    break
+            if bridged_to > k_start + 1:
+                span_m = max(float(cum_s[bridged_to] - cum_s[k_start]), 1.0)
+                e_a, e_b = float(elev[k_start]), float(elev[bridged_to])
+                for m in range(k_start + 1, bridged_to):
+                    frac = (float(cum_s[m]) - float(cum_s[k_start])) / span_m
+                    elev[m] = e_a + frac * (e_b - e_a)
+                k_start = bridged_to
+            else:
+                k_start += 1
 
     # 2. Clamp single-edge DEM canyon-wall outliers to per-road-class physical caps before smoothing
     for k in range(n_seg):

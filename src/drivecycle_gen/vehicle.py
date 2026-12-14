@@ -425,6 +425,68 @@ def cold_road_load_multiplier(
     return 1.0 + extra * max(0.0, float(cold_road_load_scale))
 
 
+_COLD_REGEN_TEMP_KNOTS = np.array([-20.0, -10.0, 0.0, 5.0, 10.0, 15.0], dtype=float)
+_COLD_REGEN_SCALE_KNOTS = np.array([0.02, 0.10, 0.35, 0.65, 0.88, 1.00], dtype=float)
+
+_COLD_DISCH_TEMP_KNOTS = np.array([-25.0, -15.0, -5.0, 5.0, 15.0], dtype=float)
+_COLD_DISCH_EFF_KNOTS = np.array([0.88, 0.91, 0.95, 0.985, 1.00], dtype=float)
+
+
+def cold_regen_power_scale(pack_temp_c: float) -> float:
+    """Lithium-ion cold-pack regenerative braking acceptance factor in [0.02, 1.0].
+
+    Protects cold-soaked cells against lithium plating below ~15 degC:
+    100% at >= 15 C, 65% at 5 C, 35% at 0 C, 10% at -10 C, and 2% at <= -20 C.
+    """
+    return float(np.interp(float(pack_temp_c), _COLD_REGEN_TEMP_KNOTS, _COLD_REGEN_SCALE_KNOTS))
+
+
+def cold_pack_discharge_eff_factor(pack_temp_c: float) -> float:
+    """Cold-battery internal resistance discharge efficiency factor in [0.88, 1.0]."""
+    return float(np.interp(float(pack_temp_c), _COLD_DISCH_TEMP_KNOTS, _COLD_DISCH_EFF_KNOTS))
+
+
+def soak_battery_pack_temp_c(
+    prev_pack_temp_c: float | None,
+    ambient_temp_c: float,
+    soak_min: float,
+    vehicle_type: VehicleType,
+    *,
+    plugged_in: bool = False,
+    charger_kw: float = 0.0,
+) -> float:
+    """Evolve lumped battery pack temperature (degC) across a parked or charging soak.
+
+    - Unplugged soaks decay exponentially toward `ambient_temp_c` using a powertrain-sized
+      thermal time constant (~6.5 hr BEV, ~4.0 hr PHEV, ~2.0 hr HEV).
+    - Plugged-in L2 / DCFC sessions warm cold packs via grid preconditioning and charge
+      self-heating, preserving regen acceptance on winter departures.
+    """
+    t_amb = max(-30.0, float(ambient_temp_c))
+    s_min = max(0.0, float(soak_min))
+    tau_min = {"bev": 390.0, "phev": 240.0, "hybrid": 120.0, "ice": 60.0}.get(vehicle_type, 240.0)
+    t0 = t_amb if prev_pack_temp_c is None else float(prev_pack_temp_c)
+
+    if vehicle_type == "ice":
+        return round(t_amb + (t0 - t_amb) * math.exp(-s_min / tau_min), 2)
+
+    t_unplug = t_amb + (t0 - t_amb) * math.exp(-s_min / tau_min)
+    if plugged_in and vehicle_type in ("bev", "phev"):
+        if charger_kw >= 30.0:
+            # DC fast charging warms pack actively toward ~26 C (capped at 36 C in hot climates)
+            target = min(36.0, max(26.0, t_amb + 4.0))
+            warm_tau = 22.0
+            t_chg = target + (t0 - target) * math.exp(-s_min / warm_tau)
+            return round(max(t_unplug, t_chg) if t_amb < target else min(38.0, t_chg), 2)
+        if t_amb < 12.0:
+            # Overnight / L2 grid preconditioning & charge self-heating keeps pack near 12-16 C
+            target = 15.0 if charger_kw >= 6.0 else 11.0
+            warm_tau = 75.0
+            t_pre = target + (t_unplug - target) * math.exp(-max(s_min, 30.0) / warm_tau)
+            return round(max(t_unplug, t_pre), 2)
+    return round(t_unplug, 2)
+
+
 def hvac_aux_power_kw(
     ambient_temp_c: np.ndarray,
     electric_cabin_heat: bool | None = None,
@@ -512,6 +574,8 @@ def estimate_cycle_energy(
     solar_w_m2: float = 0.0,
     trailer_weight_lbs: float | None = None,
     trailer_type: TrailerType = "auto",
+    init_pack_temp_c: float | None = None,
+    prior_plugged_in: bool = False,
 ) -> dict[str, Any]:
     """Compute instantaneous road-load power, dynamic HVAC/aux power, regen, and remaining range along `cycle`.
 
@@ -597,6 +661,7 @@ def estimate_cycle_energy(
     ev_range_arr = np.zeros(n, dtype=float)
     fuel_range_arr = np.zeros(n, dtype=float)
     est_range_arr = np.zeros(n, dtype=float)
+    pack_temp_arr = np.zeros(n, dtype=float)
 
     # Rolling 60-second regen energy buffer for Hybrid top-of-charge protection
     win_steps = max(1, int(round(60.0 / max(float(cycle.dt_s), 0.05))))
@@ -609,6 +674,7 @@ def estimate_cycle_energy(
     total_fuel_used_kwh = 0.0
     total_regen_kwh = 0.0
     regen_capped_s = 0.0
+    cold_regen_derated_s = 0.0
 
     nom_ev_wh_mi = (ev_cap_kwh * 1000.0 / vehicle.ev_range_mi) if (ev_cap_kwh > 0.0 and vehicle.ev_range_mi > 0.0) else 320.0
     nom_fl_wh_mi = (fuel_cap_kwh * 1000.0 / vehicle.fuel_range_mi) if (fuel_cap_kwh > 0.0 and vehicle.fuel_range_mi > 0.0) else 1050.0
@@ -618,32 +684,65 @@ def estimate_cycle_energy(
     reg_cap_kw = vehicle.regen_power_cap_kw
     reg_60s_cap = vehicle.regen_rolling_60s_kwh_cap
     reg_soc_cut = vehicle.regen_soc_cutoff
+    min_aux_kw = MIN_AUX_POWER_KW.get(vtype, BASE_AUX_KW)
+
+    # Lumped battery pack thermal state (tracks cold soak, plugged-in preconditioning, and in-drive self-heating)
+    t_amb0 = float(amb_c[0]) if n else 20.0
+    if init_pack_temp_c is not None:
+        pack_t = float(init_pack_temp_c)
+    else:
+        est_soak_min = max(15.0, float(soak_cold_frac) * 480.0)
+        pack_t = soak_battery_pack_temp_c(
+            None,
+            t_amb0,
+            soak_min=est_soak_min,
+            vehicle_type=vtype,
+            plugged_in=prior_plugged_in,
+            charger_kw=vehicle.home_charger_kw if prior_plugged_in else 0.0,
+        )
+    pack_temp_start = pack_t
+    c_th_kj_k = {"bev": 340.0, "phev": 125.0, "hybrid": 48.0, "ice": 30.0}.get(vtype, 150.0)
+    ua_base_kw_k = {"bev": 0.015, "phev": 0.009, "hybrid": 0.007, "ice": 0.008}.get(vtype, 0.010)
+    ua_v_kw_k = {"bev": 0.00045, "phev": 0.00030, "hybrid": 0.00025, "ice": 0.00025}.get(vtype, 0.0003)
 
     for i in range(n):
         dt_i = float(dt_arr[i])
         dt_h = dt_i / 3600.0
         vi = float(v[i])
         pw = float(p_wheel_kw[i])
+        amb_i = float(amb_c[i])
+        aux_i = float(aux_kw_arr[i])
+        pack_temp_arr[i] = pack_t
 
         ev_frac = (ev_rem_kwh / ev_cap_kwh) if ev_cap_kwh > 1e-6 else 0.0
         fl_frac = (fuel_rem_kwh / fuel_cap_kwh) if fuel_cap_kwh > 1e-6 else 0.0
 
+        # Cold-battery regen power derating & internal-resistance discharge efficiency factor
+        cold_reg_scale = cold_regen_power_scale(pack_t) if vtype in ("bev", "phev", "hybrid") else 1.0
+        cold_dis_eff = cold_pack_discharge_eff_factor(pack_t) if vtype in ("bev", "phev") else 1.0
+        eff_reg_cap_kw = reg_cap_kw * cold_reg_scale
+
         # Compute regen credit at this step
         regen_kwh_step = 0.0
+        batt_kw_step = 0.0
         if pw < -0.2 and vi > 1.4 and reg_eff > 0.0:
-            raw_regen_kw = min((-pw) * reg_eff, reg_cap_kw)
+            uncapped_reg_kw = min((-pw) * reg_eff, reg_cap_kw)
+            raw_regen_kw = min(uncapped_reg_kw, eff_reg_cap_kw)
+            if cold_reg_scale < 0.99 and uncapped_reg_kw > eff_reg_cap_kw + 0.2:
+                cold_regen_derated_s += dt_i
             if vtype in ("bev", "phev") and ev_cap_kwh > 0.0 and (vtype == "bev" or ev_rem_kwh > 0.0):
                 # BEV & PHEV top-of-charge protection: disable regen when >= 90% full
                 if ev_frac >= reg_soc_cut:
-                    regen_capped_s += float(dt_arr[i])
+                    regen_capped_s += dt_i
                 else:
                     regen_kwh_step = raw_regen_kw * dt_h
                     ev_rem_kwh = min(ev_cap_kwh, ev_rem_kwh + regen_kwh_step)
                     total_regen_kwh += regen_kwh_step
+                    batt_kw_step = raw_regen_kw
             elif vtype == "hybrid" or (vtype == "phev" and ev_rem_kwh <= 0.0):
                 # Hybrid rolling 60-second 0.5 kWh regen energy cap
                 if reg_60s_cap > 0.0 and rolling_60s_kwh >= reg_60s_cap:
-                    regen_capped_s += float(dt_arr[i])
+                    regen_capped_s += dt_i
                 else:
                     cand_kwh = raw_regen_kw * dt_h
                     if reg_60s_cap > 0.0:
@@ -651,6 +750,7 @@ def estimate_cycle_energy(
                     regen_kwh_step = cand_kwh
                     hybrid_buf_kwh = min(0.75, hybrid_buf_kwh + regen_kwh_step)
                     total_regen_kwh += regen_kwh_step
+                    batt_kw_step = raw_regen_kw
 
         # Update rolling 60 s regen energy window
         if reg_60s_cap > 0.0:
@@ -662,10 +762,12 @@ def estimate_cycle_energy(
 
         # Propulsion + auxiliary draw
         if vtype == "bev" or (vtype == "phev" and ev_rem_kwh > 0.0):
-            prop_kw = (max(0.0, pw) / float(ev_eff_arr[i])) + float(aux_kw_arr[i])
+            eff_ev_i = max(0.55, float(ev_eff_arr[i]) * cold_dis_eff)
+            prop_kw = (max(0.0, pw) / eff_ev_i) + aux_i
             step_kwh = prop_kw * dt_h
             ev_rem_kwh = max(0.0, ev_rem_kwh - step_kwh)
             total_ev_used_kwh += step_kwh
+            batt_kw_step = max(batt_kw_step, prop_kw)
         elif vtype in ("hybrid", "phev"):
             # Hybrid propulsion draws from regen buffer first before burning fuel
             wheel_kwh = max(0.0, pw) * dt_h
@@ -673,16 +775,33 @@ def estimate_cycle_energy(
                 assist = min(hybrid_buf_kwh * 0.85, wheel_kwh)
                 hybrid_buf_kwh = max(0.0, hybrid_buf_kwh - assist / 0.85)
                 wheel_kwh -= assist
-            fuel_kwh = (wheel_kwh / float(hyb_eff_arr[i])) + (float(aux_kw_arr[i]) / float(hyb_eff_arr[i])) * dt_h
+                batt_kw_step = max(batt_kw_step, assist / max(dt_h, 1e-6))
+            fuel_kwh = (wheel_kwh / float(hyb_eff_arr[i])) + (aux_i / float(hyb_eff_arr[i])) * dt_h
             fuel_rem_kwh = max(0.0, fuel_rem_kwh - fuel_kwh)
             total_fuel_used_kwh += fuel_kwh
         else:
             # Conventional ICE: speed-dependent efficiency + ~0.8 L/hr (~7.1 kW fuel) idle burn when stopped
             idle_kw = 7.1 if vi < 0.3 else 0.0
-            prop_kw = (max(0.0, pw) / float(ice_eff_arr[i])) + (float(aux_kw_arr[i]) / max(0.20, float(ice_eff_arr[i]))) + idle_kw
+            prop_kw = (max(0.0, pw) / float(ice_eff_arr[i])) + (aux_i / max(0.20, float(ice_eff_arr[i]))) + idle_kw
             fuel_kwh = prop_kw * dt_h
             fuel_rem_kwh = max(0.0, fuel_rem_kwh - fuel_kwh)
             total_fuel_used_kwh += fuel_kwh
+
+        # Advance lumped battery pack temperature (ohmic I^2R + cold pack heater - ambient loss - hot chiller)
+        if vtype in ("bev", "phev", "hybrid"):
+            r_cold_mult = 1.0 + 0.032 * max(0.0, 20.0 - pack_t)
+            q_ohmic_kw = min(6.5, 0.045 * batt_kw_step * r_cold_mult)
+            q_heater_kw = 0.0
+            if vtype in ("bev", "phev") and pack_t < 12.0 and amb_i < 12.0:
+                q_heater_kw = min(3.2, 0.42 * max(0.0, aux_i - min_aux_kw) * min(1.0, (12.0 - pack_t) / 8.0))
+            elif vtype == "hybrid" and pack_t < 12.0 and amb_i < 12.0:
+                # Cabin return air warms the compact hybrid pack gradually
+                q_heater_kw = min(0.8, 0.35 * max(0.0, 12.0 - pack_t) / 12.0)
+            q_loss_kw = (ua_base_kw_k + ua_v_kw_k * vi) * (pack_t - amb_i)
+            q_chill_kw = max(0.0, (pack_t - 33.0) * 0.45) if pack_t > 33.0 else 0.0
+            pack_t = float(np.clip(pack_t + ((q_ohmic_kw + q_heater_kw - q_loss_kw - q_chill_kw) / c_th_kj_k) * dt_i, -30.0, 42.0))
+        else:
+            pack_t = amb_i
 
         ev_frac_new = (ev_rem_kwh / ev_cap_kwh) if ev_cap_kwh > 1e-6 else 0.0
         fl_frac_new = (fuel_rem_kwh / fuel_cap_kwh) if fuel_cap_kwh > 1e-6 else 0.0
@@ -706,6 +825,10 @@ def estimate_cycle_energy(
     return {
         "wheel_power_kw": p_wheel_kw,
         "aux_power_kw": aux_kw_arr,
+        "battery_temp_c": pack_temp_arr,
+        "pack_temp_start_c": round(float(pack_temp_start), 1),
+        "pack_temp_end_c": round(float(pack_t), 1),
+        "cold_regen_derated_s": round(cold_regen_derated_s, 1),
         "aux_power_mean_kw": round(float(np.mean(aux_kw_arr)), 2) if n else 0.0,
         "aux_power_peak_kw": round(float(np.max(aux_kw_arr)), 2) if n else 0.0,
         "cold_road_load_mean_mult": round(float(np.mean(cold_rl_mult)), 3) if n else 1.0,
@@ -743,8 +866,10 @@ def apply_vehicle_energy_to_cycle(
     solar_w_m2: float = 0.0,
     trailer_weight_lbs: float | None = None,
     trailer_type: TrailerType = "auto",
+    init_pack_temp_c: float | None = None,
+    prior_plugged_in: bool = False,
 ) -> dict[str, Any]:
-    """Attach wheel_power_kw, aux_power_kw, est_range_mi, energy_pct, and zeroed plug/refuel channels to `cycle`."""
+    """Attach wheel_power_kw, aux_power_kw, battery_temp_c, est_range_mi, energy_pct, and zeroed plug/refuel channels."""
     res = estimate_cycle_energy(
         cycle,
         vehicle,
@@ -755,10 +880,13 @@ def apply_vehicle_energy_to_cycle(
         solar_w_m2=solar_w_m2,
         trailer_weight_lbs=trailer_weight_lbs,
         trailer_type=trailer_type,
+        init_pack_temp_c=init_pack_temp_c,
+        prior_plugged_in=prior_plugged_in,
     )
     n = len(cycle.time_s)
     cycle.wheel_power_kw = res["wheel_power_kw"]
     cycle.aux_power_kw = res["aux_power_kw"]
+    cycle.battery_temp_c = res["battery_temp_c"]
     cycle.est_range_mi = res["est_range_mi"]
     cycle.ev_range_rem_mi = res["ev_range_rem_mi"]
     cycle.fuel_range_rem_mi = res["fuel_range_rem_mi"]
@@ -773,6 +901,9 @@ def apply_vehicle_energy_to_cycle(
             "etw_lbs": vehicle.etw_lbs,
             "aux_power_mean_kw": res["aux_power_mean_kw"],
             "aux_power_peak_kw": res["aux_power_peak_kw"],
+            "pack_temp_start_c": res["pack_temp_start_c"],
+            "pack_temp_end_c": res["pack_temp_end_c"],
+            "cold_regen_derated_s": res["cold_regen_derated_s"],
             "cold_road_load_mean_mult": res["cold_road_load_mean_mult"],
             "trailer_weight_lbs": res["trailer_weight_lbs"],
             "trailer_type": res["trailer_type"],

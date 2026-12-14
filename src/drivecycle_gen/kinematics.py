@@ -251,6 +251,83 @@ def _corner_speed_mps(turn_angle_deg: float, max_lat_accel_mps2: float) -> float
     return max(3.5, math.sqrt(max_lat_accel_mps2 * radius_m))
 
 
+def compute_curvature_speed_cap(
+    s_grid: np.ndarray,
+    lat_grid: np.ndarray,
+    lon_grid: np.ndarray,
+    hw_grid: list[str],
+    eff_lat_acc_mps2: float,
+    grade_load_factor: float = 1.0,
+    weather_mu: float = 0.85,
+) -> tuple[np.ndarray, float]:
+    """Compute road-geometry curvature speed cap `v_curve(s) = sqrt(a_lat_eff * R(s))` along the polyline.
+
+    Uses multi-scale 3-point Menger curvature (50 m tight chord for ramps/switchbacks and
+    120 m chord for sweeping highway curves), friction-bounded lateral acceleration,
+    towing roll-stability derating, and dry/wet motorway superelevation credit.
+
+    Returns `(v_curve_cap_mps, min_curve_radius_m)`.
+    """
+    n = len(s_grid)
+    if n < 11:
+        return np.full(n, 100.0, dtype=float), 9999.0
+
+    mean_lat = float(np.mean(lat_grid))
+    cos_lat = max(0.15, math.cos(math.radians(mean_lat)))
+    x_m = (lon_grid - float(lon_grid[0])) * 111_320.0 * cos_lat
+    y_m = (lat_grid - float(lat_grid[0])) * 111_132.9
+
+    kappa_max = np.zeros(n, dtype=float)
+    min_deflect_rad = math.radians(7.0)
+
+    for w in (5, 12):
+        if n <= 2 * w + 1:
+            continue
+        ux = x_m[w:-w] - x_m[: -2 * w]
+        uy = y_m[w:-w] - y_m[: -2 * w]
+        vx = x_m[2 * w :] - x_m[w:-w]
+        vy = y_m[2 * w :] - y_m[w:-w]
+        cx = x_m[2 * w :] - x_m[: -2 * w]
+        cy = y_m[2 * w :] - y_m[: -2 * w]
+
+        a = np.hypot(ux, uy)
+        b = np.hypot(vx, vy)
+        d = np.hypot(cx, cy)
+        cross = np.abs(ux * vy - uy * vx)
+        dot = ux * vx + uy * vy
+        deflect = np.arctan2(cross, np.maximum(dot, 1e-6))
+
+        valid = (a >= 8.0) & (b >= 8.0) & (d >= 8.0) & (deflect >= min_deflect_rad)
+        denom = np.maximum(a * b * d, 1.0)
+        k_win = np.where(valid, (2.0 * cross) / denom, 0.0)
+        # Physical lower bound on road centerline radius (~10 m tightest hairpin/ramp)
+        k_win = np.minimum(k_win, 1.0 / 10.0)
+        kappa_max[w:-w] = np.maximum(kappa_max[w:-w], k_win)
+
+    # Mild 5-point smoothing so curve entry/apex/exit transitions cleanly
+    if n >= 7:
+        kernel = np.array([0.12, 0.22, 0.32, 0.22, 0.12], dtype=float)
+        kappa_max = np.convolve(kappa_max, kernel, mode="same")
+
+    tow_frac = max(0.0, float(grade_load_factor) - 1.0)
+    tow_lat_scale = 1.0 / (1.0 + 0.22 * min(1.5, tow_frac))
+    base_lat = max(0.65, float(eff_lat_acc_mps2) * tow_lat_scale)
+    bank_credit = 0.35 if weather_mu >= 0.55 else 0.0
+    lat_arr = np.array(
+        [
+            base_lat + (bank_credit if hw in FREEWAY_CLASSES else 0.0)
+            for hw in hw_grid
+        ],
+        dtype=float,
+    )
+
+    valid_k = kappa_max > 1e-4
+    radii = np.where(valid_k, 1.0 / np.maximum(kappa_max, 1e-5), 9999.0)
+    v_curve = np.where(valid_k, np.clip(np.sqrt(lat_arr * radii), 4.5, 100.0), 100.0)
+    min_r = float(np.min(radii[valid_k])) if np.any(valid_k) else 9999.0
+    return v_curve, round(min_r, 1)
+
+
 def _sample_dwell_lognormal(
     mean_s: float,
     cv: float,
@@ -294,6 +371,8 @@ def synthesize_drive_cycle(
     prior_soak_min: float = 480.0,
     trailer_weight_lbs: float | None = None,
     trailer_type: TrailerType = "auto",
+    init_pack_temp_c: float | None = None,
+    prior_plugged_in: bool = False,
 ) -> DriveCycle:
     """Convert a spatial map Route into a physically consistent time-series DriveCycle.
 
@@ -668,6 +747,19 @@ def synthesize_drive_cycle(
             stop_plan.append((s_stop, dwell_s, None))
         prev_stop_s = s_stop
 
+    # 3c. Polyline road-curvature lateral-acceleration speed cap (ramps, switchbacks, canyon bends)
+    v_curve_cap, min_curve_radius_m = compute_curvature_speed_cap(
+        s_grid=s_grid,
+        lat_grid=lat_grid,
+        lon_grid=lon_grid,
+        hw_grid=hw_grid,
+        eff_lat_acc_mps2=eff_style.max_lat_accel_mps2,
+        grade_load_factor=grade_load_factor,
+        weather_mu=w_cond.road_friction_mu,
+    )
+    curve_limited_pct = round(float(np.mean(v_curve_cap < (v_cap - 0.5)) * 100.0), 2)
+    v_cap = np.minimum(v_cap, v_curve_cap)
+
     # 4. Backward corner & speed-drop braking envelope (stops are handled cleanly by exact stop-line kinematics)
     v_env = v_cap.copy()
     a_brake_plan = eff_style.nominal_decel_mps2 * 0.85
@@ -992,6 +1084,8 @@ def synthesize_drive_cycle(
             "turn_delay_s": round(turn_delay_s, 1),
             "parking_creep_events": parking_creep_events,
             "queue_creep_events": queue_creep_events,
+            "curve_limited_pct": curve_limited_pct,
+            "min_curve_radius_m": min_curve_radius_m,
             "grade_load_factor": round(float(grade_load_factor), 2),
             "tow_climb_variability": round(float(tow_climb_var), 3),
             "tow_thermal_variability": round(float(tow_thermal_var), 3),
@@ -1037,6 +1131,8 @@ def synthesize_drive_cycle(
             solar_w_m2=solar_w_m2,
             trailer_weight_lbs=trailer_weight_lbs,
             trailer_type=trailer_type,
+            init_pack_temp_c=init_pack_temp_c,
+            prior_plugged_in=prior_plugged_in,
         )
     if prog is not None:
         prog.report(100.0)

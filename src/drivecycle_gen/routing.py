@@ -601,10 +601,19 @@ class OSMnxRouteProvider(RouteProvider):
             exit_bearings.append(b_out)
 
         node_elevs = self.elevation_provider.get_elevations(coords)
-        struct_flags = [
-            _is_osm_flag(e.get("tunnel")) or (_is_osm_flag(e.get("bridge")) and lengths[idx] >= 120.0)
-            for idx, e in enumerate(raw_edges)
-        ]
+        tunnel_flags: list[bool] = []
+        bridge_flags: list[bool] = []
+        struct_flags: list[bool] = []
+        for idx, e in enumerate(raw_edges):
+            nm_raw = e.get("name", "")
+            nm_l = (str(nm_raw[0]) if isinstance(nm_raw, list) and nm_raw else str(nm_raw or "")).lower()
+            is_tun = _is_osm_flag(e.get("tunnel")) or ("tunnel" in nm_l)
+            is_brg = _is_osm_flag(e.get("bridge")) or any(
+                tok in nm_l for tok in ("bridge", "viaduct", "overpass", "causeway", "skyway")
+            )
+            tunnel_flags.append(is_tun)
+            bridge_flags.append(is_brg)
+            struct_flags.append(is_tun or (is_brg and lengths[idx] >= 25.0))
         hw_types = [normalize_highway_type(e.get("highway")) for e in raw_edges]
         smooth_elevs, grades_pct = compute_smoothed_grades(
             np.asarray(lengths, dtype=float), node_elevs, structure_flags=struct_flags, highway_types=hw_types
@@ -671,6 +680,8 @@ class OSMnxRouteProvider(RouteProvider):
                     routing_signal_penalty_s=round(sig_pen_s, 2),
                     routing_turn_penalty_s=round(turn_pen_s, 2),
                     road_name=road_name,
+                    is_bridge=bridge_flags[i],
+                    is_tunnel=tunnel_flags[i],
                     start_lat=coords[i][0],
                     start_lon=coords[i][1],
                     end_lat=coords[i + 1][0],
@@ -691,58 +702,6 @@ class OSMnxRouteProvider(RouteProvider):
         if cache_key is not None:
             self._route_cache[cache_key] = route
         return route
-
-
-def waypoints_span_km(waypoints: list[GeoPoint]) -> float:
-    """Maximum straight-line haversine span (km) across a sequence of waypoints."""
-    if len(waypoints) < 2:
-        return 0.0
-    lats = [p.lat for p in waypoints]
-    lons = [p.lon for p in waypoints]
-    return _haversine_m(min(lats), min(lons), max(lats), max(lons)) / 1000.0
-
-
-def build_dynamic_bbox_region(
-    waypoints: list[GeoPoint],
-    pad_deg: float = 0.035,
-    bottleneck_pool: list[Any] | None = None,
-) -> RegionSpec:
-    """Create a deterministic dynamic RegionSpec wrapping arbitrary map waypoints.
-
-    Used by Option B hybrid routing both for global OSRM routes and for on-demand
-    high-detail OSMnx local street-graph downloads (< 50 km span).
-    """
-    lats = [p.lat for p in waypoints]
-    lons = [p.lon for p in waypoints]
-    south = round(min(lats) - pad_deg, 3)
-    north = round(max(lats) + pad_deg, 3)
-    west = round(min(lons) - pad_deg * 1.25, 3)
-    east = round(max(lons) + pad_deg * 1.25, 3)
-    bbox_key = hashlib.sha256(f"{south:.3f},{north:.3f},{west:.3f},{east:.3f}".encode()).hexdigest()[:10]
-
-    # Collect any curated bottlenecks that intersect the route's bounding box
-    matched_bns = []
-    seen_ids: set[str] = set()
-    for bn in (bottleneck_pool or []):
-        if bn.id in seen_ids:
-            continue
-        if (south - 0.05) <= bn.lat <= (north + 0.05) and (west - 0.05) <= bn.lon <= (east + 0.05):
-            matched_bns.append(bn)
-            seen_ids.add(bn.id)
-
-    anchors = {p.id: p for p in waypoints}
-    return RegionSpec(
-        name=f"custom_bbox_{bbox_key}",
-        display_name="Custom Map Route",
-        north=north,
-        south=south,
-        east=east,
-        west=west,
-        default_season="detroit_spring",
-        reference_elevation_m=250.0,
-        bottlenecks=matched_bns,
-        anchors=anchors,
-    )
 
 
 def _infer_osrm_highway_type(classes: set[str], ref: str, maneuver_type: str, avg_speed_mps: float) -> str:
@@ -896,12 +855,12 @@ class OSRMRouteProvider(RouteProvider):
             avg_spd = step_dist / max(step_dur, 1.0)
             hw = _infer_osrm_highway_type(classes, ref, man_type, avg_spd)
             spd_limit = _infer_osrm_speed_limit_mps(hw, avg_spd)
-            is_struct = (
-                "tunnel" in classes
-                or "bridge" in classes
-                or "tunnel" in name.lower()
-                or "bridge" in name.lower()
+            name_l = name.lower()
+            is_tunnel = ("tunnel" in classes) or ("tunnel" in name_l) or ("bore" in name_l)
+            is_bridge = ("bridge" in classes) or any(
+                tok in name_l for tok in ("bridge", "viaduct", "overpass", "causeway", "skyway")
             )
+            is_struct = is_tunnel or is_bridge
 
             next_step = raw_steps[s_idx + 1] if (s_idx + 1) < len(raw_steps) else None
             next_man = (next_step.get("maneuver") or {}) if next_step else {}
@@ -934,6 +893,8 @@ class OSRMRouteProvider(RouteProvider):
                         "spd": spd_limit,
                         "name": name,
                         "is_struct": is_struct,
+                        "is_bridge": is_bridge,
+                        "is_tunnel": is_tunnel,
                         "has_signal": end_has_signal if is_last_chunk else False,
                         "has_stop": end_has_stop if is_last_chunk else False,
                         "signed_turn": end_signed_turn if is_last_chunk else 0.0,
@@ -994,6 +955,8 @@ class OSRMRouteProvider(RouteProvider):
                     routing_signal_penalty_s=round(sig_pen_s, 2),
                     routing_turn_penalty_s=round(turn_pen_s, 2),
                     road_name=str(rec["name"]),
+                    is_bridge=bool(rec.get("is_bridge", False)),
+                    is_tunnel=bool(rec.get("is_tunnel", False)),
                     start_lat=pts[0][0],
                     start_lon=pts[0][1],
                     end_lat=pts[-1][0],

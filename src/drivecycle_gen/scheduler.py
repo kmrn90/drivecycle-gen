@@ -48,6 +48,7 @@ from drivecycle_gen.vehicle import (
     build_vehicle_spec,
     hvac_aux_power_kw,
     propulsion_efficiency_vs_speed,
+    soak_battery_pack_temp_c,
 )
 from drivecycle_gen.weather import TemperatureModel, get_corridor_temperature_model, get_temperature_model
 
@@ -352,6 +353,8 @@ def generate_schedule(
 
     cur_ev_frac = 0.95 if vspec.usable_ev_kwh > 0.0 else 0.0
     cur_fuel_frac = float(rng.uniform(0.68, 0.98)) if vspec.usable_fuel_gal > 0.0 else 0.0
+    cur_pack_temp_c: float | None = None
+    last_soak_plugged_in: bool = False
     last_plug_date = start_date - timedelta(days=1)
     last_elev_m = float(region.reference_elevation_m)
 
@@ -415,6 +418,19 @@ def generate_schedule(
                 if plugged:
                     last_plug_date = cur_time
 
+                amb_start_c = temp_model.temperature_at(cur_time, lat=loc.lat, lon=loc.lon)
+                amb_end_c = temp_model.temperature_at(depart_time, lat=loc.lat, lon=loc.lon)
+                pack_t_before = cur_pack_temp_c if cur_pack_temp_c is not None else amb_start_c
+                cur_pack_temp_c = soak_battery_pack_temp_c(
+                    pack_t_before,
+                    0.5 * (amb_start_c + amb_end_c),
+                    soak_min=soak_dur_s / 60.0,
+                    vehicle_type=vspec.vehicle_type,
+                    plugged_in=plugged,
+                    charger_kw=charger_kw,
+                )
+                last_soak_plugged_in = bool(plugged)
+
                 events.append(
                     SoakEventRecord(
                         event_index=event_idx,
@@ -426,14 +442,16 @@ def generate_schedule(
                         plugged_in=plugged,
                         charger_kw=charger_kw,
                         refueled=False,
-                        ambient_temp_start_c=temp_model.temperature_at(cur_time, lat=loc.lat),
-                        ambient_temp_end_c=temp_model.temperature_at(depart_time, lat=loc.lat),
+                        ambient_temp_start_c=amb_start_c,
+                        ambient_temp_end_c=amb_end_c,
                         ground_truth={
                             "location_id": cur_loc_id,
                             "location_type": loc.location_type,
                             "in_habit_shift": bool(day_ctx["in_shift"]),
                             "plug_reason": plug_reason,
                             "elevation_m": round(last_elev_m, 1),
+                            "pack_temp_start_c": round(float(pack_t_before), 1),
+                            "pack_temp_end_c": round(float(cur_pack_temp_c), 1),
                             **chg_stats,
                         },
                     )
@@ -464,6 +482,8 @@ def generate_schedule(
                 init_ev_frac=cur_ev_frac,
                 init_fuel_frac=cur_fuel_frac,
                 prior_soak_min=prior_soak_min,
+                init_pack_temp_c=cur_pack_temp_c,
+                prior_plugged_in=last_soak_plugged_in,
             )
             violations = cycle.validate()
             if violations:
@@ -475,6 +495,9 @@ def generate_schedule(
 
             cur_ev_frac = float(cycle.metadata.get("end_ev_frac", cur_ev_frac))
             cur_fuel_frac = float(cycle.metadata.get("end_fuel_frac", cur_fuel_frac))
+            if "pack_temp_end_c" in cycle.metadata:
+                cur_pack_temp_c = float(cycle.metadata["pack_temp_end_c"])
+            last_soak_plugged_in = False
             if cycle.elevation_m is not None and len(cycle.elevation_m):
                 last_elev_m = float(cycle.elevation_m[-1])
 
@@ -1075,6 +1098,8 @@ def generate_road_trip(
     leg_idx = 0
     cur_ev_frac = 1.0 if vspec.usable_ev_kwh > 0.0 else 0.0
     cur_fuel_frac = 1.0 if vspec.usable_fuel_gal > 0.0 else 0.0
+    cur_pack_temp_c_rt: float | None = None
+    last_soak_plugged_rt: bool = False
     last_elev_m = float(region.reference_elevation_m)
     daily_drive_s = 0.0
     miles_since_refuel = 0.0
@@ -1182,6 +1207,8 @@ def generate_road_trip(
                     vehicle=vspec,
                     init_ev_frac=cur_ev_frac,
                     init_fuel_frac=cur_fuel_frac,
+                    init_pack_temp_c=cur_pack_temp_c_rt,
+                    prior_plugged_in=last_soak_plugged_rt,
                 )
             violations = cycle.validate()
             if violations:
@@ -1194,6 +1221,9 @@ def generate_road_trip(
 
             cur_ev_frac = float(cycle.metadata.get("end_ev_frac", cur_ev_frac))
             cur_fuel_frac = float(cycle.metadata.get("end_fuel_frac", cur_fuel_frac))
+            if "pack_temp_end_c" in cycle.metadata:
+                cur_pack_temp_c_rt = float(cycle.metadata["pack_temp_end_c"])
+            last_soak_plugged_rt = False
             if cycle.elevation_m is not None and len(cycle.elevation_m):
                 last_elev_m = float(cycle.elevation_m[-1])
             daily_drive_s += cycle.duration_s
@@ -1375,6 +1405,20 @@ def generate_road_trip(
                         "station_detour_km": snapped.detour_km,
                     }
                 )
+            amb_s_rt = temp_model.temperature_at(cur_time, lat=dest_pt.lat, lon=dest_pt.lon)
+            amb_e_rt = temp_model.temperature_at(soak_end, lat=dest_pt.lat, lon=dest_pt.lon)
+            pack_t_before_rt = cur_pack_temp_c_rt if cur_pack_temp_c_rt is not None else amb_s_rt
+            cur_pack_temp_c_rt = soak_battery_pack_temp_c(
+                pack_t_before_rt,
+                0.5 * (amb_s_rt + amb_e_rt),
+                soak_min=dwell_s / 60.0,
+                vehicle_type=vspec.vehicle_type,
+                plugged_in=plugged,
+                charger_kw=charger_kw if plugged else 0.0,
+            )
+            last_soak_plugged_rt = bool(plugged)
+            stop_gt["pack_temp_start_c"] = round(float(pack_t_before_rt), 1)
+            stop_gt["pack_temp_end_c"] = round(float(cur_pack_temp_c_rt), 1)
             events.append(
                 SoakEventRecord(
                     event_index=event_idx,
@@ -1386,8 +1430,8 @@ def generate_road_trip(
                     plugged_in=plugged,
                     charger_kw=charger_kw if plugged else 0.0,
                     refueled=refueled_here,
-                    ambient_temp_start_c=temp_model.temperature_at(cur_time, lat=dest_pt.lat),
-                    ambient_temp_end_c=temp_model.temperature_at(soak_end, lat=dest_pt.lat),
+                    ambient_temp_start_c=amb_s_rt,
+                    ambient_temp_end_c=amb_e_rt,
                     ground_truth=stop_gt,
                 )
             )
