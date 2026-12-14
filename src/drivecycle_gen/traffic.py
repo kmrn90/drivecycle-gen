@@ -82,6 +82,25 @@ def time_of_day_weights(dt: datetime, traffic: TrafficProfile | None = None) -> 
             if hour < 12.5:
                 return 0.95, 0.0, 0.35
             return 0.0, 0.98, 0.35
+        # Custom-named TrafficProfile: derive weights directly from its numeric speed/wave parameters
+        # Calibrated against TRAFFIC_PROFILES: free_flow (0.0/0.0/18), moderate (0.035/0.15/12), rush_hour (0.07/0.45/4.5)
+        spd_drop = max(0.0, 1.0 - 0.5 * (traffic.highway_speed_factor + traffic.arterial_speed_factor))
+        spd_sev = spd_drop / 0.07
+        wave_sev = max(0.0, float(traffic.congestion_wave_prob)) / 0.45
+        minv_sev = float(np.clip((18.0 - float(traffic.congestion_min_speed_mps)) / 13.5, 0.0, 1.0))
+        sev = float(np.clip(max(spd_sev, wave_sev, 0.85 * minv_sev), 0.0, 1.0))
+        if sev <= 0.12:
+            return 0.0, 0.0, max(0.04, sev * 0.5)
+        if sev < 0.75:
+            pk = 0.30 * sev
+            return (
+                pk if hour < 12.0 else 0.0,
+                pk if hour >= 12.0 else 0.0,
+                float(np.clip(0.35 + 0.60 * sev, 0.0, 0.90)),
+            )
+        if hour < 12.5:
+            return float(min(1.0, 0.75 + 0.20 * sev)), 0.0, 0.35
+        return 0.0, float(min(1.0, 0.78 + 0.20 * sev)), 0.35
 
     if wd < 5:
         if wd == 0:  # Monday
@@ -184,8 +203,13 @@ def compute_route_congestion(
     rng: np.random.Generator | None = None,
     weather: WeatherCondition | None = None,
     region_name: str = "",
+    eta_s_grid: np.ndarray | None = None,
 ) -> np.ndarray:
     """Compute local congestion severity c(s) in [0, 1] along the spatial grid.
+
+    When `eta_s_grid` is provided (estimated elapsed seconds along `s_grid`), time-of-day
+    and seasonal corridor congestion weights are evaluated at each point's arrival time
+    `dt + eta_s_grid[k]` instead of freezing at departure time.
 
     - 0.00 - 0.18: Free-flow (no constraining lead vehicle)
     - 0.18 - 0.50: Moderate traffic stream (headway interaction, gentle slowdowns)
@@ -198,8 +222,9 @@ def compute_route_congestion(
     if rng is None:
         rng = np.random.default_rng(0)
 
-    am_w, pm_w, mid_w = time_of_day_weights(dt, traffic=traffic)
-    surge_w, surge_brg = seasonal_corridor_surge(dt, region_name=region_name) if traffic is None else (0.0, None)
+    from datetime import timedelta
+
+    use_dynamic_eta = eta_s_grid is not None and len(eta_s_grid) == n and float(eta_s_grid[-1]) >= 300.0
     weather_boost = weather.congestion_boost if weather is not None else 0.0
 
     # Day-to-day traffic variability (+/- 15% multiplier across the trip)
@@ -214,22 +239,51 @@ def compute_route_congestion(
         if k2 > k1:
             bearings[k] = _bearing_deg(float(lat_grid[k1]), float(lon_grid[k1]), float(lat_grid[k2]), float(lon_grid[k2]))
 
-    # Road-class-specific ambient baseline (urban arterials vs collectors vs interstates vs local)
-    is_weekend = dt.weekday() >= 5
-    hw_base_cache: dict[str, float] = {}
-    cong = np.empty(n, dtype=float)
-    for k in range(n):
-        hw_k = hw_grid[k]
-        b = hw_base_cache.get(hw_k)
-        if b is None:
-            b = road_class_congestion_baseline(hw_k, am_w, pm_w, mid_w, surge_w, weather_boost, is_weekend)
-            hw_base_cache[hw_k] = b
-        cong[k] = b * day_factor
-
-    # Spatial bottleneck contributions (sample every 10th grid point = 50 m and interpolate for speed)
+    # Spatial sampling every 10th grid point (~50 m) for dynamic ETA weights & bottlenecks
     sample_idx = np.arange(0, n, 10)
     if sample_idx[-1] != n - 1:
         sample_idx = np.append(sample_idx, n - 1)
+
+    if use_dynamic_eta:
+        # Precompute time-of-day & seasonal surge weights at each spatial sample's arrival timestamp
+        am_s = np.empty(len(sample_idx), dtype=float)
+        pm_s = np.empty(len(sample_idx), dtype=float)
+        mid_s = np.empty(len(sample_idx), dtype=float)
+        surge_s = np.empty(len(sample_idx), dtype=float)
+        surge_brgs: list[float | None] = [None] * len(sample_idx)
+        wknd_s = np.zeros(len(sample_idx), dtype=bool)
+        for j, idx in enumerate(sample_idx):
+            dt_j = dt + timedelta(seconds=float(eta_s_grid[idx]))  # type: ignore[index]
+            a_j, p_j, m_j = time_of_day_weights(dt_j, traffic=traffic)
+            sw_j, sb_j = seasonal_corridor_surge(dt_j, region_name=region_name) if traffic is None else (0.0, None)
+            am_s[j], pm_s[j], mid_s[j], surge_s[j] = a_j, p_j, m_j, sw_j
+            surge_brgs[j] = sb_j
+            wknd_s[j] = dt_j.weekday() >= 5
+        base_samples = np.empty(len(sample_idx), dtype=float)
+        for j, idx in enumerate(sample_idx):
+            base_samples[j] = road_class_congestion_baseline(
+                hw_grid[idx], float(am_s[j]), float(pm_s[j]), float(mid_s[j]),
+                float(surge_s[j]), weather_boost, bool(wknd_s[j]),
+            ) * day_factor
+        cong = np.interp(np.arange(n), sample_idx, base_samples)
+        peak_intensity = float(max(
+            float(np.max(am_s)), float(np.max(pm_s)), 0.45 * float(np.max(mid_s)),
+            float(np.max(surge_s)), 0.75 * weather_boost,
+        ))
+    else:
+        am_w, pm_w, mid_w = time_of_day_weights(dt, traffic=traffic)
+        surge_w, surge_brg = seasonal_corridor_surge(dt, region_name=region_name) if traffic is None else (0.0, None)
+        is_weekend = dt.weekday() >= 5
+        hw_base_cache: dict[str, float] = {}
+        cong = np.empty(n, dtype=float)
+        for k in range(n):
+            hw_k = hw_grid[k]
+            b = hw_base_cache.get(hw_k)
+            if b is None:
+                b = road_class_congestion_baseline(hw_k, am_w, pm_w, mid_w, surge_w, weather_boost, is_weekend)
+                hw_base_cache[hw_k] = b
+            cong[k] = b * day_factor
+        peak_intensity = max(am_w, pm_w, 0.45 * mid_w, surge_w, 0.75 * weather_boost)
 
     if bottlenecks:
         bn_vals = np.zeros(len(sample_idx), dtype=float)
@@ -237,6 +291,10 @@ def compute_route_congestion(
             lat_k, lon_k = float(lat_grid[idx]), float(lon_grid[idx])
             hw_k = hw_grid[idx]
             brg_k = float(bearings[idx])
+            if use_dynamic_eta:
+                am_j, pm_j, mid_j, surge_j, sbrg_j = float(am_s[j]), float(pm_s[j]), float(mid_s[j]), float(surge_s[j]), surge_brgs[j]
+            else:
+                am_j, pm_j, mid_j, surge_j, sbrg_j = am_w, pm_w, mid_w, surge_w, surge_brg
             best_c = 0.0
             for bn in bottlenecks:
                 if bn.road_classes and hw_k not in bn.road_classes:
@@ -248,12 +306,12 @@ def compute_route_congestion(
                 am_dir = _direction_weight(brg_k, bn.am_peak_bearing_deg)
                 pm_peak_brg = (bn.am_peak_bearing_deg + 180.0) % 360.0 if bn.am_peak_bearing_deg is not None else None
                 pm_dir = _direction_weight(brg_k, pm_peak_brg)
-                surge_dir = _direction_weight(brg_k, surge_brg) if surge_w > 0.0 else 0.0
+                surge_dir = _direction_weight(brg_k, sbrg_j) if surge_j > 0.0 else 0.0
                 c_here = spatial * max(
-                    am_w * bn.am_severity * am_dir,
-                    pm_w * bn.pm_severity * pm_dir,
-                    mid_w * bn.midday_severity,
-                    surge_w * max(bn.am_severity, bn.pm_severity) * surge_dir,
+                    am_j * bn.am_severity * am_dir,
+                    pm_j * bn.pm_severity * pm_dir,
+                    mid_j * bn.midday_severity,
+                    surge_j * max(bn.am_severity, bn.pm_severity) * surge_dir,
                 )
                 if weather_boost > 0.0 and c_here > 0.05:
                     c_here = min(1.0, c_here + spatial * weather_boost * 0.85)
@@ -262,11 +320,11 @@ def compute_route_congestion(
             bn_vals[j] = best_c * day_factor
         cong = np.maximum(cong, np.interp(np.arange(n), sample_idx, bn_vals))
 
-    # Add occasional stochastic localized slowdowns (e.g. merges / minor incidents / weather queues)
-    peak_intensity = max(am_w, pm_w, 0.45 * mid_w, surge_w, 0.75 * weather_boost)
+    # Add occasional stochastic localized slowdowns (scaled by TrafficProfile.congestion_wave_prob when forced)
+    wave_scale = 1.0 if traffic is None else float(np.clip(traffic.congestion_wave_prob * 2.2, 0.0, 2.2))
     total_len = float(s_grid[-1])
-    if peak_intensity > 0.25 and total_len >= 1500.0:
-        n_events = int(rng.poisson(0.08 * (total_len / 1000.0) * peak_intensity))
+    if peak_intensity > 0.25 and wave_scale > 0.0 and total_len >= 1500.0:
+        n_events = int(rng.poisson(0.08 * (total_len / 1000.0) * peak_intensity * wave_scale))
         for _ in range(min(n_events, 3)):
             ev_center = float(rng.uniform(400.0, total_len - 400.0))
             ev_rad = float(rng.uniform(300.0, 900.0))
@@ -315,6 +373,7 @@ class VirtualLeadVehicle:
         rng: np.random.Generator,
         weather: WeatherCondition | None = None,
         is_highway: bool = True,
+        traffic: TrafficProfile | None = None,
     ) -> tuple[bool, float, float, float]:
         """Advance the virtual lead vehicle one step.
 
@@ -328,6 +387,9 @@ class VirtualLeadVehicle:
         eff_v_lim = v_limit_mps * w_spd
 
         base_stream_v = self._target_stream_speed(local_cong, eff_v_lim)
+        if traffic is not None and local_cong >= engage_thresh:
+            min_v_floor = max(0.0, float(traffic.congestion_min_speed_mps)) * w_spd
+            base_stream_v = max(base_stream_v, min(eff_v_lim, min_v_floor))
 
         if not self.active:
             if local_cong < engage_thresh:
@@ -372,28 +434,35 @@ class VirtualLeadVehicle:
                 self.shock_cooldown = float(rng.uniform(28.0, 75.0))
         else:
             # Irregular, aperiodic freeway shockwaves only in heavy/severe congestion (never metronomic)
-            if is_highway and local_cong >= 0.52 and self.shock_cooldown <= 0.0:
+            wave_mult = 1.0 if traffic is None else max(0.0, float(traffic.congestion_wave_prob) / 0.55)
+            if is_highway and local_cong >= 0.52 and self.shock_cooldown <= 0.0 and wave_mult > 0.0:
                 # Mean interval between shockwaves: ~75 s at c=0.55 down to ~35 s at c=0.90
-                rate_per_s = 0.010 + 0.025 * (local_cong - 0.52) / 0.48
+                rate_per_s = (0.010 + 0.025 * (local_cong - 0.52) / 0.48) * wave_mult
                 if rng.random() < rate_per_s * dt:
-                    if local_cong >= 0.74 and rng.random() < 0.45:
+                    allow_full_stop = traffic is None or traffic.congestion_min_speed_mps <= 2.5
+                    if allow_full_stop and local_cong >= 0.74 and rng.random() < 0.45:
                         self.stop_timer = float(rng.uniform(3.5, 10.5))
                         self.shock_cooldown = float(rng.uniform(30.0, 70.0))
                         v_des = 0.0
                     else:
                         self.shock_timer = float(rng.uniform(9.0, 24.0))
                         self.shock_target_ratio = float(rng.uniform(0.32, 0.65))
-                        v_des = max(0.0, base_stream_v * self.shock_target_ratio)
+                        min_shock_v = (
+                            min(base_stream_v, max(0.0, float(traffic.congestion_min_speed_mps) * w_spd))
+                            if traffic is not None
+                            else 0.0
+                        )
+                        v_des = max(min_shock_v, base_stream_v * self.shock_target_ratio)
                 else:
                     v_des = max(0.0, base_stream_v + self.ou_noise)
             else:
                 v_des = max(0.0, base_stream_v + self.ou_noise)
 
-        # Smooth physical lead-car longitudinal dynamics (scaled by road friction)
+        # Smooth physical lead-car longitudinal dynamics (scaled by road friction, never pushed forward by ego)
         a_cmd = np.clip((v_des - self.v) / 2.8, -2.8 * w_dec, 2.0 * w_acc)
         self.a = float(np.clip(a_cmd, self.a - 2.0 * dt, self.a + 2.0 * dt))
         v_next = max(0.0, self.v + self.a * dt)
-        self.s = max(self.s + 0.5 * (self.v + v_next) * dt, ego_s + self.veh_length_m + 1.2)
+        self.s = self.s + 0.5 * (self.v + v_next) * dt
         self.v = v_next
 
         # Multi-vehicle smoothed stream velocity (calm drivers look ~28 s / 5-6 cars ahead)
@@ -402,7 +471,7 @@ class VirtualLeadVehicle:
         alpha_smooth = min(1.0, dt / tau_smooth)
         self.stream_mean_v = (1.0 - alpha_smooth) * self.stream_mean_v + alpha_smooth * self.v
 
-        gap = max(1.0, self.s - ego_s - self.veh_length_m)
+        gap = self.s - ego_s - self.veh_length_m
         if gap > 95.0 and local_cong < engage_thresh:
             self.active = False
             return False, 1e6, eff_v_lim, eff_v_lim
@@ -457,8 +526,12 @@ def idm_follow_accel(
             # Calm drivers hold near the steady platoon flow instead of lunging into transient openings
             platoon_margin = (0.4 + 2.8 * (1.0 - calm_w))
             v_des_eff = min(v_target, max(v_stream_smooth + platoon_margin, v_lead_eff + 0.4))
-        elif aggressive_surge_mps > 0.0 and gap_m > style.idm_min_gap_m + v * style.idm_headway_s * 1.15:
-            # Aggressive drivers accelerate impatiently into brief openings before braking late
+        elif (
+            aggressive_surge_mps > 0.0
+            and gap_m > style.idm_min_gap_m + v * style.idm_headway_s * 1.35 + 4.0
+            and v < v_lead + 3.0
+        ):
+            # Aggressive drivers accelerate impatiently only into genuine open headway before braking late
             v_des_eff = min(v_target + aggressive_surge_mps, v_target * 1.15)
 
     dv = v - v_lead_eff
@@ -471,12 +544,14 @@ def idm_follow_accel(
         v * style.idm_headway_s + (v * dv * dv_gain) / (2.0 * math.sqrt(a_nom_eff * b_nom_eff)),
     )
     free_term = (v / max(v_des_eff, 0.5)) ** 4
-    interact_term = (s_star / max(gap_m, 0.8)) ** 2
+    interact_term = (s_star / max(gap_m, 0.4)) ** 2
     a_idm = a_nom_eff * (1.0 - free_term - interact_term)
 
     # Physical braking required to avoid closing past jam gap (always uses true immediate v_lead)
     dv_true = max(0.0, v - v_lead)
-    net_clear = max(0.6, gap_m - style.idm_min_gap_m)
+    net_clear = max(0.35, gap_m - style.idm_min_gap_m)
     a_kin = -(dv_true ** 2) / (2.0 * net_clear)
-    a_floor = -min(style.max_decel_mps2, max(b_nom_eff * (0.88 + 0.32 * (1.0 - calm_w)), abs(a_kin) * 1.30))
+    if gap_m < style.idm_min_gap_m + 1.0 and dv_true > 0.05:
+        a_idm = min(a_idm, a_kin * 1.35)
+    a_floor = -min(style.max_decel_mps2, max(b_nom_eff * (0.88 + 0.32 * (1.0 - calm_w)), abs(a_kin) * 1.35))
     return float(np.clip(a_idm, a_floor, style.max_accel_mps2))

@@ -895,6 +895,7 @@ def _plan_vehicle_road_trip_stops(
         vehicle=vehicle,
         init_ev_frac=init_ev_frac,
         init_fuel_frac=1.0,
+        stop_on_empty=False,
     )
     if preview.lat is None or preview.lon is None or len(preview.time_s) < 10:
         return [], {}
@@ -987,7 +988,7 @@ def _plan_vehicle_road_trip_stops(
 
         rem_kwh = vehicle.usable_ev_kwh * float(np.clip(init_ev_frac, 0.05, 1.0))
         buf_mi = float(rng.uniform(vehicle.long_trip_ev_buffer_min_mi, vehicle.long_trip_ev_buffer_max_mi))
-        min_buf_kwh = (0.18 * vehicle.usable_ev_kwh) if total_mi > 350.0 else 0.0
+        min_buf_kwh = (0.20 * vehicle.usable_ev_kwh) if total_mi > 350.0 else 0.0
         buf_kwh = max(min_buf_kwh, buf_mi * avg_kwh_per_mi)
         last_stop_mi = 0.0
 

@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any, Literal
 
 import numpy as np
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
+
+_TRAPZ = getattr(np, "trapezoid", None) or getattr(np, "trapz")
 
 
 class GeoPoint(BaseModel):
@@ -234,6 +237,20 @@ class VehicleSpec(BaseModel):
     aux_cold_scale: float = Field(default=1.0, ge=0.0, le=40.0)
     aux_hot_scale: float = Field(default=1.0, ge=0.0, le=15.0)
 
+    @model_validator(mode="after")
+    def _populate_default_capacities(self) -> "VehicleSpec":
+        """Ensure bare VehicleSpec() defaults have non-zero pack/tank capacities matching rated range."""
+        if self.vehicle_type in ("bev", "phev") and self.ev_range_mi > 0.0 and self.usable_ev_kwh <= 0.0:
+            # Estimate usable pack kWh from EPA road-load coefficients at 55 mph composite speed
+            v_mph = 55.0
+            f_n = (self.road_load_a_lbf + self.road_load_b_lbf_per_mph * v_mph + self.road_load_c_lbf_per_mph2 * v_mph * v_mph) * 4.4482216
+            wh_per_mi = max(210.0, (f_n * 1609.344 / 3600.0) / 0.83 + 22.0)
+            self.usable_ev_kwh = round((self.ev_range_mi * wh_per_mi) / 1000.0, 2)
+        if self.vehicle_type in ("ice", "hybrid", "phev") and self.fuel_range_mi > 0.0 and self.usable_fuel_gal <= 0.0:
+            eff_mpg = 38.0 if self.vehicle_type in ("hybrid", "phev") else 26.0
+            self.usable_fuel_gal = round(self.fuel_range_mi / eff_mpg, 2)
+        return self
+
 
 class StationRecord(BaseModel):
     """A real-world refueling or EV charging station discovered along a route or corridor."""
@@ -299,16 +316,26 @@ class DriveCycle:
     def distance_m(self) -> float:
         if len(self.time_s) < 2:
             return 0.0
-        return float(np.trapezoid(self.vel_mps, self.time_s))
+        return float(_TRAPZ(self.vel_mps, self.time_s))
 
     def resample(self, dt_s: float = 0.05) -> "DriveCycle":
-        """Resample onto a uniform fixed time step (e.g. 0.05 s / 20 Hz)."""
+        """Resample onto a uniform fixed time step (e.g. 0.05 s / 20 Hz) with smooth C1 PCHIP velocity upsampling."""
+        if not math.isfinite(dt_s) or dt_s <= 0.0:
+            raise ValueError(f"dt_s must be finite and > 0, got {dt_s!r}")
         if abs(dt_s - self.dt_s) < 1e-9:
             return self
         t0, t1 = float(self.time_s[0]), float(self.time_s[-1])
         n = int(np.floor((t1 - t0) / dt_s + 1e-9)) + 1
         t_new = t0 + np.arange(n, dtype=float) * dt_s
-        v_new = np.maximum(0.0, np.interp(t_new, self.time_s, self.vel_mps))
+        if dt_s < self.dt_s - 1e-9 and len(self.time_s) >= 4 and bool(np.all(np.diff(self.time_s) > 0.0)):
+            from scipy.interpolate import PchipInterpolator
+
+            pchip_v = PchipInterpolator(self.time_s, self.vel_mps)
+            v_new = np.maximum(0.0, pchip_v(t_new))
+            # Preserve exact standstill zeros cleanly at start/end/dwells
+            v_new = np.where(v_new < 1e-4, 0.0, v_new)
+        else:
+            v_new = np.maximum(0.0, np.interp(t_new, self.time_s, self.vel_mps))
         g_new = np.interp(t_new, self.time_s, self.grade_pct)
         temp_new = np.interp(t_new, self.time_s, self.ambient_temp_c)
         a_new = np.gradient(v_new, dt_s) if n > 1 else np.zeros(n, dtype=float)
@@ -382,7 +409,7 @@ class DriveCycle:
 
         # Relative Positive Acceleration (RPA): int(v * max(0, a) dt) / distance
         if len(v) > 1 and dist_m > 1.0:
-            rpa = float(np.trapezoid(v * np.maximum(0.0, a), self.time_s) / dist_m)
+            rpa = float(_TRAPZ(v * np.maximum(0.0, a), self.time_s) / dist_m)
         else:
             rpa = 0.0
 
@@ -412,10 +439,20 @@ class DriveCycle:
         max_accel_mps2: float = 6.0,
         max_decel_mps2: float = 8.0,
         max_grade_pct: float = 18.0,
+        max_jerk_p99_mps3: float = 8.0,
+        max_jerk_peak_mps3: float = 25.0,
     ) -> list[str]:
         """Return a list of physical validity violations (empty means valid)."""
         errors: list[str] = []
+        if not math.isfinite(self.dt_s) or self.dt_s <= 0.0:
+            errors.append(f"dt_s must be finite and > 0, got {self.dt_s!r}")
+
         n = len(self.time_s)
+        if not np.all(np.isfinite(self.time_s)):
+            errors.append("time_s contains NaN or Inf")
+
+        core_len_ok = True
+        core_finite_ok = bool(np.all(np.isfinite(self.time_s)))
         for name, arr in [
             ("vel_mps", self.vel_mps),
             ("accel_mps2", self.accel_mps2),
@@ -424,13 +461,56 @@ class DriveCycle:
         ]:
             if len(arr) != n:
                 errors.append(f"{name} length {len(arr)} != time_s length {n}")
+                core_len_ok = False
             if not np.all(np.isfinite(arr)):
                 errors.append(f"{name} contains NaN or Inf")
+                core_finite_ok = False
+
+        # Validate all populated optional channels for matching length and finiteness
+        for name in (
+            "lat",
+            "lon",
+            "speed_limit_mps",
+            "elevation_m",
+            "plugged_in",
+            "charger_kw",
+            "refueling",
+            "wheel_power_kw",
+            "aux_power_kw",
+            "battery_temp_c",
+            "headwind_mps",
+            "crosswind_mps",
+            "est_range_mi",
+            "ev_range_rem_mi",
+            "fuel_range_rem_mi",
+            "energy_pct",
+        ):
+            opt_arr = getattr(self, name)
+            if opt_arr is not None:
+                if len(opt_arr) != n:
+                    errors.append(f"{name} length {len(opt_arr)} != time_s length {n}")
+                if not np.all(np.isfinite(opt_arr)):
+                    errors.append(f"{name} contains NaN or Inf")
+
+        if self.metadata.get("truncated"):
+            errors.append("cycle was truncated before reaching destination")
+
         if n < 2:
             errors.append("cycle has fewer than 2 samples")
             return errors
-        if np.any(np.diff(self.time_s) <= 0):
+        if not core_len_ok or not core_finite_ok:
+            return errors
+
+        dt_diffs = np.diff(self.time_s)
+        if np.any(dt_diffs <= 0.0):
             errors.append("time_s is not strictly increasing")
+            return errors
+
+        if not self.metadata.get("variable_step") and math.isfinite(self.dt_s) and self.dt_s > 0.0:
+            max_dt_err = float(np.max(np.abs(dt_diffs - self.dt_s)))
+            if max_dt_err > max(1e-3, 0.05 * self.dt_s):
+                errors.append(f"non-uniform time_s or dt_s mismatch: max |diff(time_s) - dt_s| = {max_dt_err:.4f} s")
+
         if float(np.min(self.vel_mps)) < -1e-6:
             errors.append(f"negative velocity detected: {float(np.min(self.vel_mps)):.3f} m/s")
         if float(np.max(self.vel_mps)) > max_speed_mps:
@@ -441,8 +521,19 @@ class DriveCycle:
             errors.append(f"decel exceeds -{max_decel_mps2} m/s^2: {float(np.min(self.accel_mps2)):.2f}")
         if float(np.max(np.abs(self.grade_pct))) > max_grade_pct:
             errors.append(f"grade exceeds +/-{max_grade_pct}%: {float(np.max(np.abs(self.grade_pct))):.2f}%")
+
+        # Bounded jerk check (p99 and peak)
+        if n >= 3:
+            jerk = np.diff(self.accel_mps2) / dt_diffs
+            jerk_p99 = float(np.percentile(np.abs(jerk), 99))
+            jerk_peak = float(np.max(np.abs(jerk)))
+            if jerk_p99 > max_jerk_p99_mps3:
+                errors.append(f"p99 jerk exceeds {max_jerk_p99_mps3} m/s^3: {jerk_p99:.2f}")
+            if jerk_peak > max_jerk_peak_mps3:
+                errors.append(f"peak jerk exceeds {max_jerk_peak_mps3} m/s^3: {jerk_peak:.2f}")
+
         # Kinematic consistency check: compare integral of accel to velocity delta
-        v_from_a = self.vel_mps[0] + np.cumsum(0.5 * (self.accel_mps2[:-1] + self.accel_mps2[1:]) * np.diff(self.time_s))
+        v_from_a = self.vel_mps[0] + np.cumsum(0.5 * (self.accel_mps2[:-1] + self.accel_mps2[1:]) * dt_diffs)
         max_v_err = float(np.max(np.abs(v_from_a - self.vel_mps[1:])))
         if max_v_err > 1.5:
             errors.append(f"kinematic mismatch between vel and accel: max error {max_v_err:.2f} m/s")

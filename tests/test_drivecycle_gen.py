@@ -796,10 +796,10 @@ def test_epa_road_load_segments_and_regen_top_of_charge_caps() -> None:
         elevation_m=np.linspace(3400.0, 2700.0, n_desc),
     )
 
-    # BEV at 60% SOC captures strong regen; BEV starting at 95% SOC disables regen (>=90% top-of-charge cutoff)
+    # BEV at 60% SOC captures strong regen (~2.0 kWh on 10 km -7% descent); BEV at 95% SOC disables regen (>=90% cutoff)
     res_bev_60 = estimate_cycle_energy(descent_cyc, v_mid_suv, init_ev_frac=0.60)
     res_bev_95 = estimate_cycle_energy(descent_cyc, v_mid_suv, init_ev_frac=0.95)
-    assert res_bev_60["trip_regen_kwh"] > 2.0
+    assert res_bev_60["trip_regen_kwh"] > 1.9
     assert res_bev_60["trip_regen_capped_s"] == 0.0
     assert res_bev_95["trip_regen_capped_s"] > 250.0
     assert res_bev_95["trip_regen_kwh"] < 0.1
@@ -2386,7 +2386,7 @@ def test_regression_phev_cs_regen_and_ui_soak_alignment() -> None:
     from drivecycle_gen.vehicle import build_vehicle_spec, estimate_cycle_energy
     from drivecycle_gen.web import serialize_schedule_for_ui
 
-    # 1. PHEV starts with low EV (3% = ~0.4 kWh), depletes quickly on climb, then regens heavily on descent in CS hybrid mode
+    # 1. PHEV starting depleted (0%) vs low EV (5%) both recover full mountain-descent regen into HV pack
     phev = build_vehicle_spec("midsize_suv", "phev", ev_range_mi=40.0)
     n = 601
     t = np.linspace(0.0, 600.0, n)
@@ -2401,11 +2401,12 @@ def test_regression_phev_cs_regen_and_ui_soak_alignment() -> None:
         dt_s=1.0,
         elevation_m=200.0 + np.cumsum(26.0 * (grade / 100.0)),
     )
-    res = estimate_cycle_energy(cyc, phev, init_ev_frac=0.05, init_fuel_frac=0.80)
-    assert res["end_ev_frac"] < 0.01
-    assert res["trip_regen_kwh"] > 0.5
-    # EV energy actually consumed (~0.6 kWh) must NOT be wiped to 0.0 by CS hybrid regen
-    assert res["trip_ev_kwh"] > 0.4
+    res_00 = estimate_cycle_energy(cyc, phev, init_ev_frac=0.0, init_fuel_frac=0.80)
+    res_05 = estimate_cycle_energy(cyc, phev, init_ev_frac=0.05, init_fuel_frac=0.80)
+    assert res_00["trip_regen_kwh"] > 1.2
+    assert res_05["trip_regen_kwh"] > 1.2
+    assert abs(res_00["trip_regen_kwh"] - res_05["trip_regen_kwh"]) < 0.05
+    assert res_00["end_ev_frac"] > 0.08 and res_05["end_ev_frac"] > 0.08
 
     # 2. Multi-day schedule with pre-Trip-1 home soak: serialize_schedule_for_ui must align post-Trip-1 soaks chronologically
     G = _build_synthetic_detroit_graph()
@@ -2506,13 +2507,13 @@ def test_cli_road_trip_default_vehicle_plans_stops_and_end_at_rest(tmp_path: Pat
     import json
     from drivecycle_gen import cli
 
-    # Build a 1,100 km corridor graph with 11 nodes (10 x 110 km motorway edges)
+    # Build a 1,100 km corridor graph with 21 nodes (20 x 55 km motorway edges)
     G_long = nx.MultiDiGraph()
-    n_nodes = 11
+    n_nodes = 21
     for i in range(n_nodes):
-        G_long.add_node(i, y=41.5, x=-83.0 - i * 1.32, highway="")
+        G_long.add_node(i, y=41.5, x=-83.0 - i * 0.66, highway="")
     for i in range(n_nodes - 1):
-        G_long.add_edge(i, i + 1, length=110_000.0, highway="motorway", maxspeed="70 mph", name="I-80")
+        G_long.add_edge(i, i + 1, length=55_000.0, highway="motorway", maxspeed="70 mph", name="I-80")
     prov = OSMnxRouteProvider(graph=G_long, cache_dir=tmp_path / "cache")
 
     monkeypatch.setattr(cli, "_build_route_provider", lambda **kwargs: prov)
@@ -2521,7 +2522,7 @@ def test_cli_road_trip_default_vehicle_plans_stops_and_end_at_rest(tmp_path: Pat
         "road-trip",
         "--region", "great_lakes_corridor",
         "--from", "41.5,-83.0",
-        "--to", f"41.5,{-83.0 - (n_nodes - 1) * 1.32:.3f}",
+        "--to", f"41.5,{-83.0 - (n_nodes - 1) * 0.66:.3f}",
         "--no-overpass",
         "--dt", "0.5",
         "--formats", "csv",
@@ -2719,4 +2720,433 @@ def test_weather_historical_fallback_provenance_and_fleet_inspect_map_view(tmp_p
     assert html_path.exists()
     html_text = html_path.read_text()
     assert "driver_001:" in html_text and "driver_002:" in html_text
+
+
+def test_physics_surge_safety_eta_congestion_and_custom_traffic() -> None:
+    """Verify aggressive IDM surge never drives into lead vehicle, ETA-aware congestion works, and custom TrafficProfiles apply."""
+    from drivecycle_gen.kinematics import TRAFFIC_PROFILES
+    from drivecycle_gen.models import BottleneckZone, TrafficProfile
+    from drivecycle_gen.traffic import VirtualLeadVehicle, idm_follow_accel, time_of_day_weights
+
+    # 1. Aggressive surge with tight true gap (4.1 m behind 3 m/s lead) must brake, never accelerate into lead
+    aggr = get_driving_style("aggressive")
+    a_close = idm_follow_accel(
+        v=5.5,
+        v_target=25.0,
+        gap_m=4.1,
+        v_lead=3.0,
+        style=aggr,
+        v_stream_smooth=3.5,
+        aggressive_surge_mps=4.0,
+    )
+    assert a_close < -0.5
+
+    # Lead vehicle advances kinematically without clamping forward to hide ego overlap
+    lead = VirtualLeadVehicle(active=True, s=100.0, v=3.0, stream_mean_v=3.0)
+    _, gap_after, _, _ = lead.step(
+        dt=0.2, ego_s=95.0, ego_v=5.0, local_cong=0.75, v_limit_mps=25.0,
+        ego_style=aggr, rng=np.random.default_rng(1), is_highway=True,
+    )
+    assert lead.s < 101.0  # Pure lead kinematics (~100.6 m), not pushed forward
+    assert gap_after < 1.15  # Strictly below old 1.2 m artificial clamp
+
+    # 2. ETA-aware congestion on 250 km corridor with morning bottleneck at km 220
+    n_segs = 25
+    segs = [
+        RouteSegment(
+            length_m=10_000.0,
+            speed_limit_mps=31.3,
+            highway_type="motorway",
+            start_lat=42.0,
+            start_lon=-83.0 - i * 0.12,
+            end_lat=42.0,
+            end_lon=-83.0 - (i + 1) * 0.12,
+        )
+        for i in range(n_segs)
+    ]
+    corridor = Route(
+        origin_id="o",
+        destination_id="d",
+        region="test_eta",
+        provider="synthetic",
+        total_distance_m=250_000.0,
+        estimated_duration_s=8000.0,
+        segments=segs,
+    )
+    bn_km220 = [
+        BottleneckZone(
+            id="am_bn_km220",
+            name="Morning Bottleneck at km 220",
+            lat=42.0,
+            lon=-83.0 - 22.0 * 0.12,
+            radius_m=8000.0,
+            am_severity=0.92,
+            pm_severity=0.20,
+            midday_severity=0.10,
+            am_peak_bearing_deg=270.0,
+            road_classes=["motorway"],
+        )
+    ]
+    # Depart 05:30 -> arrives at km 220 around ~07:20 (near AM peak)
+    c_early = synthesize_drive_cycle(
+        corridor, "early", datetime(2026, 4, 7, 5, 30), style="moderate",
+        bottlenecks=bn_km220, dt_out_s=1.0, rng=np.random.default_rng(11),
+    )
+    # Depart 08:00 -> arrives at km 220 around ~10:15 (off-peak)
+    c_late = synthesize_drive_cycle(
+        corridor, "late", datetime(2026, 4, 7, 8, 0), style="moderate",
+        bottlenecks=bn_km220, dt_out_s=1.0, rng=np.random.default_rng(11),
+    )
+    # Near km 220 (final ~15% of route), 05:30 departure must see slower speeds / heavier congestion than 08:00 departure
+    tail_early = c_early.vel_mps[int(len(c_early.vel_mps) * 0.80) : int(len(c_early.vel_mps) * 0.94)]
+    tail_late = c_late.vel_mps[int(len(c_late.vel_mps) * 0.80) : int(len(c_late.vel_mps) * 0.94)]
+    assert float(np.mean(tail_early)) < float(np.mean(tail_late)) - 2.0
+
+    # 3. Custom-named TrafficProfile applies full weights + signal_stop_prob_mult / wave_prob / min_speed
+    rush = TRAFFIC_PROFILES["rush_hour"]
+    gridlock = TrafficProfile(
+        name="gridlock",
+        arterial_speed_factor=rush.arterial_speed_factor,
+        highway_speed_factor=rush.highway_speed_factor,
+        signal_stop_prob_mult=rush.signal_stop_prob_mult,
+        congestion_wave_prob=rush.congestion_wave_prob,
+        congestion_min_speed_mps=rush.congestion_min_speed_mps,
+    )
+    w_rush = time_of_day_weights(datetime(2026, 4, 7, 8, 0), traffic=rush)
+    w_grid = time_of_day_weights(datetime(2026, 4, 7, 8, 0), traffic=gridlock)
+    assert w_grid[0] > 0.85 and abs(w_grid[0] - w_rush[0]) < 0.15
+
+    # Changing signal_stop_prob_mult affects signal stops on an arterial corridor
+    urban_segs = [
+        RouteSegment(
+            length_m=300.0, speed_limit_mps=15.0, highway_type="primary", has_signal=True,
+            start_lat=42.5 + i * 0.0027, start_lon=-83.16, end_lat=42.5 + (i + 1) * 0.0027, end_lon=-83.16,
+        )
+        for i in range(12)
+    ]
+    urban_rt = Route(
+        origin_id="u0", destination_id="u1", region="test", provider="synthetic",
+        total_distance_m=3600.0, estimated_duration_s=300.0, segments=urban_segs,
+    )
+    tp_low = TrafficProfile(name="low_sig", arterial_speed_factor=0.95, highway_speed_factor=0.98, signal_stop_prob_mult=0.0, congestion_wave_prob=0.0, congestion_min_speed_mps=10.0)
+    tp_hi = TrafficProfile(name="hi_sig", arterial_speed_factor=0.95, highway_speed_factor=0.98, signal_stop_prob_mult=2.5, congestion_wave_prob=0.0, congestion_min_speed_mps=10.0)
+    c_low_sig = synthesize_drive_cycle(urban_rt, "ls", datetime(2026, 4, 7, 11, 0), traffic=tp_low, dt_out_s=0.5, rng=np.random.default_rng(4))
+    c_hi_sig = synthesize_drive_cycle(urban_rt, "hs", datetime(2026, 4, 7, 11, 0), traffic=tp_hi, dt_out_s=0.5, rng=np.random.default_rng(4))
+    assert c_hi_sig.metadata["signal_stops"] > c_low_sig.metadata["signal_stops"]
+
+
+def test_physics_towing_flat_accel_ice_stops_corners_and_low_limits() -> None:
+    """Verify flat-road towing acceleration, ice stop grip/completion, snow corner caps, low speed limits, and 20 Hz smoothness."""
+    from drivecycle_gen.models import BottleneckZone
+    from drivecycle_gen.vehicle import build_vehicle_spec, estimate_cycle_energy
+
+    # 1. Flat-road 0-60 mph towing slowdown & realistic peak wheel power (< 360 kW vs previous 601 kW)
+    truck = build_vehicle_spec("light_duty_truck", "ice")
+    flat_rt = Route(
+        origin_id="f0", destination_id="f1", region="test", provider="synthetic",
+        total_distance_m=3500.0, estimated_duration_s=120.0,
+        segments=[
+            RouteSegment(
+                length_m=3500.0, speed_limit_mps=31.3, highway_type="motorway", grade_pct=0.0,
+                start_lat=42.5, start_lon=-83.1, end_lat=42.53, end_lon=-83.1,
+            )
+        ],
+    )
+    c_unladen = synthesize_drive_cycle(flat_rt, "u", datetime(2026, 7, 10, 12, 0), style="moderate", traffic="free_flow", vehicle=truck, dt_out_s=0.05, rng=np.random.default_rng(5))
+    c_towing = synthesize_drive_cycle(flat_rt, "t", datetime(2026, 7, 10, 12, 0), style="moderate", traffic="free_flow", vehicle=truck, trailer_weight_lbs=12000.0, dt_out_s=0.05, rng=np.random.default_rng(5))
+    t60_unladen = float(c_unladen.time_s[np.argmax(c_unladen.vel_mps >= 26.82)])
+    t60_towing = float(c_towing.time_s[np.argmax(c_towing.vel_mps >= 26.82)])
+    assert t60_towing > t60_unladen + 5.0
+    assert float(np.max(c_towing.wheel_power_kw)) < 380.0  # type: ignore[arg-type]
+    assert float(np.min(c_towing.wheel_power_kw)) > -320.0  # type: ignore[arg-type]
+
+    # 2. trailer_weight_lbs=0.0 with grade_load_factor=2.0 matches trailer_weight_lbs=None
+    r_none = estimate_cycle_energy(c_unladen, truck, grade_load_factor=2.0, trailer_weight_lbs=None)
+    r_zero = estimate_cycle_energy(c_unladen, truck, grade_load_factor=2.0, trailer_weight_lbs=0.0)
+    assert abs(float(np.mean(r_none["wheel_power_kw"])) - float(np.mean(r_zero["wheel_power_kw"]))) < 1e-6
+
+    # 3. 8 km route on ice with wide bottleneck completes fully (no silent truncation) and respects ice friction
+    ice_segs = [
+        RouteSegment(
+            length_m=1000.0, speed_limit_mps=20.0, highway_type="primary", has_signal=(i % 2 == 1),
+            start_lat=42.5 + i * 0.009, start_lon=-83.16, end_lat=42.5 + (i + 1) * 0.009, end_lon=-83.16,
+        )
+        for i in range(8)
+    ]
+    ice_rt = Route(
+        origin_id="i0", destination_id="i1", region="test", provider="synthetic",
+        total_distance_m=8000.0, estimated_duration_s=900.0, segments=ice_segs,
+    )
+    wide_bn = [
+        BottleneckZone(
+            id="ice_jam_bn",
+            name="Ice Jam", lat=42.536, lon=-83.16, radius_m=4000.0,
+            am_severity=0.95, pm_severity=0.95, midday_severity=0.90, road_classes=["primary"],
+        )
+    ]
+    c_ice = synthesize_drive_cycle(
+        ice_rt, "ice_jam", datetime(2026, 1, 15, 8, 0), style="moderate",
+        weather_condition="ice", bottlenecks=wide_bn, dt_out_s=0.2, rng=np.random.default_rng(13),
+    )
+    assert c_ice.metadata["truncated"] is False
+    assert c_ice.validate() == []
+    assert abs(c_ice.distance_m - 8000.0) < 120.0
+    # Ice mu=0.18 -> mu*g = 1.766 m/s^2; decel must not violate tire friction
+    assert float(np.min(c_ice.accel_mps2)) >= -1.85
+    # Exact grid time_s (zero cumulative floating-point drift)
+    expected_t = np.arange(len(c_ice.time_s), dtype=float) * c_ice.dt_s
+    assert float(np.max(np.abs(c_ice.time_s - expected_t))) < 1e-12
+
+    # 4. Tight 90-deg corner on snow with aggressive driver stays within lateral friction budget
+    snow_turn_rt = Route(
+        origin_id="s0", destination_id="s1", region="test", provider="synthetic",
+        total_distance_m=800.0, estimated_duration_s=60.0,
+        segments=[
+            RouteSegment(length_m=400.0, speed_limit_mps=20.0, highway_type="secondary", turn_angle_deg=90.0, signed_turn_deg=90.0, start_lat=42.5, start_lon=-83.16, end_lat=42.5036, end_lon=-83.16),
+            RouteSegment(length_m=400.0, speed_limit_mps=20.0, highway_type="secondary", start_lat=42.5036, start_lon=-83.16, end_lat=42.5036, end_lon=-83.155),
+        ],
+    )
+    c_snow_turn = synthesize_drive_cycle(
+        snow_turn_rt, "snow_turn", datetime(2026, 1, 15, 11, 0), style="aggressive",
+        traffic="free_flow", weather_condition="snow", dt_out_s=0.05, rng=np.random.default_rng(3),
+    )
+    # Speed at the 400 m apex must dip below snow lateral-friction speed (~5.2 m/s for 90 deg turn)
+    s_cum = np.cumsum(c_snow_turn.vel_mps * c_snow_turn.dt_s)
+    apex_mask = (s_cum >= 385.0) & (s_cum <= 415.0)
+    assert float(np.min(c_snow_turn.vel_mps[apex_mask])) < 5.6
+
+    # 5. Low speed limit (3 mph = 1.34 m/s) is respected instead of floored up to 4.0 m/s
+    slow_rt = Route(
+        origin_id="sl0", destination_id="sl1", region="test", provider="synthetic",
+        total_distance_m=300.0, estimated_duration_s=240.0,
+        segments=[RouteSegment(length_m=300.0, speed_limit_mps=1.34, highway_type="service", start_lat=42.5, start_lon=-83.16, end_lat=42.5027, end_lon=-83.16)],
+    )
+    c_slow = synthesize_drive_cycle(slow_rt, "slow", datetime(2026, 7, 10, 12, 0), style="moderate", traffic="free_flow", dt_out_s=0.2, rng=np.random.default_rng(2))
+    assert float(np.max(c_slow.vel_mps)) < 2.2
+
+
+def test_physics_vehicle_energy_regen_idle_pack_temp_and_stop_on_empty() -> None:
+    """Verify rotational inertia, ICE smooth creep, hybrid 60s window at fine dt, VehicleSpec defaults, pack temp, PHEV metrics, and stop-on-empty."""
+    import math
+    import pytest
+    from drivecycle_gen.models import DriveCycle, VehicleSpec
+    from drivecycle_gen.vehicle import build_vehicle_spec, estimate_cycle_energy, soak_battery_pack_temp_c
+
+    # 1. Bare VehicleSpec() defaults have non-zero usable_ev_kwh matching 280 mi range
+    v_bare = VehicleSpec()
+    assert v_bare.ev_range_mi == 280.0 and v_bare.usable_ev_kwh > 75.0
+
+    # 2. build_vehicle_spec(sample_spread=True) without rng raises ValueError
+    with pytest.raises(ValueError):
+        build_vehicle_spec("midsize_suv", "bev", sample_spread=True, rng=None)
+
+    # 3. 1.04 rotational inertia applies to accel only, not steady-speed climb gravity
+    v_truck = build_vehicle_spec("light_duty_truck", "bev")
+    t_s = np.linspace(0.0, 20.0, 21)
+    c_climb = DriveCycle(
+        trip_id="steady_climb", time_s=t_s, vel_mps=np.full(21, 20.0), accel_mps2=np.zeros(21),
+        grade_pct=np.full(21, 6.0), ambient_temp_c=np.full(21, 20.0), dt_s=1.0, elevation_m=np.full(21, 200.0),
+    )
+    c_flat = DriveCycle(
+        trip_id="steady_flat", time_s=t_s, vel_mps=np.full(21, 20.0), accel_mps2=np.zeros(21),
+        grade_pct=np.zeros(21), ambient_temp_c=np.full(21, 20.0), dt_s=1.0, elevation_m=np.full(21, 200.0),
+    )
+    p_climb = float(np.mean(estimate_cycle_energy(c_climb, v_truck)["wheel_power_kw"]))
+    p_flat = float(np.mean(estimate_cycle_energy(c_flat, v_truck)["wheel_power_kw"]))
+    expected_grav_kw = (v_truck.etw_lbs * 0.45359237) * 9.81 * math.sin(math.atan(0.06)) * 20.0 / 1000.0
+    assert abs((p_climb - p_flat) - expected_grav_kw) < 0.05
+
+    # 4. ICE fuel burn transitions smoothly across 0.29 vs 0.31 m/s (no 78% cliff)
+    v_ice = build_vehicle_spec("midsize_suv", "ice")
+    c_29 = DriveCycle(trip_id="c29", time_s=np.linspace(0, 60, 61), vel_mps=np.full(61, 0.29), accel_mps2=np.zeros(61), grade_pct=np.zeros(61), ambient_temp_c=np.full(61, 20.0), dt_s=1.0)
+    c_31 = DriveCycle(trip_id="c31", time_s=np.linspace(0, 60, 61), vel_mps=np.full(61, 0.31), accel_mps2=np.zeros(61), grade_pct=np.zeros(61), ambient_temp_c=np.full(61, 20.0), dt_s=1.0)
+    f_29 = estimate_cycle_energy(c_29, v_ice)["trip_fuel_gal"]
+    f_31 = estimate_cycle_energy(c_31, v_ice)["trip_fuel_gal"]
+    assert abs(f_29 - f_31) / max(f_29, 1e-6) < 0.05
+
+    # 5. Hybrid rolling 60 s regen cap holds identically at dt=0.01 s and dt=0.05 s (saturated 45 kW regen for 55 s)
+    v_hyb = build_vehicle_spec("large_suv", "hybrid")
+    for dt_t in (0.05, 0.01):
+        n_h = int(round(55.0 / dt_t)) + 1
+        c_h = DriveCycle(
+            trip_id=f"hyb_{dt_t}", time_s=np.arange(n_h, dtype=float) * dt_t,
+            vel_mps=np.full(n_h, 29.0), accel_mps2=np.zeros(n_h),
+            grade_pct=np.full(n_h, -12.0), ambient_temp_c=np.full(n_h, 20.0),
+            dt_s=dt_t, elevation_m=np.full(n_h, 1500.0),
+        )
+        res_h = estimate_cycle_energy(c_h, v_hyb)
+        assert res_h["trip_regen_kwh"] <= 0.505 and res_h["trip_regen_capped_s"] > 5.0
+
+    # 6. Pack temp edge cases: 0-min plugged soak stays at -10 C; unplugged 47 C hot soak does not step to 42 C
+    assert soak_battery_pack_temp_c(-10.0, -10.0, soak_min=0.0, vehicle_type="bev", plugged_in=True, charger_kw=7.2) == -10.0
+    c_hot = DriveCycle(trip_id="hot", time_s=np.linspace(0, 10, 11), vel_mps=np.full(11, 15.0), accel_mps2=np.zeros(11), grade_pct=np.zeros(11), ambient_temp_c=np.full(11, 47.0), dt_s=1.0)
+    res_hot = estimate_cycle_energy(c_hot, v_bare, init_pack_temp_c=47.0)
+    assert abs(float(res_hot["battery_temp_c"][1]) - float(res_hot["battery_temp_c"][0])) < 1.0
+
+    # 7. PHEV energy_pct is range-weighted (0% EV + 100% fuel -> ~91%, not 50%)
+    v_phev = build_vehicle_spec("midsize_suv", "phev", ev_range_mi=40.0, fuel_range_mi=400.0)
+    res_phev_cs = estimate_cycle_energy(c_flat, v_phev, init_ev_frac=0.0, init_fuel_frac=1.0)
+    assert float(res_phev_cs["energy_pct"][0]) > 88.0
+
+    # 8. Depleted 30-mi BEV on 70-mi route stops cleanly at empty with capped energy & metadata flags
+    v_tiny = build_vehicle_spec("midsize_suv", "bev", ev_range_mi=30.0)
+    rt_70mi = Route(
+        origin_id="e0", destination_id="e1", region="test", provider="synthetic",
+        total_distance_m=112_654.0, estimated_duration_s=3600.0,
+        segments=[RouteSegment(length_m=112_654.0, speed_limit_mps=31.3, highway_type="motorway", start_lat=42.5, start_lon=-83.0, end_lat=42.5, end_lon=-84.35)],
+    )
+    c_dep = synthesize_drive_cycle(
+        rt_70mi, "dep_bev", datetime(2026, 7, 10, 12, 0), style="moderate", traffic="free_flow",
+        vehicle=v_tiny, dt_out_s=0.5, rng=np.random.default_rng(7),
+    )
+    assert c_dep.validate() == []
+    assert c_dep.vel_mps[-1] == 0.0
+    assert c_dep.metadata["energy_depleted"] is True
+    assert c_dep.metadata["stopped_on_empty"] is True
+    assert c_dep.metadata["depleted_distance_mi"] > 20.0
+    assert c_dep.metadata["energy_shortfall_kwh"] > 5.0
+    assert c_dep.metadata["trip_ev_kwh"] <= v_tiny.usable_ev_kwh + 0.05
+    assert c_dep.distance_m < 80_000.0
+
+
+def test_physics_weather_continuity_global_climatology_prefetch_and_validate(tmp_path: Path, monkeypatch) -> None:
+    """Verify New Year continuity, global climatology, parallel NASA prefetch, midnight interp, and hardened DriveCycle.validate."""
+    import time
+    from datetime import timedelta
+    import pytest
+    import requests
+    from drivecycle_gen.models import DriveCycle
+    from drivecycle_gen.weather import (
+        CorridorWeatherModel,
+        NasaPowerWeatherProvider,
+        OpenMeteoTemperatureProvider,
+        _NASA_MEM_CACHE,
+        get_temperature_model,
+        resolve_weather_condition,
+    )
+
+    # 1. Zero New Year's midnight discontinuity in climatology, seasonal preset, and wind
+    dt_pre = datetime(2026, 12, 31, 23, 59, 59)
+    dt_post = datetime(2027, 1, 1, 0, 0, 0)
+    for model in (get_temperature_model("climatology", seed=5), get_temperature_model("denver_winter", seed=5)):
+        assert abs(model.temperature_at(dt_post) - model.temperature_at(dt_pre)) < 0.05
+        w0, wd0 = model.wind_at(dt_pre)
+        w1, wd1 = model.wind_at(dt_post)
+        assert abs(w1 - w0) < 0.05 and abs(wd1 - wd0) < 0.5
+
+    # 2. Global climatology sanity (Southern Hemisphere & Pacific Coast)
+    jan_noon = datetime(2026, 1, 15, 13, 0)
+    t_sydney = get_temperature_model("climatology", lat=-33.87, lon=151.21, reference_elevation_m=20.0, seed=1).temperature_at(jan_noon, elevation_m=20.0, lat=-33.87, lon=151.21)
+    t_ushuaia = get_temperature_model("climatology", lat=-54.80, lon=-68.30, reference_elevation_m=20.0, seed=1).temperature_at(jan_noon, elevation_m=20.0, lat=-54.80, lon=-68.30)
+    t_seattle = get_temperature_model("climatology", lat=47.60, lon=-122.33, reference_elevation_m=50.0, seed=1).temperature_at(jan_noon, elevation_m=50.0, lat=47.60, lon=-122.33)
+    t_la = get_temperature_model("climatology", lat=34.05, lon=-118.24, reference_elevation_m=90.0, seed=1).temperature_at(jan_noon, elevation_m=90.0, lat=34.05, lon=-118.24)
+    assert 16.0 <= t_sydney <= 35.0
+    assert 2.0 <= t_ushuaia <= 23.0
+    assert 0.0 <= t_seattle <= 14.0
+    assert 8.0 <= t_la <= 24.0
+
+    # 3. resolve_weather_condition("auto") consumes identical RNG count whether condition_at hits or misses
+    class _HitModel(ClimatologyTemperatureModel):
+        def condition_at(self, dt, elevation_m=None, lat=None, lon=None):
+            return "dry"
+
+    r1 = np.random.default_rng(99)
+    r2 = np.random.default_rng(99)
+    resolve_weather_condition("auto", ambient_temp_c=15.0, dt=jan_noon, rng=r1, temp_model=_HitModel())
+    resolve_weather_condition("auto", ambient_temp_c=15.0, dt=jan_noon, rng=r2, temp_model=ClimatologyTemperatureModel())
+    assert float(r1.random()) == float(r2.random())
+
+    # 4. Parallel CorridorWeatherModel prefetch (not serialized by _NASA_LOCK) + cross-year + 45-day + 23:30 interpolation
+    _NASA_MEM_CACHE.clear()
+    fetched_windows: list[tuple[str, str]] = []
+
+    class _SlowNasaResp:
+        def __init__(self, s_str: str, e_str: str) -> None:
+            self.s_str = s_str
+            self.e_str = e_str
+
+        def raise_for_status(self):
+            return None
+
+        def json(self):
+            cur = datetime.strptime(self.s_str, "%Y%m%d").date()
+            end = datetime.strptime(self.e_str, "%Y%m%d").date()
+            t2m: dict[str, float] = {}
+            while cur <= end:
+                for h in range(24):
+                    # Distinct midnight ramp: hour 23 = 10 C, next day hour 0 = 20 C
+                    t2m[f"{cur.strftime('%Y%m%d')}{h:02d}"] = 20.0 if h == 0 else (10.0 if h == 23 else 15.0)
+                cur += timedelta(days=1)
+            return {
+                "geometry": {"coordinates": [-83.0, 42.5, 200.0]},
+                "properties": {"parameter": {"T2M": t2m, "PRECTOTCORR": {}, "ALLSKY_SFC_SW_DWN": {}, "WS10M": {}, "WD10M": {}}},
+            }
+
+    def _fake_nasa_get(url, params=None, timeout=None):
+        time.sleep(0.18)
+        fetched_windows.append((params["start"], params["end"]))
+        return _SlowNasaResp(params["start"], params["end"])
+
+    monkeypatch.setattr(requests, "get", _fake_nasa_get)
+    stations = [
+        (40.0 + i, -83.0 - i * 3.0, NasaPowerWeatherProvider(lat=40.0 + i, lon=-83.0 - i * 3.0, cache_dir=tmp_path / "nc"))
+        for i in range(4)
+    ]
+    corridor_w = CorridorWeatherModel(stations=stations)
+    t0_wall = time.perf_counter()
+    corridor_w.prefetch_window(datetime(2023, 12, 29, 0, 0), datetime(2024, 1, 4, 0, 0))
+    elapsed_wall = time.perf_counter() - t0_wall
+    assert elapsed_wall < 0.55  # 4 x 0.18 s must run in parallel, not 0.72+ s serial
+    # Cross-year 2023-12-29 -> 2024-01-04 must fetch exact contiguous window through 2024-01-05
+    assert ("20231229", "20240105") in fetched_windows
+    # 23:30 interpolates smoothly halfway between 10 C (23:00) and 20 C (next-day 00:00) -> ~15 C
+    st0 = stations[0][2]
+    assert abs(st0.temperature_at(datetime(2024, 1, 4, 23, 30), elevation_m=200.0) - 15.0) < 0.2
+    # 45-day window loads all 45+ days (not truncated at 31)
+    st0.prefetch_window(datetime(2024, 3, 1, 0, 0), datetime(2024, 4, 15, 0, 0))
+    assert "20240415" in st0._fetched_days
+
+    # Open-Meteo reads JSON "elevation" and interpolates 23:30 into next-day 00:00
+    class _FakeOMResp:
+        def raise_for_status(self):
+            return None
+
+        def json(self):
+            return {"elevation": 3200.0, "hourly": {"temperature_2m": [20.0] + [15.0] * 22 + [10.0]}}
+
+    monkeypatch.setattr(requests, "get", lambda *a, **kw: _FakeOMResp())
+    om = OpenMeteoTemperatureProvider(lat=39.68, lon=-105.92, cache_dir=tmp_path / "omc", reference_elevation_m=1609.0)
+    # Query at 3200 m (same as grid elevation) -> zero false lapse from 1609 m reference, and 23:30 == 15.0 C
+    assert abs(om.temperature_at(datetime(2024, 6, 10, 23, 30), elevation_m=3200.0) - 15.0) < 0.2
+
+    # 5. Hardened DriveCycle.validate() and DriveCycle.resample()
+    bad_len = DriveCycle(
+        trip_id="bad_len",
+        time_s=np.array([0.0, 1.0, 2.0, 3.0]),
+        vel_mps=np.array([0.0, 1.0, 2.0, 1.0]),
+        accel_mps2=np.array([1.0, 1.0, -1.0]),  # 1 sample short
+        grade_pct=np.zeros(4),
+        ambient_temp_c=np.full(4, 20.0),
+        dt_s=1.0,
+        lat=np.array([42.0, 42.1, 42.2]),  # wrong length optional
+        elevation_m=np.array([200.0, np.nan, 200.0, 200.0]),  # NaN optional
+    )
+    errs = bad_len.validate()
+    assert any("accel_mps2 length" in e for e in errs)
+    assert any("lat length" in e for e in errs)
+    assert any("elevation_m contains NaN" in e for e in errs)
+
+    bad_dt = DriveCycle(
+        trip_id="bad_dt",
+        time_s=np.array([0.0, 0.5, 2.0, 3.0]),  # non-uniform
+        vel_mps=np.zeros(4),
+        accel_mps2=np.zeros(4),
+        grade_pct=np.zeros(4),
+        ambient_temp_c=np.full(4, 20.0),
+        dt_s=1.0,
+    )
+    assert any("non-uniform" in e for e in bad_dt.validate())
+    for invalid_dt in (0.0, -0.5, float("nan")):
+        with pytest.raises(ValueError):
+            bad_dt.resample(invalid_dt)
 

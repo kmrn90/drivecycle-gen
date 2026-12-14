@@ -345,12 +345,13 @@ def _sample_dwell_lognormal(
 
 
 def _segment_freeflow_speed_mps(highway_type: str, speed_limit_mps: float, style: DrivingStyle) -> float:
-    """Compute free-flow target speed using road-class additive speed offsets."""
+    """Compute free-flow target speed using road-class additive speed offsets (tapered on very low speed limits)."""
+    low_scale = min(1.0, max(0.0, speed_limit_mps / 8.0))
     if highway_type in FREEWAY_CLASSES:
-        return speed_limit_mps + style.freeway_offset_mps
+        return speed_limit_mps + style.freeway_offset_mps * low_scale
     if highway_type in ARTERIAL_CLASSES:
-        return speed_limit_mps + style.arterial_offset_mps
-    return speed_limit_mps + style.local_offset_mps
+        return speed_limit_mps + style.arterial_offset_mps * low_scale
+    return speed_limit_mps + style.local_offset_mps * low_scale
 
 
 def synthesize_drive_cycle(
@@ -373,12 +374,15 @@ def synthesize_drive_cycle(
     trailer_type: TrailerType = "auto",
     init_pack_temp_c: float | None = None,
     prior_plugged_in: bool = False,
+    stop_on_empty: bool = True,
 ) -> DriveCycle:
     """Convert a spatial map Route into a physically consistent time-series DriveCycle.
 
     Uses directional spatial bottlenecks (`traffic.py`), tire-road weather friction and
     visibility moderation (`weather.py`), and virtual lead-vehicle IDM car-following.
     """
+    if not math.isfinite(dt_out_s) or dt_out_s <= 0.0:
+        raise ValueError(f"dt_out_s must be finite and > 0, got {dt_out_s!r}")
     if rng is None:
         rng = np.random.default_rng(0)
     if isinstance(style, str):
@@ -443,14 +447,43 @@ def synthesize_drive_cycle(
         "ice": 0.00,
     }.get(w_cond.name, 1.0)
 
-    # Effective friction-bounded driving style parameters (mu * g physical tire grip limit)
+    # Derive effective grade_load_factor and total mass consistently before computing style limits
+    veh_etw_lbs = float(vehicle.etw_lbs) if vehicle is not None else 4750.0
+    if trailer_weight_lbs is not None and float(trailer_weight_lbs) > 0.0:
+        derived_lf = min(3.6, 1.0 + max(0.0, float(trailer_weight_lbs)) / max(2000.0, veh_etw_lbs))
+        grade_load_factor = max(float(grade_load_factor), derived_lf)
+    eff_trailer_lbs_kin = (
+        max(0.0, min(12000.0, float(trailer_weight_lbs)))
+        if (trailer_weight_lbs is not None and float(trailer_weight_lbs) > 0.0)
+        else max(0.0, min(12000.0, (max(1.0, float(grade_load_factor)) - 1.0) * veh_etw_lbs))
+    )
+    mass_tot_kg = (veh_etw_lbs + eff_trailer_lbs_kin) * 0.45359237
+    tow_frac = max(0.0, float(grade_load_factor) - 1.0)
+
+    # Mass / power-to-weight scaling when towing (reduces flat-road acceleration & braking realistically)
+    tow_acc_scale = (1.0 / (1.0 + 0.58 * tow_frac)) if tow_frac > 0.02 else 1.0
+    tow_dec_scale = (1.0 / (1.0 + 0.22 * tow_frac)) if tow_frac > 0.02 else 1.0
+    seg_peak_kw_map = {
+        "compact_car": 150.0,
+        "midsize_car": 185.0,
+        "large_car": 220.0,
+        "compact_suv": 185.0,
+        "midsize_suv": 235.0,
+        "three_row_suv": 265.0,
+        "minivan": 225.0,
+        "large_suv": 300.0,
+        "light_duty_truck": 310.0,
+    }
+    veh_peak_power_kw = seg_peak_kw_map.get(vehicle.segment, 240.0) if vehicle is not None else 240.0
+
+    # Effective friction- and mass-bounded driving style parameters (mu * g physical tire grip limit)
     mu_g = w_cond.road_friction_mu * 9.81
-    eff_max_acc = max(0.75, min(style.max_accel_mps2 * w_cond.accel_scale, mu_g * 0.85))
-    eff_nom_acc = max(0.55, min(style.nominal_accel_mps2 * w_cond.accel_scale, eff_max_acc * 0.88))
-    eff_max_dec = max(0.95, min(style.max_decel_mps2 * w_cond.decel_scale, mu_g * 0.90))
-    eff_nom_dec = max(0.70, min(style.nominal_decel_mps2 * w_cond.decel_scale, eff_max_dec * 0.86))
-    eff_max_jerk = max(0.85, style.max_jerk_mps3 * min(w_cond.accel_scale, w_cond.decel_scale))
-    eff_lat_acc = max(0.75, min(style.max_lat_accel_mps2 * w_cond.lat_accel_scale, mu_g * 0.65))
+    eff_max_acc = max(0.45, min(style.max_accel_mps2 * w_cond.accel_scale * tow_acc_scale, mu_g * 0.85))
+    eff_nom_acc = max(0.35, min(style.nominal_accel_mps2 * w_cond.accel_scale * tow_acc_scale, eff_max_acc * 0.88))
+    eff_max_dec = max(0.80, min(style.max_decel_mps2 * w_cond.decel_scale * tow_dec_scale, mu_g * 0.90))
+    eff_nom_dec = max(0.60, min(style.nominal_decel_mps2 * w_cond.decel_scale * tow_dec_scale, eff_max_dec * 0.86))
+    eff_max_jerk = max(0.75, style.max_jerk_mps3 * min(w_cond.accel_scale, w_cond.decel_scale) * (0.65 + 0.35 * tow_acc_scale))
+    eff_lat_acc = max(0.65, min(style.max_lat_accel_mps2 * w_cond.lat_accel_scale, mu_g * 0.65))
     eff_style = style.model_copy(
         update={
             "freeway_offset_mps": round(style.freeway_offset_mps * weather_calm_offset_scale, 3),
@@ -467,15 +500,8 @@ def synthesize_drive_cycle(
         }
     )
 
-    # Derive effective grade_load_factor from trailer_weight_lbs when passed directly without grade_load_factor
-    if trailer_weight_lbs is not None and float(trailer_weight_lbs) > 0.0:
-        veh_etw = float(vehicle.etw_lbs) if vehicle is not None else 4750.0
-        derived_lf = min(3.6, 1.0 + max(0.0, float(trailer_weight_lbs)) / max(2000.0, veh_etw))
-        grade_load_factor = max(float(grade_load_factor), derived_lf)
-
     # Per-trip stochastic towing thermal & climb variability (ensures fleets of towing
     # cycles have realistic vehicle/trailer/cooling-margin spread rather than identical curves)
-    tow_frac = max(0.0, float(grade_load_factor) - 1.0)
     if tow_frac > 0.02:
         tow_climb_var = _sample_dwell_lognormal(1.0, 0.22, 0.62, 1.55, rng)
         tow_thermal_var = _sample_dwell_lognormal(1.0, 0.25, 0.55, 1.65, rng)
@@ -500,6 +526,8 @@ def synthesize_drive_cycle(
     thermal_trims_mps: list[float] = []
 
     s_cursor = 0.0
+    eta_cursor_s = 0.0
+    eta_s_grid = np.zeros(n_grid, dtype=float)
     for seg_idx, seg in enumerate(route.segments):
         s_next = s_cursor + seg.length_m
         seg_s_bounds.append((s_cursor, s_next))
@@ -514,14 +542,16 @@ def synthesize_drive_cycle(
             hw_grid[k] = seg.highway_type
 
         v_ff = _segment_freeflow_speed_mps(seg.highway_type, seg.speed_limit_mps, eff_style)
-        tfac = traffic_obj.highway_speed_factor if is_hwy else traffic_obj.arterial_speed_factor
+        seg_dt = start_time + timedelta(seconds=eta_cursor_s + 0.5 * seg.length_m / max(v_ff, 2.0))
+        seg_traffic_obj = forced_traffic if forced_traffic is not None else traffic_for_time_of_day(seg_dt)
+        tfac = seg_traffic_obj.highway_speed_factor if is_hwy else seg_traffic_obj.arterial_speed_factor
         wfac = w_cond.highway_speed_factor if is_hwy else w_cond.arterial_speed_factor
 
-        # Local ambient temperature and altitude air-density loss for thermal climb derating
+        # Local ambient temperature at estimated segment arrival time + altitude air-density loss
         seg_elev_m = 0.5 * (seg.start_elevation_m + seg.end_elevation_m)
         seg_lat = 0.5 * (seg.start_lat + seg.end_lat)
         seg_lon = 0.5 * (seg.start_lon + seg.end_lon)
-        seg_amb_c = temp_model.temperature_at(start_time, elevation_m=seg_elev_m, lat=seg_lat, lon=seg_lon)
+        seg_amb_c = temp_model.temperature_at(seg_dt, elevation_m=seg_elev_m, lat=seg_lat, lon=seg_lon)
         # Cooling-pack heat-rejection margin shrinks nonlinearly above 10 C (SAE J2807 Davis Dam physics)
         thermal_factor = max(0.0, (seg_amb_c - 10.0) / 30.0) ** 1.25
         # Thin mountain air reduces cooling airflow mass (~30% density loss at 3,000 m)
@@ -557,12 +587,16 @@ def synthesize_drive_cycle(
         if abs(g_pct) > 2.5 and w_cond.grade_traction_penalty_mps_per_pct > 0.0:
             grade_speed_trim += (abs(g_pct) - 2.5) * w_cond.grade_traction_penalty_mps_per_pct
 
-        min_grade_speed = 9.0 if (is_hwy and g_pct > 3.0) else 4.0
-        v_cap[i0:i1] = float(np.clip(v_ff * tfac * wfac - grade_speed_trim, min_grade_speed, 42.5))
+        v_base = max(0.5, v_ff * tfac * wfac)
+        min_grade_speed = min(v_base, 9.0 if (is_hwy and g_pct > 3.0) else 4.0)
+        seg_v_cap = float(np.clip(v_base - grade_speed_trim, min_grade_speed, 42.5))
+        v_cap[i0:i1] = seg_v_cap
         grade_grid[i0:i1] = seg.grade_pct
 
+        seg_dur_est = seg.length_m / max(seg_v_cap, 1.0)
         if i1 > i0:
             local_frac = np.clip((s_grid[i0:i1] - s_cursor) / max(seg.length_m, 1.0), 0.0, 1.0)
+            eta_s_grid[i0:i1] = eta_cursor_s + local_frac * seg_dur_est
             elev_grid[i0:i1] = seg.start_elevation_m + local_frac * (seg.end_elevation_m - seg.start_elevation_m)
             pts = seg.geometry if len(seg.geometry) >= 2 else [(seg.start_lat, seg.start_lon), (seg.end_lat, seg.end_lon)]
             pt_arr = np.asarray(pts, dtype=float)
@@ -579,8 +613,9 @@ def synthesize_drive_cycle(
                 lon_grid[i0:i1] = np.interp(local_frac, p_frac, pt_arr[:, 1])
 
         s_cursor = s_next
+        eta_cursor_s += seg_dur_est
 
-    # 2. Compute directional bottleneck congestion field c(s) in [0, 1] along the route
+    # 2. Compute ETA-aware directional bottleneck congestion field c(s) in [0, 1] along the route
     cong_grid = compute_route_congestion(
         s_grid=s_grid,
         lat_grid=lat_grid,
@@ -592,6 +627,7 @@ def synthesize_drive_cycle(
         rng=rng,
         weather=w_cond,
         region_name=route.region,
+        eta_s_grid=eta_s_grid,
     )
 
     # 3. Apply freeway passing bursts (where traffic is open) and junction corners/stops
@@ -632,9 +668,12 @@ def synthesize_drive_cycle(
             is_right = (not is_hwy) and (seg.signed_turn_deg >= 45.0)
 
             if seg.turn_angle_deg >= 22.0:
-                # Per-turn stochastic lateral-comfort jitter bounded by friction-scaled lateral accel
-                turn_jitter = float(np.clip(rng.normal(1.0, 0.09), 0.78, 1.22))
-                lat_comfort = eff_style.max_lat_accel_mps2 * (0.90 if is_left else 1.0) * turn_jitter
+                # Per-turn stochastic lateral-comfort jitter strictly bounded by tire friction cap
+                turn_jitter = float(np.clip(rng.normal(1.0, 0.09), 0.78, 1.15))
+                lat_comfort = min(
+                    eff_style.max_lat_accel_mps2,
+                    eff_style.max_lat_accel_mps2 * (0.90 if is_left else 1.0) * turn_jitter,
+                )
                 v_turn = _corner_speed_mps(seg.turn_angle_deg, lat_comfort)
                 c0 = max(0, j_idx - 2)
                 c1 = min(n_grid, j_idx + 3)
@@ -643,7 +682,8 @@ def synthesize_drive_cycle(
             can_stop = (s_end - last_stop_s) >= min_stop_spacing_m and (total_len - s_end) >= 40.0
             if can_stop:
                 # Signal stop likelihood & right-skewed queue dwell increase in congested corridors & bad weather
-                sig_mult = 0.75 + 0.90 * j_cong
+                profile_sig_mult = forced_traffic.signal_stop_prob_mult if forced_traffic is not None else 1.0
+                sig_mult = (0.75 + 0.90 * j_cong) * max(0.0, float(profile_sig_mult))
                 dw_mult = w_cond.signal_dwell_mult
                 if seg.has_stop_sign:
                     dwell = _sample_dwell_lognormal(3.8 * dw_mult, 0.35, 2.0, 12.0, rng)
@@ -775,14 +815,23 @@ def synthesize_drive_cycle(
             v_env[k] = v_max_here
 
     # 5. Forward time-stepping integration with virtual lead-vehicle IDM car-following
-    dt_sim = 0.25 if dt_out_s >= 0.5 else 0.2
-    max_steps = int(max(4800.0, total_len / 1.0 + sum(d for _, d, _ in stop_plan) + 1200.0) / dt_sim)
+    # Run natively at 0.05 s for standard 20 Hz trips (<= 80 km) so jerk is natively bounded with zero upsampling error;
+    # for long multi-hour corridors or coarser dt_out_s, step at 0.10-0.25 s and PCHIP-upsample smoothly.
+    if dt_out_s <= 0.05 and total_len <= 80_000.0:
+        dt_sim = 0.05
+    elif dt_out_s <= 0.10:
+        dt_sim = 0.10
+    elif dt_out_s < 0.5:
+        dt_sim = 0.20
+    else:
+        dt_sim = 0.25
+    # Generous step budget (down to ~0.2 m/s sustained crawl in severe ice jams) to avoid silent truncation
+    max_steps = int(min(300_000, max(12_000.0, total_len / 0.20 + sum(d for _, d, _ in stop_plan) + 3600.0) / dt_sim))
 
     t_list: list[float] = []
     v_list: list[float] = []
     s_list: list[float] = []
 
-    t = 0.0
     s = 0.0
     v = 0.0
     a = 0.0
@@ -804,6 +853,7 @@ def synthesize_drive_cycle(
         prog.report(5.0, "Synthesizing longitudinal kinematics…")
 
     for step_idx in range(max_steps):
+        t = step_idx * dt_sim
         if prog is not None and (step_idx & 255) == 0:
             prog.check_cancelled()
             if total_len > 1.0:
@@ -819,7 +869,6 @@ def synthesize_drive_cycle(
             a = 0.0
             lead.active = False
             dwell_rem -= dt_sim
-            t += dt_sim
             continue
 
         next_stop_s, next_dwell, creep_approach_cap = stop_plan[stop_ptr]
@@ -829,18 +878,15 @@ def synthesize_drive_cycle(
             a = 0.0
             lead.active = False  # Lead car clears intersection while ego waits at signal
             dwell_rem -= dt_sim
-            t += dt_sim
             continue
 
         dist_to_stop = next_stop_s - s
-        if (dist_to_stop <= 0.65 and v <= 0.45) or (dist_to_stop <= 1.3 and v <= eff_style.max_decel_mps2 * dt_sim):
-            s = min(total_len, max(s, next_stop_s))
+        if dist_to_stop <= 0.15 and v <= 1e-4:
             v = 0.0
             a = 0.0
             lead.active = False
             dwell_rem = next_dwell
             stop_ptr += 1
-            t += dt_sim
             continue
 
         eta = ou_decay * eta + ou_scale * float(rng.standard_normal())
@@ -867,6 +913,7 @@ def synthesize_drive_cycle(
                 rng=rng,
                 weather=w_cond,
                 is_highway=local_is_hwy,
+                traffic=forced_traffic,
             )
         else:
             has_lead = False
@@ -879,72 +926,100 @@ def synthesize_drive_cycle(
         if creep_approach_cap is not None:
             v_target = min(v_target, creep_approach_cap)
         elif free_cruise:
-            v_target = float(np.clip(v_target + eta, 3.0, min(44.0, v_cap_here + 2.5 * w_cond.highway_speed_factor)))
+            v_target = float(np.clip(v_target + eta, min(3.0, v_cap_here), min(44.0, v_cap_here + 2.5 * w_cond.highway_speed_factor)))
 
-        # Free-road / stop-line desired acceleration (with crisp low-speed stop capture & comfort feathering)
+        # Free-road / stop-line desired acceleration (friction-bounded stop capture without velocity snaps)
         cold_fac = cold_soak_accel_factor(start_amb_c, t) if cold_soak_active else 1.0
-        a_req_stop = -(v * v) / (2.0 * max(dist_to_stop, 0.25)) if dist_to_stop > 0.0 else -eff_style.max_decel_mps2
-        d_stop_trigger = max(3.5, (v * v) / (2.0 * max(a_brake_plan, 0.4)) * 1.18)
+        a_req_stop = -(v * v) / (2.0 * max(dist_to_stop, 0.12)) if dist_to_stop > 0.0 else -eff_style.max_decel_mps2
+        d_stop_trigger = max(3.5, (v * v) / (2.0 * max(a_brake_plan, 0.35)) * 1.24)
         in_stop_capture = (dist_to_stop <= 0.0) or (
-            v > 0.05 and (dist_to_stop <= d_stop_trigger or a_req_stop <= -a_brake_plan * 0.72)
+            v > 0.02 and (dist_to_stop <= d_stop_trigger or a_req_stop <= -a_brake_plan * 0.72)
         )
         if in_stop_capture:
-            # Maintain firm braking all the way to standstill with gentle comfort feathering below ~4 mph
-            # so 3 mph -> 0 mph completes cleanly in ~1.2-1.6 s instead of dragging for 5+ seconds.
-            a_min_firm = -max(0.68, (0.78 + 0.42 * min(1.0, v / 2.2)) * w_cond.decel_scale)
-            a_cmd = min(a_min_firm, a_req_stop * 1.08)
+            # Maintain firm braking down to low speed, then feather smoothly into standstill ("limo stop")
+            # so final release jerk at v -> 0 stays bounded while keeping dry 3.5->0 mph stops crisp (<= 2.5 s).
+            a_min_firm = -min(
+                eff_style.max_decel_mps2,
+                max(0.55, (0.85 + 0.45 * min(1.0, v / 2.2)) * w_cond.decel_scale),
+            )
+            a_cmd = min(a_min_firm, a_req_stop * 1.06)
+            if v < 0.75 and dist_to_stop > -0.45:
+                # Smooth brake-pedal release below ~1.7 mph so acceleration tapers cleanly toward -0.22 m/s^2
+                a_feather = -(0.22 + 1.10 * (v / 0.75)) * max(0.55, w_cond.decel_scale)
+                a_cmd = max(a_cmd, a_feather)
             a_des = max(-eff_style.max_decel_mps2, a_cmd)
-            jerk_cap = eff_style.max_jerk_mps3 * 1.8
+            jerk_cap = eff_style.max_jerk_mps3 * 1.35
         elif v < v_target:
             ratio = min(1.0, v / max(v_target, 0.5))
-            # Physical uphill gravity pull + summer thermal/altitude derating on climb acceleration
+            # Physical uphill gravity pull + summer thermal/altitude derating + power-limited launch
             g_pull = 9.81 * max(0.0, local_grade_pct / 100.0)
             therm_acc_mult = (1.0 + 0.55 * local_therm) if tow_frac > 0.02 else 1.0
-            a_nom_eff = max(0.30, eff_style.nominal_accel_mps2 * cold_fac - g_pull * 0.45 * max(1.0, grade_load_factor) * tow_climb_var * therm_acc_mult)
+            a_nom_eff = max(0.25, eff_style.nominal_accel_mps2 * cold_fac - g_pull * 0.45 * max(1.0, grade_load_factor) * tow_climb_var * therm_acc_mult)
             if creep_approach_cap is not None:
                 a_nom_eff = min(a_nom_eff, 0.85)
             a_free = a_nom_eff * (1.0 - ratio**4)
-            if v < 3.0 and v_target > 6.0:
+            if v < 3.0 and v_target > 6.0 and tow_frac <= 0.02:
                 a_free = min(eff_style.max_accel_mps2 * cold_fac, a_free * 1.15)
-            a_des = min(eff_style.max_accel_mps2 * cold_fac, max(0.0, a_free))
+            # Cap acceleration by realistic powertrain peak wheel power (critical under heavy towing)
+            a_pwr_cap = max(0.20, (veh_peak_power_kw * 1000.0) / (mass_tot_kg * max(v, 5.5)) - g_pull)
+            a_des = min(eff_style.max_accel_mps2 * cold_fac, a_pwr_cap, max(0.0, a_free))
             jerk_cap = eff_style.max_jerk_mps3
         else:
-            tau_slow = 1.4 + 1.5 * calm_w
-            a_des = max(-eff_style.max_decel_mps2, min(0.0, -(v - v_target) / tau_slow))
-            jerk_cap = eff_style.max_jerk_mps3 * (1.0 - 0.25 * calm_deep)
+            # Proactive kinematic braking into corners / speed-limit drops so lateral grip caps are respected
+            a_env_req = -((v * v - v_lim_ahead * v_lim_ahead) / (2.0 * max(lookahead_s - s, 1.0))) if v > v_lim_ahead else 0.0
+            tau_slow = 1.1 + 1.1 * calm_w
+            a_prop = -(v - v_target) / tau_slow
+            if v > v_lim_here + 0.15:
+                a_prop = min(a_prop, -(v - v_lim_here) / 0.40)
+            a_des = max(-eff_style.max_decel_mps2, min(0.0, a_prop, a_env_req * 1.15))
+            if v > v_cap_here + 0.15:
+                jerk_cap = eff_style.max_jerk_mps3 * 1.6
+            else:
+                jerk_cap = eff_style.max_jerk_mps3 * (1.0 - 0.25 * calm_deep)
 
         # Blend multi-anticipative IDM car-following constraint when following a virtual lead vehicle
+        emergency_follow = False
         if has_lead:
             idm_steps += 1
             if aggr_surge_cooldown > 0.0:
                 aggr_surge_cooldown = max(0.0, aggr_surge_cooldown - dt_sim)
             surge_mps = 0.0
-            gap_eff = gap_m
-            if eff_style.aggressiveness_z > 0.65 and local_cong >= 0.30 and v > 2.5 and dist_to_stop > 60.0:
+            surge_clear_gap = eff_style.idm_min_gap_m + v * eff_style.idm_headway_s * 1.35 + 4.0
+            if (
+                eff_style.aggressiveness_z > 0.65
+                and local_cong >= 0.30
+                and v > 2.5
+                and dist_to_stop > 60.0
+                and gap_m > surge_clear_gap
+                and v < v_lead + 2.5
+            ):
                 if aggr_surge_timer > 0.0:
                     aggr_surge_timer = max(0.0, aggr_surge_timer - dt_sim)
-                    # Impatient lane-probe / gap-jump surge before closing onto next platoon bumper
-                    surge_mps = min(4.5, eff_style.passing_burst_delta_mps * 0.65)
-                    gap_eff = gap_m + 18.0
+                    # Impatient lane-probe surge strictly within verified true headway margin
+                    surge_mps = min(4.0, eff_style.passing_burst_delta_mps * 0.60)
                     if aggr_surge_timer <= 0.0:
                         aggr_surge_cooldown = float(rng.uniform(14.0, 32.0))
                 elif aggr_surge_cooldown <= 0.0 and rng.random() < 0.065 * dt_sim:
-                    aggr_surge_timer = float(rng.uniform(3.5, 7.5))
+                    aggr_surge_timer = float(rng.uniform(3.0, 6.5))
             else:
                 aggr_surge_timer = 0.0
 
             a_follow = idm_follow_accel(
                 v=v,
                 v_target=max(v_target, 1.0),
-                gap_m=gap_eff,
+                gap_m=gap_m,
                 v_lead=v_lead,
                 style=eff_style,
                 v_stream_smooth=v_stream_smooth,
                 aggressive_surge_mps=surge_mps,
             )
+            if gap_m < max(2.2, eff_style.idm_min_gap_m + 0.8) and v > v_lead:
+                emergency_follow = True
             if a_follow < a_des:
                 a_des = a_follow
-                if a_follow < -eff_style.nominal_decel_mps2:
+                if emergency_follow:
+                    jerk_cap = eff_style.max_jerk_mps3 * 2.5
+                elif a_follow < -eff_style.nominal_decel_mps2:
                     jerk_cap = eff_style.max_jerk_mps3 * 1.35
                 elif calm_deep > 0.0:
                     jerk_cap = eff_style.max_jerk_mps3 * (1.0 - 0.35 * calm_deep)
@@ -952,21 +1027,44 @@ def synthesize_drive_cycle(
         da_max = jerk_cap * dt_sim
         a = float(np.clip(a_des, a - da_max, a + da_max))
 
-        v_next = max(0.0, v + a * dt_sim)
+        # Clamp deceleration step cleanly so v_next reaches 0.0 smoothly without overshooting negative
+        if v + a * dt_sim <= 0.0:
+            a_eff = -v / dt_sim if v > 0.0 else 0.0
+            v_next = 0.0
+            a = a_eff
+        else:
+            v_next = v + a * dt_sim
         s_next = min(total_len, s + 0.5 * (v + v_next) * dt_sim)
 
-        if s_next >= next_stop_s or (in_stop_capture and v_next <= 0.05 and dist_to_stop <= 2.0):
-            if v_next <= max(0.45, eff_style.max_decel_mps2 * dt_sim):
-                s_next = min(total_len, max(s_next, next_stop_s))
-                v_next = 0.0
-                a = 0.0
-                lead.active = False
-                dwell_rem = next_dwell
-                stop_ptr += 1
+        # Latch stop cleanly once smoothly decelerated to rest near the stop line (zero teleport, zero snap)
+        if in_stop_capture and v_next <= 1e-4 and (dist_to_stop <= 3.5 or s_next >= next_stop_s - 3.5):
+            v_next = 0.0
+            a = 0.0
+            lead.active = False
+            dwell_rem = next_dwell
+            stop_ptr += 1
 
         s = s_next
         v = v_next
-        t += dt_sim
+
+    truncated = stop_ptr < len(stop_plan)
+    if truncated and v > 0.0:
+        # Bring a safety-capped trip cleanly to a halt rather than ending mid-motion
+        step_k = len(t_list)
+        dec_lim = eff_style.max_decel_mps2
+        while v > 1e-4:
+            v_next = max(0.0, v - min(dec_lim, 1.4) * dt_sim)
+            s = min(total_len, s + 0.5 * (v + v_next) * dt_sim)
+            v = v_next
+            t_list.append(step_k * dt_sim)
+            v_list.append(v)
+            s_list.append(s)
+            step_k += 1
+        for _ in range(int(round(2.0 / dt_sim))):
+            t_list.append(step_k * dt_sim)
+            v_list.append(0.0)
+            s_list.append(s)
+            step_k += 1
 
     t_arr = np.asarray(t_list, dtype=float)
     v_arr = np.asarray(v_list, dtype=float)
@@ -1117,6 +1215,7 @@ def synthesize_drive_cycle(
             "elevation_loss_m": round(de_neg, 1),
             "start_time": start_time.isoformat(),
             "route_distance_m": route.total_distance_m,
+            "truncated": bool(truncated),
         },
         lat=lat_arr,
         lon=lon_arr,
@@ -1133,11 +1232,11 @@ def synthesize_drive_cycle(
     if prog is not None:
         prog.report(90.0, "Integrating vehicle road-load & range…")
     if vehicle is not None:
-        from drivecycle_gen.vehicle import apply_vehicle_energy_to_cycle
+        from drivecycle_gen.vehicle import apply_vehicle_energy_to_cycle, stop_cycle_on_depletion
 
         soak_cold_frac = float(np.clip(prior_soak_min / 180.0, 0.15, 1.0))
         solar_w_m2 = float(temp_model.solar_irradiance_at(start_time, lat=start_seg.start_lat, lon=start_seg.start_lon))
-        apply_vehicle_energy_to_cycle(
+        res_en = apply_vehicle_energy_to_cycle(
             out,
             vehicle=vehicle,
             init_ev_frac=init_ev_frac,
@@ -1150,6 +1249,21 @@ def synthesize_drive_cycle(
             init_pack_temp_c=init_pack_temp_c,
             prior_plugged_in=prior_plugged_in,
         )
+        if stop_on_empty and res_en.get("energy_depleted"):
+            out = stop_cycle_on_depletion(
+                out,
+                depletion_result=res_en,
+                vehicle=vehicle,
+                init_ev_frac=init_ev_frac,
+                init_fuel_frac=init_fuel_frac,
+                grade_load_factor=grade_load_factor,
+                soak_cold_frac=soak_cold_frac,
+                solar_w_m2=solar_w_m2,
+                trailer_weight_lbs=trailer_weight_lbs,
+                trailer_type=trailer_type,
+                init_pack_temp_c=init_pack_temp_c,
+                prior_plugged_in=prior_plugged_in,
+            )
     if prog is not None:
         prog.report(100.0)
     return out

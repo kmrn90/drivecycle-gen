@@ -317,7 +317,11 @@ def build_vehicle_spec(
         raise KeyError(f"Unknown vehicle segment {segment!r}. Available: {sorted(EPA_VEHICLE_SEGMENTS)}")
     st = EPA_VEHICLE_SEGMENTS[segment]
 
-    if sample_spread and rng is not None:
+    if sample_spread:
+        if rng is None:
+            raise ValueError(
+                "build_vehicle_spec(sample_spread=True) requires an explicit rng (np.random.Generator)."
+            )
         etw = float(np.clip(rng.normal(st.etw_lbs_median, st.etw_lbs_std * 0.6), 2500.0, 9000.0))
         a = float(np.clip(rng.normal(st.a_lbf_median, st.a_lbf_std * 0.5), 14.0, 85.0))
         b = float(np.clip(rng.normal(st.b_lbf_per_mph_median, st.b_lbf_per_mph_std * 0.4), -0.2, 1.2))
@@ -467,6 +471,9 @@ def soak_battery_pack_temp_c(
     tau_min = {"bev": 390.0, "phev": 240.0, "hybrid": 120.0, "ice": 60.0}.get(vehicle_type, 240.0)
     t0 = t_amb if prev_pack_temp_c is None else float(prev_pack_temp_c)
 
+    if s_min <= 0.0:
+        return round(t0, 2)
+
     if vehicle_type == "ice":
         return round(t_amb + (t0 - t_amb) * math.exp(-s_min / tau_min), 2)
 
@@ -477,12 +484,12 @@ def soak_battery_pack_temp_c(
             target = min(36.0, max(26.0, t_amb + 4.0))
             warm_tau = 22.0
             t_chg = target + (t0 - target) * math.exp(-s_min / warm_tau)
-            return round(max(t_unplug, t_chg) if t_amb < target else min(38.0, t_chg), 2)
+            return round(max(t_unplug, t_chg) if t_amb < target else min(max(38.0, t_amb + 2.0), t_chg), 2)
         if t_amb < 12.0:
             # Overnight / L2 grid preconditioning & charge self-heating keeps pack near 12-16 C
             target = 15.0 if charger_kw >= 6.0 else 11.0
             warm_tau = 75.0
-            t_pre = target + (t_unplug - target) * math.exp(-max(s_min, 30.0) / warm_tau)
+            t_pre = target + (t_unplug - target) * math.exp(-s_min / warm_tau)
             return round(max(t_unplug, t_pre), 2)
     return round(t_unplug, 2)
 
@@ -501,8 +508,10 @@ def hvac_aux_power_kw(
 ) -> np.ndarray:
     """Time-varying cabin HVAC & thermal-management accessory power (kW).
 
-    - Cold (< 12 degC, clamped >= -30 degC): starts high after a cold soak and decays over several
-      minutes to a lower steady-state draw, strictly ordered Conv (ICE) < HEV < PHEV < BEV.
+    - Cold (<= 5 degC active heating, clamped >= -30 degC): starts high after a cold soak and decays
+      over several minutes to a lower steady-state draw, strictly ordered Conv (ICE) < HEV < PHEV < BEV.
+      In mild temperatures (> 5 degC), draw tapers smoothly down to each powertrain's minimum aux floor
+      (0.7 kW for HEV/PHEV vs 0.3 kW for ICE/BEV).
     - Moderate hot (24-35 degC): initial pull-down levels out to a moderate steady AC draw.
     - Extreme heat (> 35 degC): AC compressor, fans, pumps, and battery chiller stay continuously high.
     """
@@ -600,14 +609,13 @@ def estimate_cycle_energy(
         dt_arr[0] = dt_arr[1]
     elapsed_s = t - t[0] if n else np.zeros(0, dtype=float)
 
-    eff_trailer_lbs = (
-        max(0.0, min(12000.0, float(trailer_weight_lbs)))
-        if trailer_weight_lbs is not None
-        else max(0.0, min(12000.0, (max(1.0, float(grade_load_factor)) - 1.0) * float(vehicle.etw_lbs)))
-    )
+    explicit_tow_lbs = max(0.0, float(trailer_weight_lbs)) if trailer_weight_lbs is not None else 0.0
+    lf_tow_lbs = max(0.0, (max(1.0, float(grade_load_factor)) - 1.0) * float(vehicle.etw_lbs))
+    eff_trailer_lbs = min(12000.0, max(explicit_tow_lbs, lf_tow_lbs))
     eff_load_factor = max(1.0, float(grade_load_factor), 1.0 + eff_trailer_lbs / max(2000.0, float(vehicle.etw_lbs)))
     rl_coeffs = towing_road_load_coeffs(vehicle, trailer_weight_lbs=eff_trailer_lbs, trailer_type=trailer_type)
-    mass_kg = (vehicle.etw_lbs + eff_trailer_lbs) * LB_TO_KG * 1.04
+    # Rotational inertia factor (1.04) applies to linear acceleration only, not gravity
+    mass_kg = (vehicle.etw_lbs + eff_trailer_lbs) * LB_TO_KG
     a_lbf = rl_coeffs["a_lbf"]
     b_lbf_mph = rl_coeffs["b_lbf_per_mph"]
     c_lbf_mph2 = rl_coeffs["c_lbf_per_mph2"]
@@ -632,7 +640,7 @@ def estimate_cycle_energy(
     f_road_lbf = f_roll_lbf + f_aero_lbf
     f_road_n = f_road_lbf * LBF_TO_N
     sin_theta = np.sin(np.arctan(g_pct / 100.0))
-    f_wheel_n = f_road_n + mass_kg * (9.81 * sin_theta + a)
+    f_wheel_n = f_road_n + mass_kg * (9.81 * sin_theta + 1.04 * a)
     p_wheel_kw = (f_wheel_n * v) / 1000.0
 
     # Precompute efficiency and dynamic powertrain-specific HVAC / accessory power arrays
@@ -663,8 +671,9 @@ def estimate_cycle_energy(
     est_range_arr = np.zeros(n, dtype=float)
     pack_temp_arr = np.zeros(n, dtype=float)
 
-    # Rolling 60-second regen energy buffer for Hybrid top-of-charge protection
-    win_steps = max(1, int(round(60.0 / max(float(cycle.dt_s), 0.05))))
+    # Rolling 60-second regen energy buffer for Hybrid top-of-charge protection (exact window at any dt)
+    dt_med = float(np.median(dt_arr[1:])) if n > 1 else max(float(cycle.dt_s), 1e-4)
+    win_steps = max(1, int(round(60.0 / max(dt_med, 1e-4))))
     regen_hist = np.zeros(win_steps, dtype=float)
     hist_ptr = 0
     rolling_60s_kwh = 0.0
@@ -676,6 +685,14 @@ def estimate_cycle_energy(
     ev_regen_kwh = 0.0
     regen_capped_s = 0.0
     cold_regen_derated_s = 0.0
+    ev_dist_m = 0.0
+    fuel_dist_m = 0.0
+    energy_depleted = False
+    depleted_idx: int | None = None
+    depleted_dist_m = 0.0
+    depleted_time_s = 0.0
+    shortfall_ev_kwh = 0.0
+    shortfall_fuel_kwh = 0.0
 
     nom_ev_wh_mi = (ev_cap_kwh * 1000.0 / vehicle.ev_range_mi) if (ev_cap_kwh > 0.0 and vehicle.ev_range_mi > 0.0) else 320.0
     nom_fl_wh_mi = (fuel_cap_kwh * 1000.0 / vehicle.fuel_range_mi) if (fuel_cap_kwh > 0.0 and vehicle.fuel_range_mi > 0.0) else 1050.0
@@ -731,8 +748,9 @@ def estimate_cycle_energy(
             raw_regen_kw = min(uncapped_reg_kw, eff_reg_cap_kw)
             if cold_reg_scale < 0.99 and uncapped_reg_kw > eff_reg_cap_kw + 0.2:
                 cold_regen_derated_s += dt_i
-            if vtype in ("bev", "phev") and ev_cap_kwh > 0.0 and (vtype == "bev" or ev_rem_kwh > 0.0):
-                # BEV & PHEV top-of-charge protection: disable regen when >= 90% full
+            if vtype in ("bev", "phev") and ev_cap_kwh > 0.0:
+                # BEV & PHEV share full HV pack regen acceptance (even if PHEV started CS at 0% EV);
+                # top-of-charge protection disables regen when >= 90% full.
                 if ev_frac >= reg_soc_cut:
                     regen_capped_s += dt_i
                 else:
@@ -741,7 +759,7 @@ def estimate_cycle_energy(
                     ev_regen_kwh += regen_kwh_step
                     total_regen_kwh += regen_kwh_step
                     batt_kw_step = raw_regen_kw
-            elif vtype == "hybrid" or (vtype == "phev" and ev_rem_kwh <= 0.0):
+            elif vtype == "hybrid":
                 # Hybrid rolling 60-second 0.5 kWh regen energy cap + 0.75 kWh hybrid buffer ceiling
                 if (reg_60s_cap > 0.0 and rolling_60s_kwh >= reg_60s_cap) or hybrid_buf_kwh >= 0.75 - 1e-9:
                     regen_capped_s += dt_i
@@ -765,16 +783,26 @@ def estimate_cycle_energy(
             regen_hist[hist_ptr] = regen_kwh_step
             hist_ptr = (hist_ptr + 1) % win_steps
 
-        # Propulsion + auxiliary draw
+        # Propulsion + auxiliary draw (bounded by available energy; tracks depletion shortfall explicitly)
+        step_dist_m = vi * dt_i
         if vtype == "bev" or (vtype == "phev" and ev_rem_kwh > 0.0):
             eff_ev_i = max(0.55, float(ev_eff_arr[i]) * cold_dis_eff)
             prop_kw = (max(0.0, pw) / eff_ev_i) + aux_i
             step_kwh = prop_kw * dt_h
-            ev_rem_kwh = max(0.0, ev_rem_kwh - step_kwh)
-            total_ev_used_kwh += step_kwh
-            batt_kw_step = max(batt_kw_step, prop_kw)
+            actual_ev_kwh = min(ev_rem_kwh, step_kwh)
+            ev_rem_kwh = max(0.0, ev_rem_kwh - actual_ev_kwh)
+            total_ev_used_kwh += actual_ev_kwh
+            ev_dist_m += step_dist_m
+            batt_kw_step = max(batt_kw_step, prop_kw if actual_ev_kwh > 0.0 else 0.0)
+            if vtype == "bev" and ev_cap_kwh > 0.0 and (step_kwh > actual_ev_kwh + 1e-9 or (ev_rem_kwh <= 1e-9 and step_kwh > 0.0)):
+                shortfall_ev_kwh += max(0.0, step_kwh - actual_ev_kwh)
+                if not energy_depleted:
+                    energy_depleted = True
+                    depleted_idx = i
+                depleted_dist_m += step_dist_m
+                depleted_time_s += dt_i
         elif vtype in ("hybrid", "phev"):
-            # Hybrid propulsion draws from regen buffer first before burning fuel
+            # Hybrid / PHEV-CS propulsion draws from regen buffer first before burning fuel
             wheel_kwh = max(0.0, pw) * dt_h
             if hybrid_buf_kwh > 0.0 and wheel_kwh > 0.0:
                 assist = min(hybrid_buf_kwh * 0.85, wheel_kwh)
@@ -782,15 +810,33 @@ def estimate_cycle_energy(
                 wheel_kwh -= assist
                 batt_kw_step = max(batt_kw_step, assist / max(dt_h, 1e-6))
             fuel_kwh = (wheel_kwh / float(hyb_eff_arr[i])) + (aux_i / float(hyb_eff_arr[i])) * dt_h
-            fuel_rem_kwh = max(0.0, fuel_rem_kwh - fuel_kwh)
-            total_fuel_used_kwh += fuel_kwh
+            actual_fuel_kwh = min(fuel_rem_kwh, fuel_kwh)
+            fuel_rem_kwh = max(0.0, fuel_rem_kwh - actual_fuel_kwh)
+            total_fuel_used_kwh += actual_fuel_kwh
+            fuel_dist_m += step_dist_m
+            if fuel_cap_kwh > 0.0 and (fuel_kwh > actual_fuel_kwh + 1e-9 or (fuel_rem_kwh <= 1e-9 and fuel_kwh > 0.0)):
+                shortfall_fuel_kwh += max(0.0, fuel_kwh - actual_fuel_kwh)
+                if not energy_depleted:
+                    energy_depleted = True
+                    depleted_idx = i
+                depleted_dist_m += step_dist_m
+                depleted_time_s += dt_i
         else:
-            # Conventional ICE: speed-dependent efficiency + ~0.8 L/hr (~7.1 kW fuel) idle burn when stopped
-            idle_kw = 7.1 if vi < 0.3 else 0.0
+            # Conventional ICE: smooth low-speed idle/parasitic fuel burn (~7.1 kW at standstill, fading smoothly over creep)
+            idle_kw = 7.1 * math.exp(-vi / 3.5)
             prop_kw = (max(0.0, pw) / float(ice_eff_arr[i])) + (aux_i / max(0.20, float(ice_eff_arr[i]))) + idle_kw
             fuel_kwh = prop_kw * dt_h
-            fuel_rem_kwh = max(0.0, fuel_rem_kwh - fuel_kwh)
-            total_fuel_used_kwh += fuel_kwh
+            actual_fuel_kwh = min(fuel_rem_kwh, fuel_kwh)
+            fuel_rem_kwh = max(0.0, fuel_rem_kwh - actual_fuel_kwh)
+            total_fuel_used_kwh += actual_fuel_kwh
+            fuel_dist_m += step_dist_m
+            if fuel_cap_kwh > 0.0 and (fuel_kwh > actual_fuel_kwh + 1e-9 or (fuel_rem_kwh <= 1e-9 and fuel_kwh > 0.0)):
+                shortfall_fuel_kwh += max(0.0, fuel_kwh - actual_fuel_kwh)
+                if not energy_depleted:
+                    energy_depleted = True
+                    depleted_idx = i
+                depleted_dist_m += step_dist_m
+                depleted_time_s += dt_i
 
         # Advance lumped battery pack temperature (ohmic I^2R + cold pack heater - ambient loss - hot chiller)
         if vtype in ("bev", "phev", "hybrid"):
@@ -804,7 +850,8 @@ def estimate_cycle_energy(
                 q_heater_kw = min(0.8, 0.35 * max(0.0, 12.0 - pack_t) / 12.0)
             q_loss_kw = (ua_base_kw_k + ua_v_kw_k * vi) * (pack_t - amb_i)
             q_chill_kw = max(0.0, (pack_t - 33.0) * 0.45) if pack_t > 33.0 else 0.0
-            pack_t = float(np.clip(pack_t + ((q_ohmic_kw + q_heater_kw - q_loss_kw - q_chill_kw) / c_th_kj_k) * dt_i, -30.0, 42.0))
+            pack_hi = max(45.0, amb_i + 6.0)
+            pack_t = float(np.clip(pack_t + ((q_ohmic_kw + q_heater_kw - q_loss_kw - q_chill_kw) / c_th_kj_k) * dt_i, -30.0, pack_hi))
         else:
             pack_t = amb_i
 
@@ -821,11 +868,19 @@ def estimate_cycle_energy(
         est_range_arr[i] = ev_mi_left + fl_mi_left
 
     total_dist_mi = cycle.distance_m * M_TO_MI
+    ev_dist_mi = ev_dist_m * M_TO_MI
+    fuel_dist_mi = fuel_dist_m * M_TO_MI
     net_ev_kwh = max(0.0, total_ev_used_kwh - ev_regen_kwh)
     fuel_gal_used = total_fuel_used_kwh / GASOLINE_KWH_PER_GAL
-    wh_per_mi = (net_ev_kwh * 1000.0 / total_dist_mi) if (total_dist_mi > 0.05 and net_ev_kwh > 0.0) else 0.0
-    mpg = (total_dist_mi / fuel_gal_used) if (fuel_gal_used > 1e-4 and total_dist_mi > 0.05) else 0.0
-    energy_pct = (ev_frac_arr if vtype == "bev" else (0.5 * (ev_frac_arr + fuel_frac_arr) if vtype == "phev" else fuel_frac_arr)) * 100.0
+    if vtype == "phev":
+        wh_per_mi = (net_ev_kwh * 1000.0 / ev_dist_mi) if (ev_dist_mi > 0.05 and net_ev_kwh > 0.0) else 0.0
+        mpg = (fuel_dist_mi / fuel_gal_used) if (fuel_gal_used > 1e-4 and fuel_dist_mi > 0.05) else 0.0
+        total_rated_mi = max(1e-6, vehicle.ev_range_mi + vehicle.fuel_range_mi)
+        energy_pct = np.clip((ev_range_arr + fuel_range_arr) / total_rated_mi, 0.0, 1.0) * 100.0
+    else:
+        wh_per_mi = (net_ev_kwh * 1000.0 / total_dist_mi) if (total_dist_mi > 0.05 and net_ev_kwh > 0.0) else 0.0
+        mpg = (total_dist_mi / fuel_gal_used) if (fuel_gal_used > 1e-4 and total_dist_mi > 0.05) else 0.0
+        energy_pct = (ev_frac_arr if vtype == "bev" else fuel_frac_arr) * 100.0
 
     return {
         "wheel_power_kw": p_wheel_kw,
@@ -858,6 +913,14 @@ def estimate_cycle_energy(
         "trip_regen_capped_s": round(regen_capped_s, 1),
         "wh_per_mi": round(wh_per_mi, 1),
         "mpg": round(mpg, 1),
+        "ev_mode_distance_mi": round(ev_dist_mi, 2),
+        "fuel_mode_distance_mi": round(fuel_dist_mi, 2),
+        "energy_depleted": bool(energy_depleted),
+        "depleted_idx": depleted_idx,
+        "depleted_distance_mi": round(depleted_dist_m * M_TO_MI, 2),
+        "depleted_time_s": round(depleted_time_s, 1),
+        "energy_shortfall_kwh": round(shortfall_ev_kwh, 3),
+        "fuel_shortfall_gal": round(shortfall_fuel_kwh / GASOLINE_KWH_PER_GAL, 3),
     }
 
 
@@ -922,9 +985,107 @@ def apply_vehicle_energy_to_cycle(
             "trip_regen_capped_s": res["trip_regen_capped_s"],
             "wh_per_mi": res["wh_per_mi"],
             "mpg": res["mpg"],
+            "ev_mode_distance_mi": res["ev_mode_distance_mi"],
+            "fuel_mode_distance_mi": res["fuel_mode_distance_mi"],
             "end_ev_frac": round(res["end_ev_frac"], 4),
             "end_fuel_frac": round(res["end_fuel_frac"], 4),
             "end_range_mi": round(res["end_range_mi"], 1),
+            "energy_depleted": res["energy_depleted"],
+            "depleted_distance_mi": res["depleted_distance_mi"],
+            "depleted_time_s": res["depleted_time_s"],
+            "energy_shortfall_kwh": res["energy_shortfall_kwh"],
+            "fuel_shortfall_gal": res["fuel_shortfall_gal"],
         }
     )
     return res
+
+
+def stop_cycle_on_depletion(
+    cycle: DriveCycle,
+    depletion_result: dict[str, Any],
+    vehicle: VehicleSpec,
+    init_ev_frac: float = 1.0,
+    init_fuel_frac: float = 1.0,
+    grade_load_factor: float = 1.0,
+    soak_cold_frac: float = 1.0,
+    solar_w_m2: float = 0.0,
+    trailer_weight_lbs: float | None = None,
+    trailer_type: TrailerType = "auto",
+    init_pack_temp_c: float | None = None,
+    prior_plugged_in: bool = False,
+) -> DriveCycle:
+    """Bring a drive cycle smoothly to a halt at the point where stored energy reaches empty."""
+    dep_idx = depletion_result.get("depleted_idx")
+    if dep_idx is None or not depletion_result.get("energy_depleted"):
+        return cycle
+
+    n_orig = len(cycle.time_s)
+    idx = max(1, min(n_orig - 1, int(dep_idx)))
+    dt_s = float(cycle.dt_s)
+    v_at_empty = float(cycle.vel_mps[idx])
+
+    # Build smooth coast-and-brake pull-over tail from v_at_empty -> 0.0 m/s + 2.0 s standstill
+    coast_v: list[float] = []
+    v_cur = v_at_empty
+    dec_rate = 1.25  # Gentle shoulder pull-over decel (m/s^2)
+    while v_cur > 1e-4:
+        v_cur = max(0.0, v_cur - dec_rate * dt_s)
+        coast_v.append(v_cur)
+    n_dwell = max(1, int(round(2.0 / dt_s)))
+    coast_v.extend([0.0] * n_dwell)
+    n_tail = len(coast_v)
+
+    t_prefix = cycle.time_s[: idx + 1]
+    t_tail = t_prefix[-1] + np.arange(1, n_tail + 1, dtype=float) * dt_s
+    t_new = np.concatenate([t_prefix, t_tail])
+    v_new = np.concatenate([cycle.vel_mps[: idx + 1], np.asarray(coast_v, dtype=float)])
+    a_new = np.gradient(v_new, dt_s) if len(v_new) > 1 else np.zeros_like(v_new)
+
+    def _extend(arr: np.ndarray | None, tail_val: float | None = None) -> np.ndarray | None:
+        if arr is None:
+            return None
+        fill = float(arr[idx]) if tail_val is None else tail_val
+        return np.concatenate([arr[: idx + 1], np.full(n_tail, fill, dtype=float)])
+
+    stopped = DriveCycle(
+        trip_id=cycle.trip_id,
+        time_s=t_new,
+        vel_mps=v_new,
+        accel_mps2=a_new,
+        grade_pct=_extend(cycle.grade_pct),  # type: ignore[arg-type]
+        ambient_temp_c=_extend(cycle.ambient_temp_c),  # type: ignore[arg-type]
+        dt_s=dt_s,
+        metadata=dict(cycle.metadata),
+        lat=_extend(cycle.lat),
+        lon=_extend(cycle.lon),
+        speed_limit_mps=_extend(cycle.speed_limit_mps),
+        elevation_m=_extend(cycle.elevation_m),
+        headwind_mps=_extend(cycle.headwind_mps, tail_val=0.0),
+        crosswind_mps=_extend(cycle.crosswind_mps, tail_val=0.0),
+        route_segments_summary=list(cycle.route_segments_summary),
+    )
+    apply_vehicle_energy_to_cycle(
+        stopped,
+        vehicle=vehicle,
+        init_ev_frac=init_ev_frac,
+        init_fuel_frac=init_fuel_frac,
+        grade_load_factor=grade_load_factor,
+        soak_cold_frac=soak_cold_frac,
+        solar_w_m2=solar_w_m2,
+        trailer_weight_lbs=trailer_weight_lbs,
+        trailer_type=trailer_type,
+        init_pack_temp_c=init_pack_temp_c,
+        prior_plugged_in=prior_plugged_in,
+    )
+    # Preserve full-route depletion shortfall metadata on the stopped cycle
+    stopped.metadata.update(
+        {
+            "energy_depleted": True,
+            "stopped_on_empty": True,
+            "depleted_distance_mi": depletion_result["depleted_distance_mi"],
+            "depleted_time_s": depletion_result["depleted_time_s"],
+            "energy_shortfall_kwh": depletion_result["energy_shortfall_kwh"],
+            "fuel_shortfall_gal": depletion_result["fuel_shortfall_gal"],
+        }
+    )
+    return stopped

@@ -17,9 +17,17 @@ from drivecycle_gen.models import WeatherCondition
 
 # Global physical temperature floor: never simulate colder than -30 degC
 MIN_AMBIENT_TEMP_C = -30.0
+MAX_CLIMATOLOGY_TEMP_C = 48.0
+_EPOCH_2000 = datetime(2000, 1, 1, 0, 0, 0)
 
 _NASA_LOCK = threading.Lock()
 _NASA_MEM_CACHE: dict[str, dict[str, dict[str, float]]] = {}
+
+
+def _continuous_days(dt: datetime) -> float:
+    """Continuous elapsed days since 2000-01-01 (no discontinuity across Dec 31 -> Jan 1)."""
+    naive = dt.replace(tzinfo=None) if dt.tzinfo is not None else dt
+    return (naive - _EPOCH_2000).total_seconds() / 86400.0
 
 
 class TemperatureModel(ABC):
@@ -56,9 +64,9 @@ class TemperatureModel(ABC):
 
         Default climatological breeze uses a mild 10 m wind (~3.2 m/s) scaled by Hellman power law.
         """
-        doy = dt.timetuple().tm_yday + dt.hour / 24.0
-        ws10 = 3.2 + 1.1 * math.sin(2.0 * math.pi * doy / 4.7)
-        wd_from = (255.0 + 55.0 * math.sin(2.0 * math.pi * doy / 6.3)) % 360.0
+        cdays = _continuous_days(dt)
+        ws10 = 3.2 + 1.1 * math.sin(2.0 * math.pi * cdays / 4.7)
+        wd_from = (255.0 + 55.0 * math.sin(2.0 * math.pi * cdays / 6.3)) % 360.0
         alpha = 0.16 if is_highway else 0.28
         v_road = max(0.0, ws10 * ((1.8 / 10.0) ** alpha))
         return round(v_road, 2), round(wd_from, 1)
@@ -131,6 +139,22 @@ DENVER_MONTHLY_NORMALS_C: list[tuple[float, float]] = [
     (-7.9, 6.7),   # Dec
 ]
 
+# NOAA 1991-2020 Pacific Northwest coastal maritime normals (Seattle, elev ~50 m, lat ~47.6 N)
+PACIFIC_COAST_MONTHLY_NORMALS_C: list[tuple[float, float]] = [
+    (2.9, 8.3),    # Jan
+    (3.2, 9.8),    # Feb
+    (4.3, 12.1),   # Mar
+    (6.0, 14.9),   # Apr
+    (8.8, 18.7),   # May
+    (11.4, 21.4),  # Jun
+    (13.6, 24.9),  # Jul
+    (13.8, 25.1),  # Aug
+    (11.4, 21.7),  # Sep
+    (7.9, 15.6),   # Oct
+    (4.6, 10.5),   # Nov
+    (2.6, 7.8),    # Dec
+]
+
 # Approximate day-of-year midpoints for each month (Jan 15 .. Dec 15)
 _MONTH_DOY = np.array([15, 45, 74, 105, 135, 166, 196, 227, 258, 288, 319, 349], dtype=float)
 
@@ -180,36 +204,54 @@ class ClimatologyTemperatureModel(TemperatureModel):
     ) -> float:
         hour = dt.hour + dt.minute / 60.0 + dt.second / 3600.0
         doy = dt.timetuple().tm_yday + hour / 24.0
-        t_min = float(np.interp(doy, self._doy_knots, self._min_knots))
-        t_max = float(np.interp(doy, self._doy_knots, self._max_knots))
+        # Invert seasonal calendar by 6 months for Southern Hemisphere latitudes
+        season_doy = ((doy - 1.0 + 182.625) % 365.25) + 1.0 if (lat is not None and lat < 0.0) else doy
+        t_min = float(np.interp(season_doy, self._doy_knots, self._min_knots))
+        t_max = float(np.interp(season_doy, self._doy_knots, self._max_knots))
         t_mean = 0.5 * (t_min + t_max)
         half_amp = 0.5 * (t_max - t_min)
 
         diurnal = half_amp * math.cos(2.0 * math.pi * (hour - 15.0) / 24.0)
+        # Continuous epoch days avoid a synoptic discontinuity across Dec 31 -> Jan 1
+        cdays = _continuous_days(dt)
         synoptic = self.synoptic_amp_c * math.sin(
-            2.0 * math.pi * doy / self.synoptic_period_days + self.phase_offset_rad
+            2.0 * math.pi * cdays / self.synoptic_period_days + self.phase_offset_rad
         )
         lapse = 0.0
         if elevation_m is not None:
             lapse = -self.lapse_rate_c_per_km * ((elevation_m - self.reference_elevation_m) / 1000.0)
         lat_shift = 0.0
         if lat is not None:
-            # Seasonal & zonal North American latitude gradient:
-            # - Mid-latitudes (33-50 N): ~-0.65 C/deg in summer, ~-0.85 C/deg in winter
-            # - Subtropics (<33 N) & subarctic (>50 N): flattened in summer by maritime humidity & long Arctic daylight
-            summer_frac = 0.5 * (1.0 - math.cos(2.0 * math.pi * (doy - 15.0) / 365.0))
+            abs_lat = min(75.0, abs(float(lat)))
+            # Seasonal & zonal latitude gradient using |lat| (works in both hemispheres):
+            # - Tropics (0-23.5 deg): warm maritime/tropical plateau with mild gradient & compressed diurnal swing
+            # - Subtropics & mid-latitudes (23.5-50 deg): ~-0.60 C/deg summer, ~-0.80 C/deg winter
+            # - High latitudes (50-75 deg): flattened in summer by long daylight
+            summer_frac = 0.5 * (1.0 - math.cos(2.0 * math.pi * (season_doy - 15.0) / 365.25))
             scale = self.lat_gradient_c_per_deg / -0.75
             g_mid = (-0.85 + 0.20 * summer_frac) * scale
-            g_ext = (-0.70 + 0.45 * summer_frac) * scale
-            if lat < 33.0:
-                lat_shift = g_mid * (33.0 - self.reference_lat) + g_ext * (lat - 33.0)
-                diurnal *= max(0.58, 1.0 - 0.05 * (33.0 - lat))
-            elif lat > 50.0:
-                lat_shift = g_mid * (50.0 - self.reference_lat) + g_ext * (lat - 50.0)
-                diurnal *= max(0.62, 1.0 - 0.03 * (lat - 50.0))
+            g_ext = (-0.68 + 0.43 * summer_frac) * scale
+            ref_abs = abs(self.reference_lat)
+            if abs_lat < 23.5:
+                lat_shift = g_mid * (23.5 - ref_abs) - 0.14 * (23.5 - abs_lat) * scale
+                diurnal *= 0.55
+            elif abs_lat < 33.0:
+                lat_shift = g_mid * (33.0 - ref_abs) + g_ext * (abs_lat - 33.0)
+                diurnal *= max(0.58, 1.0 - 0.04 * (33.0 - abs_lat))
+            elif abs_lat > 50.0:
+                lat_shift = g_mid * (50.0 - ref_abs) + g_ext * (abs_lat - 50.0)
+                diurnal *= max(0.62, 1.0 - 0.025 * (abs_lat - 50.0))
             else:
-                lat_shift = g_mid * (lat - self.reference_lat)
-        return round(max(MIN_AMBIENT_TEMP_C, t_mean + diurnal + synoptic + lapse + lat_shift), 2)
+                lat_shift = g_mid * (abs_lat - ref_abs)
+            # Southern Hemisphere mid-to-high latitudes have stronger oceanic thermal moderation
+            if lat < -23.5:
+                diurnal *= 0.78
+                if summer_frac > 0.5:
+                    lat_shift -= 3.5 * (summer_frac - 0.5) * 2.0
+                else:
+                    lat_shift += 4.5 * (0.5 - summer_frac) * 2.0
+        temp_c = t_mean + diurnal + synoptic + lapse + lat_shift
+        return round(min(MAX_CLIMATOLOGY_TEMP_C, max(MIN_AMBIENT_TEMP_C, temp_c)), 2)
 
 
 class DiurnalTemperatureModel(TemperatureModel):
@@ -244,9 +286,9 @@ class DiurnalTemperatureModel(TemperatureModel):
     ) -> float:
         hour = dt.hour + dt.minute / 60.0 + dt.second / 3600.0
         diurnal = self.diurnal_half_amp_c * math.cos(2.0 * math.pi * (hour - 15.0) / 24.0)
-        day_num = dt.timetuple().tm_yday + hour / 24.0
+        cdays = _continuous_days(dt)
         synoptic = self.synoptic_amp_c * math.sin(
-            2.0 * math.pi * day_num / self.synoptic_period_days + self.phase_offset_rad
+            2.0 * math.pi * cdays / self.synoptic_period_days + self.phase_offset_rad
         )
         lapse = 0.0
         if elevation_m is not None:
@@ -280,6 +322,7 @@ class OpenMeteoTemperatureProvider(TemperatureModel):
         self.fallback = fallback or ClimatologyTemperatureModel(reference_elevation_m=reference_elevation_m)
         self.timeout_s = timeout_s
         self._day_cache: dict[str, list[float] | None] = {}
+        self._grid_elev_m: float | None = None
         self._used_fallback = False
         self._used_live_data = False
 
@@ -299,7 +342,10 @@ class OpenMeteoTemperatureProvider(TemperatureModel):
 
         cache_file = self.cache_dir / f"openmeteo_{self.lat:.2f}_{self.lon:.2f}_{date_str}.json"
         if cache_file.exists():
-            temps = json.loads(cache_file.read_text()).get("temperature_2m")
+            cached = json.loads(cache_file.read_text())
+            if cached.get("elevation") is not None:
+                self._grid_elev_m = float(cached["elevation"])
+            temps = cached.get("temperature_2m")
             self._day_cache[date_str] = temps
             return temps
 
@@ -315,11 +361,15 @@ class OpenMeteoTemperatureProvider(TemperatureModel):
         try:
             resp = requests.get(url, params=params, timeout=self.timeout_s)
             resp.raise_for_status()
-            temps = resp.json().get("hourly", {}).get("temperature_2m")
+            payload = resp.json()
+            elev_val = payload.get("elevation")
+            if elev_val is not None:
+                self._grid_elev_m = float(elev_val)
+            temps = payload.get("hourly", {}).get("temperature_2m")
             if not temps or len(temps) < 24 or any(v is None for v in temps[:24]):
                 raise ValueError("Incomplete hourly temperature response")
             temps_f = [float(v) for v in temps[:24]]
-            cache_file.write_text(json.dumps({"date": date_str, "temperature_2m": temps_f}))
+            cache_file.write_text(json.dumps({"date": date_str, "elevation": self._grid_elev_m, "temperature_2m": temps_f}))
             self._day_cache[date_str] = temps_f
             return temps_f
         except Exception:
@@ -339,10 +389,21 @@ class OpenMeteoTemperatureProvider(TemperatureModel):
             return self.fallback.temperature_at(dt, elevation_m=elevation_m, lat=lat)
         self._used_live_data = True
         hour_f = dt.hour + dt.minute / 60.0 + dt.second / 3600.0
-        base_c = float(np.interp(hour_f, np.arange(24, dtype=float), hourly))
+        if dt.hour == 23 and (dt.minute > 0 or dt.second > 0):
+            next_hourly = self._fetch_day_hourly((dt + timedelta(days=1)).strftime("%Y-%m-%d"))
+            if next_hourly is not None and len(next_hourly) > 0:
+                frac = (dt.minute * 60.0 + dt.second) / 3600.0
+                base_c = hourly[23] + frac * (next_hourly[0] - hourly[23])
+            else:
+                base_c = float(hourly[23])
+        else:
+            base_c = float(np.interp(hour_f, np.arange(24, dtype=float), hourly))
         lapse = 0.0
         if elevation_m is not None:
-            lapse = -6.5 * ((elevation_m - self.reference_elevation_m) / 1000.0)
+            if self._grid_elev_m is not None:
+                lapse = -6.5 * ((elevation_m - self._grid_elev_m) / 1000.0)
+            elif self.reference_elevation_m >= 500.0:
+                lapse = -6.5 * ((elevation_m - self.reference_elevation_m) / 1000.0)
         lat_shift = -0.75 * (lat - self.lat) if lat is not None else 0.0
         return round(max(MIN_AMBIENT_TEMP_C, base_c + lapse + lat_shift), 2)
 
@@ -439,47 +500,50 @@ class NasaPowerWeatherProvider(TemperatureModel):
                     _NASA_MEM_CACHE[cache_key] = data
                 except Exception:
                     data = None
-            if data is None:
-                url = "https://power.larc.nasa.gov/api/temporal/hourly/point"
-                params = {
-                    "parameters": "T2M,PRECTOTCORR,ALLSKY_SFC_SW_DWN,WS10M,WD10M",
-                    "community": "RE",
-                    "longitude": round(self.lon, 2),
-                    "latitude": round(self.lat, 2),
-                    "start": s_str,
-                    "end": e_str,
-                    "format": "JSON",
-                    "time-standard": "LST",
+
+        # Perform remote HTTP request outside _NASA_LOCK so CorridorWeatherModel prefetches stations in parallel
+        if data is None:
+            url = "https://power.larc.nasa.gov/api/temporal/hourly/point"
+            params = {
+                "parameters": "T2M,PRECTOTCORR,ALLSKY_SFC_SW_DWN,WS10M,WD10M",
+                "community": "RE",
+                "longitude": round(self.lon, 2),
+                "latitude": round(self.lat, 2),
+                "start": s_str,
+                "end": e_str,
+                "format": "JSON",
+                "time-standard": "LST",
+            }
+            try:
+                resp = requests.get(url, params=params, timeout=(3.5, self.timeout_s))
+                resp.raise_for_status()
+                resp_json = resp.json()
+                param_block = resp_json.get("properties", {}).get("parameter", {})
+                geom_coords = resp_json.get("geometry", {}).get("coordinates") or []
+                grid_elev_m = float(geom_coords[2]) if len(geom_coords) >= 3 and geom_coords[2] is not None else None
+                t2m_raw = param_block.get("T2M") or {}
+                pr_raw = param_block.get("PRECTOTCORR") or {}
+                sw_raw = param_block.get("ALLSKY_SFC_SW_DWN") or {}
+                ws_raw = param_block.get("WS10M") or {}
+                wd_raw = param_block.get("WD10M") or {}
+                data = {
+                    "ELEV_M": grid_elev_m,
+                    "T2M": {k: float(v) for k, v in t2m_raw.items() if v is not None and float(v) > -900.0},
+                    "PRECTOTCORR": {k: max(0.0, float(v)) for k, v in pr_raw.items() if v is not None and float(v) > -900.0},
+                    "ALLSKY_SFC_SW_DWN": {k: max(0.0, float(v)) for k, v in sw_raw.items() if v is not None and float(v) > -900.0},
+                    "WS10M": {k: max(0.0, float(v)) for k, v in ws_raw.items() if v is not None and float(v) > -900.0},
+                    "WD10M": {k: float(v) % 360.0 for k, v in wd_raw.items() if v is not None and float(v) > -900.0},
                 }
-                try:
-                    resp = requests.get(url, params=params, timeout=(3.5, self.timeout_s))
-                    resp.raise_for_status()
-                    resp_json = resp.json()
-                    param_block = resp_json.get("properties", {}).get("parameter", {})
-                    geom_coords = resp_json.get("geometry", {}).get("coordinates") or []
-                    grid_elev_m = float(geom_coords[2]) if len(geom_coords) >= 3 and geom_coords[2] is not None else None
-                    t2m_raw = param_block.get("T2M") or {}
-                    pr_raw = param_block.get("PRECTOTCORR") or {}
-                    sw_raw = param_block.get("ALLSKY_SFC_SW_DWN") or {}
-                    ws_raw = param_block.get("WS10M") or {}
-                    wd_raw = param_block.get("WD10M") or {}
-                    data = {
-                        "ELEV_M": grid_elev_m,
-                        "T2M": {k: float(v) for k, v in t2m_raw.items() if v is not None and float(v) > -900.0},
-                        "PRECTOTCORR": {k: max(0.0, float(v)) for k, v in pr_raw.items() if v is not None and float(v) > -900.0},
-                        "ALLSKY_SFC_SW_DWN": {k: max(0.0, float(v)) for k, v in sw_raw.items() if v is not None and float(v) > -900.0},
-                        "WS10M": {k: max(0.0, float(v)) for k, v in ws_raw.items() if v is not None and float(v) > -900.0},
-                        "WD10M": {k: float(v) % 360.0 for k, v in wd_raw.items() if v is not None and float(v) > -900.0},
-                    }
-                    if data["T2M"]:
+                if data["T2M"]:
+                    with _NASA_LOCK:
                         try:
                             cache_file.write_text(json.dumps(data))
                         except Exception:
                             pass
                         _NASA_MEM_CACHE[cache_key] = data
-                except Exception:
-                    # Do not permanently poison _NASA_MEM_CACHE on transient network failures
-                    data = {"T2M": {}, "PRECTOTCORR": {}, "ALLSKY_SFC_SW_DWN": {}, "WS10M": {}, "WD10M": {}}
+            except Exception:
+                # Do not permanently poison _NASA_MEM_CACHE on transient network failures
+                data = {"T2M": {}, "PRECTOTCORR": {}, "ALLSKY_SFC_SW_DWN": {}, "WS10M": {}, "WD10M": {}}
 
         if data.get("ELEV_M") is not None:
             self._grid_elev_m = float(data["ELEV_M"])
@@ -496,6 +560,14 @@ class NasaPowerWeatherProvider(TemperatureModel):
         else:
             self._fetch_failed = True
 
+    def _load_chunked(self, start_d: date, end_d: date) -> None:
+        """Load arbitrary multi-month windows in <= 90-day chunks without silent truncation."""
+        cur = start_d
+        while cur <= end_d:
+            chunk_end = min(end_d, cur + timedelta(days=89))
+            self._load_range(cur, chunk_end)
+            cur = chunk_end + timedelta(days=1)
+
     def prefetch_window(
         self,
         start_dt: datetime,
@@ -503,24 +575,39 @@ class NasaPowerWeatherProvider(TemperatureModel):
         lat: float | None = None,
         lon: float | None = None,
     ) -> None:
-        h_start = _map_to_historical_date(start_dt.date(), historical_year=self.historical_year)
-        span_days = max(1, min(30, (end_dt.date() - start_dt.date()).days + 1))
+        # Include +1 trailing day so 23:00..23:59 on the last day interpolates smoothly into next-day 00:00
+        raw_start = start_dt.date()
+        raw_end = max(raw_start, end_dt.date()) + timedelta(days=1)
+        # If the entire requested window is already inside the real historical NASA archive (2001..2024),
+        # fetch the exact contiguous dates (including real cross-year spans like 2023-12-29 -> 2024-01-04).
+        if 2001 <= raw_start.year <= 2024 and 2001 <= raw_end.year <= 2024:
+            self._load_chunked(raw_start, raw_end)
+            return
+
+        # Otherwise map onto `self.historical_year`, splitting across Dec 31 -> Jan 1 if needed
+        h_start = _map_to_historical_date(raw_start, historical_year=self.historical_year)
+        span_days = max(1, min(365, (raw_end - raw_start).days))
         h_end = h_start + timedelta(days=span_days)
-        # If the mapped window crosses Dec 31 -> Jan 1, split into both ends of historical_year
-        # so _hist_dt() always hits prefetched keys cleanly.
         if h_end.year > h_start.year:
             year_end = date(h_start.year, 12, 31)
-            self._load_range(h_start, year_end)
+            self._load_chunked(h_start, year_end)
             overflow_days = (h_end - year_end).days
-            self._load_range(date(h_start.year, 1, 1), date(h_start.year, 1, 1) + timedelta(days=max(0, overflow_days - 1)))
+            self._load_chunked(
+                date(h_start.year, 1, 1),
+                min(year_end, date(h_start.year, 1, 1) + timedelta(days=max(0, overflow_days - 1))),
+            )
         else:
-            self._load_range(h_start, h_end)
+            self._load_chunked(h_start, h_end)
 
     def _ensure_day(self, hdt: datetime) -> None:
         d_str = hdt.strftime("%Y%m%d")
         if d_str not in self._fetched_days:
-            # Fetch a compact 3-day block around un-prefetched single trips so nearby days are cached too
+            # Fetch a compact 3-day block around un-prefetched single trips so nearby days & midnight 00:00 are cached
             self._load_range(hdt.date(), hdt.date() + timedelta(days=2))
+        if hdt.hour == 23 and (hdt.minute > 0 or hdt.second > 0):
+            next_hdt = hdt + timedelta(hours=1)
+            if next_hdt.strftime("%Y%m%d") not in self._fetched_days:
+                self._load_range(next_hdt.date(), next_hdt.date() + timedelta(days=1))
 
     def temperature_at(
         self,
@@ -875,10 +962,20 @@ def get_temperature_model(
     """
     rng = np.random.default_rng(seed)
     phase = float(rng.uniform(0.0, 2.0 * math.pi))
-    use_denver = (lon < -100.0) or (reference_elevation_m >= 1000.0)
-    normals = DENVER_MONTHLY_NORMALS_C if use_denver else DETROIT_MONTHLY_NORMALS_C
-    ref_lat = 39.74 if use_denver else 42.50
-    clim_name = "climatology_denver" if use_denver else "climatology"
+    use_denver = (reference_elevation_m >= 1000.0) or (-112.0 <= lon <= -101.0 and 35.0 <= lat <= 45.0)
+    use_pacific = (not use_denver) and (lon <= -116.5 and 30.0 <= lat <= 52.0 and reference_elevation_m < 600.0)
+    if use_denver:
+        normals = DENVER_MONTHLY_NORMALS_C
+        ref_lat = 39.74
+        clim_name = "climatology_denver"
+    elif use_pacific:
+        normals = PACIFIC_COAST_MONTHLY_NORMALS_C
+        ref_lat = 47.60
+        clim_name = "climatology_pacific"
+    else:
+        normals = DETROIT_MONTHLY_NORMALS_C
+        ref_lat = 42.50
+        clim_name = "climatology"
 
     if mode == "climatology":
         return ClimatologyTemperatureModel(
@@ -1031,15 +1128,14 @@ def resolve_weather_condition(
     if condition is None or condition == "dry":
         return WEATHER_CONDITIONS["dry"]
     if condition == "auto":
+        # Always consume one uniform draw upfront so RNG stream stays invariant whether remote weather succeeds or falls back
+        u = float(rng.random()) if rng is not None else float(np.random.default_rng(0).random())
         if temp_model is not None and dt is not None:
             hist_cond = temp_model.condition_at(dt, elevation_m=elevation_m, lat=lat, lon=lon)
             if hist_cond in WEATHER_CONDITIONS:
                 return WEATHER_CONDITIONS[hist_cond]
-        if rng is None:
-            rng = np.random.default_rng(0)
         temp_c = 12.0 if ambient_temp_c is None else float(ambient_temp_c)
         month = dt.month if dt is not None else 4
-        u = float(rng.random())
         if temp_c <= -1.0:
             # Cold winter day: mostly dry cold pavement, ~24% snow, ~6% ice/freezing
             if u < 0.06:
