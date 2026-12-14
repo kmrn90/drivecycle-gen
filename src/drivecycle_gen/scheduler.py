@@ -239,9 +239,10 @@ def _decide_cadence_charging(
     ev_rem_mi = cur_ev_frac * vehicle.ev_range_mi
     cadence = vehicle.plug_in_cadence
     home_kw = vehicle.home_charger_kw if vehicle.home_charger_kw > 0.0 else max(persona.home_charger_kw, 7.2)
-    work_kw = persona.work_charger_kw if persona.work_charger_kw > 0.0 else 6.6
+    # Workplace charging is only possible if the workplace location actually has chargers
+    work_kw = anchor_charger_kw if anchor_charger_kw > 0.0 else 0.0
 
-    # BEV safety floor: never leave a BEV below ~45 mi at home overnight
+    # BEV safety floor: only pure EVs trigger low-range safety charging; PHEVs simply run on gasoline
     bev_low_safety = (vehicle.vehicle_type == "bev" and ev_rem_mi < 45.0)
 
     if loc_id == persona.home_id and home_kw > 0.0 and soak_dur_s >= 3600.0:
@@ -258,12 +259,17 @@ def _decide_cadence_charging(
         return False, 0.0, f"cadence_skip_{cadence}"
 
     if loc_id == persona.work_id and soak_dur_s >= 5400.0:
+        if work_kw <= 0.0:
+            return False, 0.0, "no_workplace_charger"
         if cadence == "workplace" and cur_ev_frac < 0.92:
             return True, work_kw, "cadence_workplace"
-        if bev_low_safety and persona.work_charger_kw > 0.0:
+        if vehicle.vehicle_type == "phev" and cadence != "never" and cur_ev_frac < 0.75:
+            return True, work_kw, "phev_workplace_charger"
+        if bev_low_safety:
             return True, work_kw, "bev_low_range_safety"
 
-    if bev_low_safety and anchor_charger_kw >= 50.0:
+    # Only pure BEVs ever stop at public DC fast chargers mid-day; PHEVs run on gasoline instead
+    if vehicle.vehicle_type == "bev" and bev_low_safety and anchor_charger_kw >= 50.0:
         return True, anchor_charger_kw, "bev_public_safety"
 
     return False, 0.0, "no_plug"
@@ -388,6 +394,7 @@ def generate_schedule(
                         work_plug_prob=work_plug_prob,
                         anchor_charger_kw=loc.charger_kw,
                         rng=rng,
+                        vehicle_type=vspec.vehicle_type,
                     )
                     plug_reason = "persona_prob" if plugged else "persona_skip"
 
@@ -732,19 +739,24 @@ def _decide_charging(
     work_plug_prob: float,
     anchor_charger_kw: float,
     rng: np.random.Generator,
+    vehicle_type: str = "phev",
 ) -> tuple[bool, float]:
     """Decide whether a parked soak connects to a charger and at what power (kW)."""
+    if vehicle_type not in ("bev", "phev"):
+        return False, 0.0
     if soak_dur_s < 1800.0:  # < 30 min quick stops do not plug in by default
         return False, 0.0
     if loc_id == persona.home_id and persona.home_charger_kw > 0.0:
         if rng.random() < home_plug_prob:
             return True, persona.home_charger_kw
         return False, 0.0
-    if loc_id == persona.work_id and persona.work_charger_kw > 0.0:
+    # Workplace charging only when the workplace location actually has chargers
+    if loc_id == persona.work_id and anchor_charger_kw > 0.0:
         if rng.random() < work_plug_prob:
-            return True, persona.work_charger_kw
+            return True, anchor_charger_kw
         return False, 0.0
-    if anchor_charger_kw >= 50.0 and soak_dur_s >= 1800.0 and rng.random() < 0.25:
+    # Only pure BEVs auto-charge at public DC fast stations
+    if vehicle_type == "bev" and anchor_charger_kw >= 50.0 and soak_dur_s >= 1800.0 and rng.random() < 0.25:
         return True, anchor_charger_kw
     return False, 0.0
 
@@ -1010,12 +1022,11 @@ def generate_road_trip(
         vspec = vehicle
         if plug_at_stops or refuel_at_stops:
             if vspec.vehicle_type == "bev":
+                # Pure EVs auto-stop for electrical DC fast charging only
                 plug_at_stops = True
                 refuel_at_stops = False
-            elif vspec.vehicle_type in ("ice", "hybrid"):
-                plug_at_stops = False
-                refuel_at_stops = True
-            elif vspec.vehicle_type == "phev" and not has_manual_stops and auto_stop_interval_km is None:
+            else:
+                # PHEV, HEV, and ICE never auto-stop for electrical recharging; they stop for gasoline refueling
                 plug_at_stops = False
                 refuel_at_stops = True
 
@@ -1272,14 +1283,18 @@ def generate_road_trip(
                 if eff_mode == "park":
                     plugged, refueled_here, charger_kw = False, False, 0.0
                 elif eff_mode == "charge":
-                    plugged, refueled_here, charger_kw = (base_chg_kw > 0.0), False, base_chg_kw
+                    can_plug = vspec.vehicle_type in ("bev", "phev") and vspec.usable_ev_kwh > 0.0
+                    plugged, refueled_here, charger_kw = (can_plug and base_chg_kw > 0.0), False, (base_chg_kw if can_plug else 0.0)
                 elif eff_mode == "refuel":
-                    plugged, refueled_here, charger_kw = False, True, 0.0
+                    can_fuel = vspec.vehicle_type in ("ice", "hybrid", "phev") and vspec.usable_fuel_gal > 0.0
+                    plugged, refueled_here, charger_kw = False, can_fuel, 0.0
                 elif eff_mode == "charge_and_refuel":
-                    plugged, refueled_here, charger_kw = (base_chg_kw > 0.0), True, base_chg_kw
-                else:  # "auto"
-                    plugged = bool(plug_at_stops and base_chg_kw > 0.0)
-                    refueled_here = bool(refuel_at_stops)
+                    can_plug = vspec.vehicle_type in ("bev", "phev") and vspec.usable_ev_kwh > 0.0
+                    can_fuel = vspec.vehicle_type in ("ice", "hybrid", "phev") and vspec.usable_fuel_gal > 0.0
+                    plugged, refueled_here, charger_kw = (can_plug and base_chg_kw > 0.0), can_fuel, (base_chg_kw if can_plug else 0.0)
+                else:  # "auto": only pure BEVs auto-stop to charge; PHEV/HEV/ICE auto-stop for gasoline refueling
+                    plugged = bool(vspec.vehicle_type == "bev" and plug_at_stops and base_chg_kw > 0.0)
+                    refueled_here = bool(vspec.vehicle_type in ("ice", "hybrid", "phev") and refuel_at_stops)
                     charger_kw = base_chg_kw if plugged else 0.0
 
                 if stop_spec.dwell_min is not None:

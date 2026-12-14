@@ -21,6 +21,28 @@ MPS_TO_MPH = 2.23693629
 M_TO_MI = 1.0 / 1609.344
 GASOLINE_KWH_PER_GAL = 33.7
 
+BASE_AUX_KW = 0.35
+# Nominal peak total HVAC + 12V accessory draw (kW) at extreme cold (-30 C) and extreme heat (+40 C)
+DEFAULT_AUX_COLD_PEAK_KW: dict[VehicleType, float] = {
+    "bev": 7.0,
+    "phev": 5.8,
+    "hybrid": 3.2,
+    "ice": 0.75,
+}
+DEFAULT_AUX_HOT_PEAK_KW: dict[VehicleType, float] = {
+    "bev": 4.2,
+    "phev": 4.2,
+    "hybrid": 3.8,
+    "ice": 3.4,
+}
+
+
+def trailer_lbs_to_load_factor(trailer_weight_lbs: float, vehicle_etw_lbs: float = 4750.0) -> float:
+    """Convert a physical trailer weight (lb) into total mass ratio relative to vehicle ETW."""
+    t_lbs = max(0.0, float(trailer_weight_lbs))
+    etw = max(2000.0, float(vehicle_etw_lbs))
+    return round(min(2.6, 1.0 + t_lbs / etw), 3)
+
 
 @dataclass(frozen=True)
 class EPASegmentStats:
@@ -290,8 +312,8 @@ def build_vehicle_spec(
         cold_idle_warmup_enabled=bool(cold_idle_warmup_enabled),
         cold_idle_max_s=float(np.clip(cold_idle_max_s, 0.0, 300.0)),
         cold_road_load_scale=float(np.clip(cold_road_load_scale, 0.0, 2.0)),
-        aux_cold_scale=float(np.clip(aux_cold_scale, 0.25, 2.0)),
-        aux_hot_scale=float(np.clip(aux_hot_scale, 0.25, 2.0)),
+        aux_cold_scale=float(np.clip(aux_cold_scale, 0.0, 25.0)),
+        aux_hot_scale=float(np.clip(aux_hot_scale, 0.0, 10.0)),
     )
 
 

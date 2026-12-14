@@ -1014,8 +1014,8 @@
                 </div>
               </div>
               <div class="field route-only">
-                <label>Grade Load / Towing <span id="loadVal" style="color:var(--accent)">1.0x (Unladen)</span></label>
-                <input id="loadRange" type="range" min="1.0" max="2.0" step="0.1" value="1.0" />
+                <label>Towing Load <span id="loadVal" style="color:var(--accent)">0 lb (No Trailer)</span></label>
+                <input id="loadRange" type="range" min="0" max="10000" step="500" value="0" />
               </div>
             </div>
           </div>
@@ -1025,13 +1025,13 @@
             <button type="button" class="acc-head" aria-expanded="false">
               <div class="acc-head-main">
                 <span class="acc-title">Thermal &amp; Aux</span>
-                <span id="cfgThermalVal" class="acc-val">Default · 120s warm-up</span>
+                <span id="cfgThermalVal" class="acc-val">7.0 kW heat · 4.2 kW AC</span>
               </div>
               <svg class="acc-chev" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><polyline points="6 9 12 15 18 9"/></svg>
             </button>
             <div class="acc-body">
               <div class="acc-subhead">
-                <span>Cold Warm-Up &amp; Aux Scaling</span>
+                <span>Cabin Warm-Up &amp; HVAC Peak Loads</span>
                 <button id="resetThermalDefaultsBtn" type="button" class="mini">Reset</button>
               </div>
               <div class="grid2">
@@ -1047,18 +1047,16 @@
                 </div>
               </div>
               <div class="field">
-                <label>Cold Road-Load <span id="coldRlVal" style="color:var(--accent)">1.0x (+10% @ -7°C, +25% @ -30°C)</span></label>
-                <input id="coldRlRange" type="range" min="0.0" max="1.5" step="0.1" value="1.0" />
+                <label>Cold Road-Load @ -7°C <span id="coldRlVal" style="color:var(--accent)">+10% (+25% @ -30°C)</span></label>
+                <input id="coldRlRange" type="range" min="0" max="15" step="1" value="10" />
               </div>
-              <div class="grid2">
-                <div class="field">
-                  <label>Cold Aux <span id="auxColdVal" style="color:var(--accent)">1.0x</span></label>
-                  <input id="auxColdRange" type="range" min="0.5" max="1.5" step="0.1" value="1.0" />
-                </div>
-                <div class="field">
-                  <label>Hot AC <span id="auxHotVal" style="color:var(--accent)">1.0x</span></label>
-                  <input id="auxHotRange" type="range" min="0.5" max="1.5" step="0.1" value="1.0" />
-                </div>
+              <div class="field">
+                <label>Cold Cabin Heat Peak <span id="auxColdVal" style="color:var(--accent)">Auto (7.0 kW)</span></label>
+                <input id="auxColdRange" type="range" min="0" max="10" step="0.2" value="7.0" />
+              </div>
+              <div class="field">
+                <label>Hot AC Peak <span id="auxHotVal" style="color:var(--accent)">Auto (4.2 kW)</span></label>
+                <input id="auxHotRange" type="range" min="0" max="7" step="0.2" value="4.2" />
               </div>
             </div>
           </div>
@@ -1148,9 +1146,9 @@
                   <div class="field">
                     <label>Stop Mode</label>
                     <select id="stopModeSel">
-                      <option value="both" selected>Charge + Refuel</option>
-                      <option value="charge">EV DC Fast Only</option>
-                      <option value="refuel">Refuel Only</option>
+                      <option value="both" selected>Auto (BEV Chg / Gas)</option>
+                      <option value="charge">EV DC Fast Only (BEV)</option>
+                      <option value="refuel">Gas Refuel Only</option>
                       <option value="park">Park / Turnaround Only</option>
                     </select>
                   </div>
@@ -1171,6 +1169,7 @@
                   <input id="snapCheck" type="checkbox" checked />
                   Snap stops to charging &amp; fuel stations
                 </label>
+                <p class="acc-note">Only pure BEVs auto-stop for DC charging. PHEV, HEV, and ICE auto-stop for gasoline refueling (PHEVs can recharge overnight or at workplaces with chargers).</p>
               </div>
               <div class="grid2">
                 <div class="field route-only">
@@ -1624,20 +1623,28 @@ function updateConfigSummaryCards() {
   if ($('cfgVehVal') && $('vehSegSel') && $('vehTypeSel')) {
     const seg = $('vehSegSel').options[$('vehSegSel').selectedIndex]?.textContent.split('(')[0].trim() || 'Midsize SUV';
     const vt = $('vehTypeSel').value.toUpperCase();
-    const lf = parseFloat(($('loadRange') && $('loadRange').value) || '1.0');
+    const towLbs = getTrailerWeightLbs();
     const parts = [seg, vt];
-    if (activeMode !== 'fleet' && lf > 1.02) parts.push(`${lf.toFixed(1)}x tow`);
+    if (activeMode !== 'fleet' && towLbs > 0) parts.push(`+${fmtTowCompact(towLbs)} tow`);
     $('cfgVehVal').textContent = parts.join(' · ');
   }
   if ($('cfgThermalVal')) {
     const ts = getVehicleThermalSettings();
-    const bits = [];
-    if (!ts.cold_idle_warmup_enabled || ts.cold_idle_max_s <= 0) bits.push('Idle off');
-    else if (ts.cold_idle_max_s !== 120) bits.push(`${ts.cold_idle_max_s}s warm-up`);
-    if (Math.abs(ts.cold_road_load_scale - 1.0) > 0.01) bits.push(`RL ${ts.cold_road_load_scale.toFixed(1)}x`);
-    if (Math.abs(ts.aux_cold_scale - 1.0) > 0.01) bits.push(`Cold ${ts.aux_cold_scale.toFixed(1)}x`);
-    if (Math.abs(ts.aux_hot_scale - 1.0) > 0.01) bits.push(`Hot ${ts.aux_hot_scale.toFixed(1)}x`);
-    $('cfgThermalVal').textContent = bits.length ? `Custom · ${bits.join(' · ')}` : 'Default · 120s warm-up';
+    const coldKw = parseFloat(($('auxColdRange') && $('auxColdRange').value) || String(getDefaultAuxColdPeakKw()));
+    const hotKw = parseFloat(($('auxHotRange') && $('auxHotRange').value) || String(getDefaultAuxHotPeakKw()));
+    const rlPct = parseInt(($('coldRlRange') && $('coldRlRange').value) || '10', 10);
+    const isCustom = auxColdCustom || auxHotCustom || rlPct !== 10 || !ts.cold_idle_warmup_enabled || ts.cold_idle_max_s !== 120;
+    if (!isCustom) {
+      $('cfgThermalVal').textContent = `${coldKw.toFixed(1)} kW heat · ${hotKw.toFixed(1)} kW AC`;
+    } else {
+      const bits = [];
+      if (auxColdCustom) bits.push(`${coldKw.toFixed(1)} kW heat`);
+      if (auxHotCustom) bits.push(`${hotKw.toFixed(1)} kW AC`);
+      if (rlPct !== 10) bits.push(`+${rlPct}% RL`);
+      if (!ts.cold_idle_warmup_enabled || ts.cold_idle_max_s <= 0) bits.push('Idle off');
+      else if (ts.cold_idle_max_s !== 120) bits.push(`${ts.cold_idle_max_s}s idle`);
+      $('cfgThermalVal').textContent = `Custom · ${bits.join(' · ')}`;
+    }
   }
   if ($('cfgWeatherVal') && $('condSel') && $('weatherSel')) {
     const condLbl = $('condSel').options[$('condSel').selectedIndex]?.textContent.split('(')[0].trim() || 'Dry';
@@ -2583,12 +2590,15 @@ function updateFleetMapOverlay(fitRing = false) {
         const subStr = p.driver_id
           ? `<br/><span style="opacity:0.75">${p.driver_id}</span>`
           : (vis > 0 ? `<br/><span style="opacity:0.75">${vis} fleet visits</span>` : '');
+        const chgNote = (tag === 'Office / Workplace' && p.has_charger)
+          ? '<br/><span style="color:#2563eb;font-weight:600;">L2 Workplace Chargers</span>'
+          : '';
         poiFeatures.push({
           type: 'Feature',
           properties: {
             color,
             radius: Number(r.toFixed(1)),
-            html: `<div style="font-size:11.5px;line-height:1.35;"><strong>${p.name}</strong><br/><span style="color:${color};font-weight:700;">${tag}</span>${subStr}</div>`,
+            html: `<div style="font-size:11.5px;line-height:1.35;"><strong>${p.name}</strong><br/><span style="color:${color};font-weight:700;">${tag}</span>${chgNote}${subStr}</div>`,
           },
           geometry: { type: 'Point', coordinates: [p.lon, p.lat] },
         });
@@ -2855,16 +2865,21 @@ function loadPreset(pid) {
   if (pa.condition) $('condSel').value = pa.condition;
   if (pa.weather) $('weatherSel').value = pa.weather;
   if (pa.traffic) $('trafficSel').value = pa.traffic;
-  $('loadRange').value = String(pa.load_factor || 1.0);
+  if (pa.vehicle_segment) $('vehSegSel').value = pa.vehicle_segment;
+  if (pa.vehicle_type) $('vehTypeSel').value = pa.vehicle_type;
+  $('evRangeInput').value = pa.ev_range_mi ? String(pa.ev_range_mi) : '';
+  if (pa.plug_in_cadence) $('cadenceSel').value = pa.plug_in_cadence;
+  syncDefaultAuxSlidersForPowertrain(false);
+  const presetLf = Number(pa.load_factor || 1.0);
+  const presetTowLbs = presetLf > 1.01
+    ? Math.min(10000, Math.max(500, Math.round(((presetLf - 1.0) * getSelectedVehicleEtwLbs()) / 500) * 500))
+    : 0;
+  $('loadRange').value = String(presetTowLbs);
   updateLoadLabel();
   if (pa.stop_mode) $('stopModeSel').value = pa.stop_mode;
   if (pa.auto_stops_km !== undefined) $('autoKmInput').value = String(pa.auto_stops_km);
   if (pa.stop_min !== undefined) $('dwellInput').value = String(pa.stop_min);
   $('snapCheck').checked = pa.snap_stops !== false;
-  if (pa.vehicle_segment) $('vehSegSel').value = pa.vehicle_segment;
-  if (pa.vehicle_type) $('vehTypeSel').value = pa.vehicle_type;
-  $('evRangeInput').value = pa.ev_range_mi ? String(pa.ev_range_mi) : '';
-  if (pa.plug_in_cadence) $('cadenceSel').value = pa.plug_in_cadence;
   updateVehicleSettingsReadouts();
 
   basePayload = structuredClone(pr);
@@ -2877,9 +2892,63 @@ function loadPreset(pid) {
   setStatus(isLive ? 'Preset loaded.' : 'Preset loaded (static demo). Run `drivecycle-gen ui` locally for custom routes.');
 }
 
+const SEGMENT_DEFAULT_ETW_LBS = {
+  compact_car: 3375, midsize_car: 4000, large_car: 5000,
+  compact_suv: 3875, midsize_suv: 4750, three_row_suv: 5000,
+  minivan: 5125, large_suv: 6000, light_duty_truck: 5500,
+};
+const DEFAULT_AUX_COLD_PEAK_KW = { bev: 7.0, phev: 5.8, hybrid: 3.2, ice: 0.8 };
+const DEFAULT_AUX_HOT_PEAK_KW = { bev: 4.2, phev: 4.2, hybrid: 3.8, ice: 3.4 };
+let auxColdCustom = false;
+let auxHotCustom = false;
+
+function getSelectedVehicleEtwLbs() {
+  const seg = ($('vehSegSel') && $('vehSegSel').value) || 'midsize_suv';
+  const cfgSeg = appConfig && appConfig.vehicle_segments && appConfig.vehicle_segments[seg];
+  return (cfgSeg && cfgSeg.etw_lbs) || SEGMENT_DEFAULT_ETW_LBS[seg] || 4750;
+}
+
+function getTrailerWeightLbs() {
+  return Math.max(0, Math.min(10000, parseFloat(($('loadRange') && $('loadRange').value) || '0')));
+}
+
+function getLoadFactorFromUi() {
+  const lbs = getTrailerWeightLbs();
+  if (lbs <= 0) return 1.0;
+  return Number(Math.min(2.6, 1.0 + lbs / getSelectedVehicleEtwLbs()).toFixed(3));
+}
+
+function fmtTowCompact(lbs) {
+  if (unitSystem === 'si') return `${Math.round(lbs * 0.453592 / 10) * 10} kg`;
+  return `${Math.round(lbs).toLocaleString()} lb`;
+}
+
 function updateLoadLabel() {
-  const v = parseFloat($('loadRange').value);
-  $('loadVal').textContent = v.toFixed(1) + 'x ' + (v <= 1.05 ? '(Unladen)' : (v < 1.5 ? '(Loaded)' : '(Heavy Tow)'));
+  const lbs = getTrailerWeightLbs();
+  let tag = 'No Trailer';
+  if (lbs <= 0) tag = 'No Trailer';
+  else if (lbs <= 2000) tag = 'Utility Trailer';
+  else if (lbs <= 5000) tag = 'Boat / Camper';
+  else if (lbs <= 8000) tag = 'Travel Trailer';
+  else tag = 'Heavy Tow';
+  const disp = lbs <= 0 ? (unitSystem === 'si' ? '0 kg' : '0 lb') : fmtTowCompact(lbs);
+  if ($('loadVal')) $('loadVal').textContent = `${disp} (${tag})`;
+}
+
+function getDefaultAuxColdPeakKw() {
+  const vt = ($('vehTypeSel') && $('vehTypeSel').value) || 'bev';
+  return DEFAULT_AUX_COLD_PEAK_KW[vt] ?? 7.0;
+}
+
+function getDefaultAuxHotPeakKw() {
+  const vt = ($('vehTypeSel') && $('vehTypeSel').value) || 'bev';
+  return DEFAULT_AUX_HOT_PEAK_KW[vt] ?? 4.2;
+}
+
+function syncDefaultAuxSlidersForPowertrain(forceReset = false) {
+  if (forceReset) { auxColdCustom = false; auxHotCustom = false; }
+  if (!auxColdCustom && $('auxColdRange')) $('auxColdRange').value = String(getDefaultAuxColdPeakKw().toFixed(1));
+  if (!auxHotCustom && $('auxHotRange')) $('auxHotRange').value = String(getDefaultAuxHotPeakKw().toFixed(1));
 }
 
 function buildCliCommand() {
@@ -2891,7 +2960,7 @@ function buildCliCommand() {
   const traffic = $('trafficSel').value;
   const cond = $('condSel').value;
   const weather = $('weatherSel').value;
-  const load = parseFloat($('loadRange').value).toFixed(1);
+  const load = getLoadFactorFromUi().toFixed(2);
   const seed = $('seedInput').value || '42';
   const vSeg = $('vehSegSel').value;
   const vType = $('vehTypeSel').value;
@@ -2927,12 +2996,23 @@ const WEATHER_BASE_TEMP = {
 };
 
 function getVehicleThermalSettings() {
+  const rlPct = Math.max(0, Math.min(20, parseFloat(($('coldRlRange') && $('coldRlRange').value) || '10')));
+  const defCold = getDefaultAuxColdPeakKw();
+  const defHot = getDefaultAuxHotPeakKw();
+  const coldKw = Math.max(0, parseFloat(($('auxColdRange') && $('auxColdRange').value) || String(defCold)));
+  const hotKw = Math.max(0, parseFloat(($('auxHotRange') && $('auxHotRange').value) || String(defHot)));
+  const coldScale = auxColdCustom
+    ? Math.max(0, Math.min(25, (coldKw - 0.35) / Math.max(0.15, defCold - 0.35)))
+    : 1.0;
+  const hotScale = auxHotCustom
+    ? Math.max(0, Math.min(10, (hotKw - 0.35) / Math.max(0.15, defHot - 0.35)))
+    : 1.0;
   return {
     cold_idle_warmup_enabled: $('coldIdleCheck') ? $('coldIdleCheck').checked : true,
     cold_idle_max_s: Math.max(0, Math.min(120, parseFloat(($('coldIdleMaxInput') && $('coldIdleMaxInput').value) || '120'))),
-    cold_road_load_scale: Math.max(0, Math.min(2, parseFloat(($('coldRlRange') && $('coldRlRange').value) || '1.0'))),
-    aux_cold_scale: Math.max(0.25, Math.min(2, parseFloat(($('auxColdRange') && $('auxColdRange').value) || '1.0'))),
-    aux_hot_scale: Math.max(0.25, Math.min(2, parseFloat(($('auxHotRange') && $('auxHotRange').value) || '1.0'))),
+    cold_road_load_scale: Number((rlPct / 10.0).toFixed(2)),
+    aux_cold_scale: Number(coldScale.toFixed(3)),
+    aux_hot_scale: Number(hotScale.toFixed(3)),
   };
 }
 
@@ -2940,14 +3020,16 @@ function updateVehicleSettingsReadouts() {
   const seg = $('vehSegSel') ? $('vehSegSel').options[$('vehSegSel').selectedIndex]?.textContent.split('(')[0].trim() : 'Midsize SUV';
   const vt = ($('vehTypeSel') ? $('vehTypeSel').value : 'bev').toUpperCase();
   if ($('vehSettingsSummary')) $('vehSettingsSummary').textContent = `${seg} · ${vt}`;
-  const ts = getVehicleThermalSettings();
+  updateLoadLabel();
+  const rlPct = Math.max(0, parseInt(($('coldRlRange') && $('coldRlRange').value) || '10', 10));
   if ($('coldRlVal')) {
-    const p7 = Math.round(10 * ts.cold_road_load_scale);
-    const p30 = Math.round(25 * ts.cold_road_load_scale);
-    $('coldRlVal').textContent = `${ts.cold_road_load_scale.toFixed(1)}x (+${p7}% @ -7°C, +${p30}% @ -30°C)`;
+    const p30 = Math.round(rlPct * 2.5);
+    $('coldRlVal').textContent = rlPct === 0 ? 'Off (0%)' : `+${rlPct}% (+${p30}% @ -30°C)`;
   }
-  if ($('auxColdVal')) $('auxColdVal').textContent = `${ts.aux_cold_scale.toFixed(1)}x`;
-  if ($('auxHotVal')) $('auxHotVal').textContent = `${ts.aux_hot_scale.toFixed(1)}x`;
+  const coldKw = parseFloat(($('auxColdRange') && $('auxColdRange').value) || String(getDefaultAuxColdPeakKw()));
+  const hotKw = parseFloat(($('auxHotRange') && $('auxHotRange').value) || String(getDefaultAuxHotPeakKw()));
+  if ($('auxColdVal')) $('auxColdVal').textContent = auxColdCustom ? `${coldKw.toFixed(1)} kW` : `Auto (${coldKw.toFixed(1)} kW)`;
+  if ($('auxHotVal')) $('auxHotVal').textContent = auxHotCustom ? `${hotKw.toFixed(1)} kW` : `Auto (${hotKw.toFixed(1)} kW)`;
   updateConfigSummaryCards();
 }
 
@@ -3008,7 +3090,7 @@ function resynthesizeClientDemo() {
   const tgtStyle = $('styleSel').value;
   const tgtTraffic = $('trafficSel').value;
   const tgtWeather = $('weatherSel').value;
-  const tgtLoad = parseFloat($('loadRange').value);
+  const tgtLoad = getLoadFactorFromUi();
 
   const bc = COND_PARAMS[baseCond] || COND_PARAMS.dry;
   const tc = COND_PARAMS[tgtCond] || COND_PARAMS.dry;
@@ -3584,8 +3666,13 @@ function buildClientDriverPayload(fleetData, drvId) {
       }
       const tArrWork = addLeg(tDep, coordsFwd, rt.distKm, legDur, depHr >= 7 && depHr <= 9, true);
 
-      // Workplace soak (optional L2 workplace charging)
-      const workPlug = (vtype === 'bev' || vtype === 'phev') && drv.plug_in_cadence === 'workplace' && evRem < initEv * 0.92;
+      // Workplace soak: L2 charging ONLY when the workplace actually has chargers (~20% rare)
+      const hasWorkChg = Boolean(meta.work && meta.work.has_charger);
+      const workPlug = hasWorkChg && (vtype === 'bev' || vtype === 'phev') && (
+        (drv.plug_in_cadence === 'workplace' && evRem < initEv * 0.92) ||
+        (vtype === 'phev' && drv.plug_in_cadence !== 'never' && evRem < initEv * 0.75) ||
+        (vtype === 'bev' && evRem < initEv * 0.25)
+      );
       const retHr = depHr + 8.5 + (rng() - 0.5) * 1.2;
       const tRet = dayBase + retHr * 3600;
       if (workPlug) {
@@ -3792,7 +3879,13 @@ async function runClientFleetDemo() {
     }
     storesPool = storesPool.slice(0, targetStores);
 
-    const workObjs = worksPool.map((w, i) => ({ id: `work_${String(i + 1).padStart(2, '0')}`, ...w, kind: 'work', visits: 0 }));
+    const workObjs = worksPool.map((w, i) => ({
+      id: `work_${String(i + 1).padStart(2, '0')}`,
+      ...w,
+      kind: 'work',
+      has_charger: rng() < 0.20,
+      visits: 0,
+    }));
     const storeObjs = storesPool.map((s, i) => ({ id: `store_${String(i + 1).padStart(2, '0')}`, ...s, kind: 'store', visits: 0 }));
     const sharedWp = (dispMode === 'residential_only' && workObjs.length) ? workObjs[0] : null;
 
@@ -4011,22 +4104,39 @@ async function runClientFleetDemo() {
         for (let k = 0; k < 10; k++) { if (dayMi < ddEdgesMi[k + 1]) { dbi = k; break; } }
         ddCounts[dbi] += 1;
 
-        // Charging / refueling events
-        const isEv = vType === 'bev' || vType === 'phev';
-        if (isEv && ds.plug !== 'never') {
-          const plugToday = ds.plug === 'every_day' || (ds.plug === 'every_other_day' && day % 2 === 0) || (ds.plug === 'every_3_days' && day % 3 === 0) || ds.plug === 'workplace';
-          if (plugToday) {
+        // Charging / refueling events:
+        // - BEV: overnight home charging, rare workplace charging (only if workplace has chargers), or DC fast safety
+        // - PHEV: overnight home charging + rare workplace charging (only if workplace has chargers); NEVER mid-trip DC charging, refuels gasoline when fuel runs low
+        // - HEV / ICE: never plugs in; refuels gasoline when fuel runs low
+        const isPlugIn = vType === 'bev' || vType === 'phev';
+        const hasWorkChg = Boolean(wObj && wObj.has_charger);
+        if (isPlugIn && ds.plug !== 'never') {
+          const homePlugToday = ds.plug === 'every_day' || (ds.plug === 'every_other_day' && day % 2 === 0) || (ds.plug === 'every_3_days' && day % 3 === 0);
+          const workPlugToday = hasWorkChg && !isIdleDay && (ds.plug === 'workplace' || vType === 'phev');
+          if (homePlugToday) {
             dChg += 1;
             const kw = 7.2;
-            const chgBins = ds.plug === 'workplace' ? [18, 19, 20, 21, 22, 23, 24, 25] : [38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 0, 1, 2, 3, 4, 5, 6, 7];
-            const activeChgBins = Math.max(2, Math.min(chgBins.length, Math.ceil((dayKm * 0.22) / 3.6)));
+            const chgBins = [38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 0, 1, 2, 3, 4, 5, 6, 7];
+            const activeChgBins = Math.max(2, Math.min(chgBins.length, Math.ceil((Math.min(dayKm, initEvR * MI_TO_KM) * 0.22) / 3.6)));
             chgBins.forEach((b, bi) => {
               diPlugCnt[b] += 1;
               if (bi < activeChgBins) diChgKw[b] += kw;
             });
           }
-        } else if (vType !== 'bev' && dayKm > 0 && (dTotalKm % 360) < dayKm) {
-          dFuel += 1;
+          if (workPlugToday) {
+            dChg += 1;
+            const kw = 7.2;
+            const chgBins = [18, 19, 20, 21, 22, 23, 24, 25];
+            const activeChgBins = Math.max(2, Math.min(chgBins.length, Math.ceil((Math.min(dayKm * 0.5, initEvR * MI_TO_KM) * 0.22) / 3.6)));
+            chgBins.forEach((b, bi) => {
+              diPlugCnt[b] += 1;
+              if (bi < activeChgBins) diChgKw[b] += kw;
+            });
+          }
+        }
+        if (vType !== 'bev' && dayKm > 0) {
+          const fuelDayKm = vType === 'phev' ? Math.max(0, dayKm - (initEvR * MI_TO_KM * (hasWorkChg ? 1.6 : 1.0))) : dayKm;
+          if (fuelDayKm > 0 && ((dTotalKm % 360) < fuelDayKm)) dFuel += 1;
         }
       }
 
@@ -4288,7 +4398,8 @@ async function runSimulation() {
         traffic: $('trafficSel').value,
         weather: $('weatherSel').value,
         condition: $('condSel').value,
-        load_factor: parseFloat($('loadRange').value),
+        load_factor: getLoadFactorFromUi(),
+        trailer_weight_lbs: getTrailerWeightLbs(),
         vehicle_segment: $('vehSegSel').value,
         vehicle_type: $('vehTypeSel').value,
         ev_range_mi: $('evRangeInput').value.trim() ? parseFloat($('evRangeInput').value) : null,
@@ -4307,7 +4418,8 @@ async function runSimulation() {
         style: $('styleSel').value,
         weather: $('weatherSel').value,
         condition: $('condSel').value,
-        load_factor: parseFloat($('loadRange').value),
+        load_factor: getLoadFactorFromUi(),
+        trailer_weight_lbs: getTrailerWeightLbs(),
         vehicle_segment: $('vehSegSel').value,
         vehicle_type: $('vehTypeSel').value,
         ev_range_mi: $('evRangeInput').value.trim() ? parseFloat($('evRangeInput').value) : null,
@@ -5846,6 +5958,8 @@ function downloadBlob(content, filename, mime) {
 }
 
 function rerenderActiveForUnits() {
+  updateLoadLabel();
+  updateConfigSummaryCards();
   if (activeMode === 'fleet' && currentFleet) {
     renderFleet(currentFleet);
   } else if (currentPayload) {
@@ -6111,12 +6225,22 @@ document.querySelectorAll('.acc-item').forEach(item => {
 if ($('resetThermalDefaultsBtn')) $('resetThermalDefaultsBtn').addEventListener('click', () => {
   if ($('coldIdleCheck')) $('coldIdleCheck').checked = true;
   if ($('coldIdleMaxInput')) $('coldIdleMaxInput').value = '120';
-  if ($('coldRlRange')) $('coldRlRange').value = '1.0';
-  if ($('auxColdRange')) $('auxColdRange').value = '1.0';
-  if ($('auxHotRange')) $('auxHotRange').value = '1.0';
+  if ($('coldRlRange')) $('coldRlRange').value = '10';
+  syncDefaultAuxSlidersForPowertrain(true);
   updateVehicleSettingsReadouts();
   $('cliCode').textContent = buildCliCommand();
   noteInputChangedWhileRunning();
+});
+if ($('auxColdRange')) $('auxColdRange').addEventListener('input', () => { auxColdCustom = true; updateVehicleSettingsReadouts(); noteInputChangedWhileRunning(); });
+if ($('auxHotRange')) $('auxHotRange').addEventListener('input', () => { auxHotCustom = true; updateVehicleSettingsReadouts(); noteInputChangedWhileRunning(); });
+if ($('vehTypeSel')) $('vehTypeSel').addEventListener('change', () => {
+  const vt = $('vehTypeSel').value;
+  if ($('stopModeSel')) {
+    if (vt !== 'bev' && $('stopModeSel').value === 'charge') $('stopModeSel').value = 'refuel';
+    else if (vt === 'bev' && $('stopModeSel').value === 'refuel') $('stopModeSel').value = 'charge';
+  }
+  syncDefaultAuxSlidersForPowertrain(false);
+  updateVehicleSettingsReadouts();
 });
 
 // ---------- Standard Event Bindings ----------

@@ -1747,3 +1747,121 @@ def test_crisp_low_speed_stop_decel_and_creep_behavior() -> None:
     assert float(np.median(low_spd_stop_durs)) <= 2.0, f"Low-speed stop decel too sluggish: median={np.median(low_spd_stop_durs):.2f}s"
     assert max(low_spd_stop_durs) <= 3.0, f"Max 3.5->0 mph stop decel too long: {max(low_spd_stop_durs):.2f}s"
     assert total_queue_creeps >= 1, "Expected at least one traffic-queue creep event across 8 rush-hour urban trips"
+
+
+def test_towing_weight_and_kw_aux_bounds() -> None:
+    """Verify physical trailer weight conversion and zero/high kW aux scaling bounds."""
+    from drivecycle_gen.vehicle import build_vehicle_spec, hvac_aux_power_kw, trailer_lbs_to_load_factor
+
+    assert trailer_lbs_to_load_factor(0.0, 4750.0) == 1.0
+    assert trailer_lbs_to_load_factor(4750.0, 4750.0) == 2.0
+    assert trailer_lbs_to_load_factor(5500.0, 5500.0) == 2.0
+    assert trailer_lbs_to_load_factor(10000.0, 4750.0) <= 2.6
+
+    # Setting aux scales to 0.0 (user slides Cold Heat / Hot AC to 0 kW) must validate cleanly
+    vspec = build_vehicle_spec(segment="midsize_suv", vehicle_type="bev", aux_cold_scale=0.0, aux_hot_scale=0.0)
+    assert vspec.aux_cold_scale == 0.0
+    assert vspec.aux_hot_scale == 0.0
+    aux = hvac_aux_power_kw(np.array([-20.0, 40.0]), vehicle_type="bev", cold_scale=0.0, hot_scale=0.0)
+    assert np.allclose(aux, 0.35)
+
+
+def test_only_bev_auto_charges_and_phev_rare_workplace_charging() -> None:
+    """Only pure BEVs auto-stop for electrical charging; PHEV/HEV refuel gasoline and PHEV only charges at work if chargers exist."""
+    from drivecycle_gen.models import GeoPoint, RegionSpec, SoakEventRecord
+    from drivecycle_gen.personas import PersonaSpec
+    from drivecycle_gen.scheduler import _decide_cadence_charging, generate_road_trip
+    from drivecycle_gen.vehicle import build_vehicle_spec
+
+    per = PersonaSpec(
+        name="test_commuter",
+        description="Test commuter",
+        home_id="h1",
+        work_id="w1",
+        errand_ids=[],
+        home_charger_kw=7.2,
+        work_charger_kw=7.2,
+    )
+    phev = build_vehicle_spec(segment="midsize_suv", vehicle_type="phev", plug_in_cadence="every_day")
+    phev_wp = build_vehicle_spec(segment="midsize_suv", vehicle_type="phev", plug_in_cadence="workplace")
+    bev = build_vehicle_spec(segment="midsize_suv", vehicle_type="bev", plug_in_cadence="every_day")
+    t_now = datetime(2026, 4, 7, 21, 0)
+    t_last = datetime(2026, 4, 6, 21, 0)
+
+    # 1. PHEV overnight at home -> plugs in
+    pl, kw, _ = _decide_cadence_charging("h1", t_now, 8 * 3600.0, per, phev, 0.1, t_last, 7.2, 2)
+    assert pl is True and kw == 7.2
+
+    # 2. PHEV at workplace WITHOUT chargers (anchor_charger_kw=0.0) -> NEVER plugs in (even with workplace cadence!)
+    pl_no, kw_no, reason_no = _decide_cadence_charging("w1", t_now, 8 * 3600.0, per, phev_wp, 0.1, t_last, 0.0, 2)
+    assert pl_no is False and kw_no == 0.0 and reason_no == "no_workplace_charger"
+
+    # 3. PHEV at workplace WITH chargers (anchor_charger_kw=7.2) -> can plug in
+    pl_yes, kw_yes, _ = _decide_cadence_charging("w1", t_now, 8 * 3600.0, per, phev, 0.2, t_last, 7.2, 2)
+    assert pl_yes is True and kw_yes == 7.2
+
+    # 4. Mid-day public DC fast charger when EV battery is empty: BEV plugs in, PHEV does NOT
+    pl_phev_dc, _, _ = _decide_cadence_charging("public_dc", t_now, 3600.0, per, phev, 0.0, t_last, 150.0, 2)
+    pl_bev_dc, kw_bev_dc, _ = _decide_cadence_charging("public_dc", t_now, 3600.0, per, bev, 0.05, t_last, 150.0, 2)
+    assert pl_phev_dc is False
+    assert pl_bev_dc is True and kw_bev_dc == 150.0
+
+    # 5. Highway road trip with auto corridor stops: BEV charges, PHEV and HEV ONLY refuel gasoline
+    p_a = GeoPoint(id="a", name="Start", lat=42.33, lon=-83.05, location_type="home", charger_kw=7.2)
+    p_b = GeoPoint(id="b", name="End", lat=41.88, lon=-87.63, location_type="highway_dest", charger_kw=0.0)
+    reg = RegionSpec(
+        name="test_corridor",
+        display_name="Test Corridor",
+        south=41.5, north=42.6, west=-88.0, east=-82.8,
+        reference_elevation_m=200.0,
+        anchors={"a": p_a, "b": p_b},
+    )
+
+    class _StraightHighwayProvider:
+        provider_name = "test"
+
+        def route_through(self, pts: list[GeoPoint], region: RegionSpec, rng=None) -> Route:
+            segs: list[RouteSegment] = []
+            for p0, p1 in zip(pts[:-1], pts[1:]):
+                d_km = max(5.0, float(np.hypot((p1.lat - p0.lat) * 111.0, (p1.lon - p0.lon) * 82.0)))
+                n_s = max(4, int(d_km / 20.0))
+                for k in range(n_s):
+                    f0, f1 = k / n_s, (k + 1) / n_s
+                    segs.append(
+                        RouteSegment(
+                            length_m=(d_km * 1000.0) / n_s,
+                            speed_limit_mps=31.3,
+                            highway_type="motorway",
+                            start_lat=p0.lat + (p1.lat - p0.lat) * f0,
+                            start_lon=p0.lon + (p1.lon - p0.lon) * f0,
+                            end_lat=p0.lat + (p1.lat - p0.lat) * f1,
+                            end_lon=p0.lon + (p1.lon - p0.lon) * f1,
+                        )
+                    )
+            tot = sum(s.length_m for s in segs)
+            return Route(
+                origin_id=pts[0].id, destination_id=pts[-1].id, region=region.name,
+                provider="test", total_distance_m=tot, estimated_duration_s=tot / 30.0, segments=segs,
+            )
+
+    prov = _StraightHighwayProvider()
+    for vtype in ("bev", "phev", "hybrid"):
+        vs = build_vehicle_spec(segment="midsize_suv", vehicle_type=vtype)
+        sched = generate_road_trip(
+            waypoints=[p_a, p_b],
+            region=reg,
+            route_provider=prov,  # type: ignore[arg-type]
+            vehicle=vs,
+            plug_at_stops=True,
+            refuel_at_stops=True,
+            auto_stop_interval_km=150.0,
+            use_overpass=False,
+            dt_s=1.0,
+            seed=42,
+        )
+        soaks = [e for e in sched.manifest.events if isinstance(e, SoakEventRecord)]
+        assert len(soaks) >= 1, f"Expected auto-stops for {vtype}"
+        if vtype == "bev":
+            assert all(s.plugged_in and not s.refueled for s in soaks)
+        else:
+            assert all((not s.plugged_in) and s.refueled for s in soaks), f"{vtype} must only refuel, never auto-stop to charge"

@@ -42,7 +42,7 @@ from drivecycle_gen.routing import (
 )
 from drivecycle_gen.scheduler import GeneratedFleet, GeneratedSchedule, generate_fleet, generate_road_trip
 from drivecycle_gen.stations import CURATED_STATIONS, StationFinder
-from drivecycle_gen.vehicle import EPA_VEHICLE_SEGMENTS, build_vehicle_spec
+from drivecycle_gen.vehicle import EPA_VEHICLE_SEGMENTS, build_vehicle_spec, trailer_lbs_to_load_factor
 from drivecycle_gen.weather import SEASON_PRESETS, WEATHER_CONDITIONS, get_temperature_model
 
 _MAX_PROFILE_POINTS = 850
@@ -394,7 +394,7 @@ def serialize_fleet_for_ui(
             if a.location_type == "home":
                 homes.append({**rec, "kind": "home"})
             elif a.location_type == "work":
-                workplaces.append({**rec, "kind": "work"})
+                workplaces.append({**rec, "kind": "work", "has_charger": a.charger_kw > 0.0})
             elif a.location_type == "errand":
                 stores.append({**rec, "kind": "store"})
             else:
@@ -650,6 +650,8 @@ class _StudioState:
             aux_cold_scale=float(body.get("aux_cold_scale", 1.0)),
             aux_hot_scale=float(body.get("aux_hot_scale", 1.0)),
         )
+        if body.get("trailer_weight_lbs") not in (None, ""):
+            load_factor = trailer_lbs_to_load_factor(float(body["trailer_weight_lbs"]), vspec.etw_lbs)
 
         rng = np.random.default_rng(seed)
         if progress is not None:
@@ -874,6 +876,8 @@ class _StudioState:
             aux_cold_scale=float(body.get("aux_cold_scale", 1.0)),
             aux_hot_scale=float(body.get("aux_hot_scale", 1.0)),
         )
+        if body.get("trailer_weight_lbs") not in (None, ""):
+            load_factor = trailer_lbs_to_load_factor(float(body["trailer_weight_lbs"]), vspec.etw_lbs)
 
         if progress is not None:
             progress.report(8.0, "Selecting hybrid routing backend…", force=True)

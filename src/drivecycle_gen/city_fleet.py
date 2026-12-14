@@ -19,10 +19,34 @@ from drivecycle_gen.models import GeoPoint, RegionSpec
 from drivecycle_gen.personas import FLEET_ARCHETYPES, sample_weighted_key
 from drivecycle_gen.progress import check_active_cancelled, get_active_progress
 from drivecycle_gen.regions import REGIONS
-from drivecycle_gen.stations import OVERPASS_URLS
+from drivecycle_gen.stations import OVERPASS_URLS, StationFinder
 
 _EARTH_KM = 6371.0
 _USER_AGENT = "drivecycle-gen/0.1 (https://github.com/kmrn90/drivecycle-gen; MIT)"
+WORKPLACE_CHARGER_PROB = 0.20  # Workplace L2 chargers are rare (~20% of offices/campuses)
+
+
+def _workplace_charger_kw(
+    lat: float,
+    lon: float,
+    rng: np.random.Generator,
+    *,
+    check_real: bool = False,
+    cache_dir: Path | str = "cache",
+) -> float:
+    """Return workplace L2 charger power (7.2 kW) only if the workplace actually has chargers (~20% rare)."""
+    if check_real:
+        try:
+            finder = StationFinder(cache_dir=cache_dir, use_overpass=True)
+            st = finder.find_nearest(lat, lon, kind="ev_l2", max_radius_km=0.6)
+            if st is None:
+                st = finder.find_nearest(lat, lon, kind="ev_dc_fast", max_radius_km=0.6)
+            if st is not None:
+                return 7.2
+            return 0.0
+        except Exception:
+            pass
+    return 7.2 if float(rng.random()) < WORKPLACE_CHARGER_PROB else 0.0
 
 
 def _haversine_km(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
@@ -557,13 +581,20 @@ def build_city_fleet_region(
     for i, wp in enumerate(work_hubs, start=1):
         wid = f"work_{i:02d}"
         work_ids.append(wid)
+        wlat, wlon = float(wp["lat"]), float(wp["lon"])
+        is_locked_shared = bool(disp_mode == "residential_only" and shared_workplace is not None and i == 1)
+        w_chg_kw = _workplace_charger_kw(
+            wlat, wlon, rng,
+            check_real=(is_locked_shared and use_overpass),
+            cache_dir=cache_dir,
+        )
         anchors[wid] = GeoPoint(
             id=wid,
             name=str(wp["name"]),
-            lat=float(wp["lat"]),
-            lon=float(wp["lon"]),
+            lat=wlat,
+            lon=wlon,
             location_type="work",
-            charger_kw=7.2,
+            charger_kw=w_chg_kw,
         )
 
     store_ids: list[str] = []
@@ -758,7 +789,7 @@ def build_city_fleet_region(
         "shared_workplace": anchors[work_ids[0]].name if (disp_mode == "residential_only" and work_ids) else None,
         "homes": home_pois_out,
         "workplaces": [
-            {"id": wid, "name": anchors[wid].name, "lat": anchors[wid].lat, "lon": anchors[wid].lon, "kind": "work"}
+            {"id": wid, "name": anchors[wid].name, "lat": anchors[wid].lat, "lon": anchors[wid].lon, "kind": "work", "has_charger": anchors[wid].charger_kw > 0.0}
             for wid in work_ids
         ],
         "stores": [
@@ -833,13 +864,18 @@ def expand_curated_fleet_region(
             sw_lat = float(shared_workplace["lat"])
             sw_lon = float(shared_workplace["lon"])
             sw_name = str(shared_workplace.get("name") or f"Shared Workplace ({sw_lat:.4f}, {sw_lon:.4f})").strip()
+            sw_chg_kw = _workplace_charger_kw(
+                sw_lat, sw_lon, rng,
+                check_real=use_overpass,
+                cache_dir=cache_dir,
+            )
             anchors["shared_work_01"] = GeoPoint(
                 id="shared_work_01",
                 name=sw_name,
                 lat=round(sw_lat, 5),
                 lon=round(sw_lon, 5),
                 location_type="work",
-                charger_kw=7.2,
+                charger_kw=sw_chg_kw,
             )
             work_ids = ["shared_work_01"]
         else:
@@ -852,13 +888,14 @@ def expand_curated_fleet_region(
             if len(work_ids) >= target_works:
                 break
             wid = f"disp_work_{len(work_ids) + 1:02d}"
+            wlat, wlon = float(wp["lat"]), float(wp["lon"])
             anchors[wid] = GeoPoint(
                 id=wid,
                 name=str(wp["name"]),
-                lat=float(wp["lat"]),
-                lon=float(wp["lon"]),
+                lat=wlat,
+                lon=wlon,
                 location_type="work",
-                charger_kw=7.2,
+                charger_kw=_workplace_charger_kw(wlat, wlon, rng),
             )
             work_ids.append(wid)
         # Ensure high dispersion still generates distinct office zones inside the region even if offline
@@ -877,7 +914,7 @@ def expand_curated_fleet_region(
                 lat=round(wlat, 5),
                 lon=round(wlon, 5),
                 location_type="work",
-                charger_kw=7.2,
+                charger_kw=_workplace_charger_kw(wlat, wlon, rng),
             )
             work_ids.append(wid)
             w_fb += 1
@@ -1019,7 +1056,7 @@ def expand_curated_fleet_region(
         "shared_workplace": anchors[work_ids[0]].name if (disp_mode == "residential_only" and work_ids) else None,
         "homes": home_pois_out,
         "workplaces": [
-            {"id": wid, "name": anchors[wid].name, "lat": anchors[wid].lat, "lon": anchors[wid].lon, "kind": "work"}
+            {"id": wid, "name": anchors[wid].name, "lat": anchors[wid].lat, "lon": anchors[wid].lon, "kind": "work", "has_charger": anchors[wid].charger_kw > 0.0}
             for wid in work_ids
         ],
         "stores": [
