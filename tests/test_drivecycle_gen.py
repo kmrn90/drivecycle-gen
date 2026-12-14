@@ -3628,3 +3628,134 @@ def test_regression_stop_plan_continues_from_where_each_stop_really_is(tmp_path:
         assert g_e.manifest.ground_truth["completed"] is True, seed
         assert abs(sum(t.distance_km for t in trips_e) - cum_km) < 1.0
         assert float(soaks_e[0].ground_truth["energy_pct_start"]) < 40.0
+
+
+def _osrm_line(lat0: float, lon0: float, lat1: float, lon1: float, n: int = 40) -> list[list[float]]:
+    return [[lon0 + (lon1 - lon0) * i / n, lat0 + (lat1 - lat0) * i / n] for i in range(n + 1)]
+
+
+def _osrm_step(typ, coords, dist, dur, b_before, b_after, classes=("motorway",), ref="I 75", name="I 75"):
+    return {
+        "distance": dist, "duration": dur, "name": name, "ref": ref,
+        "geometry": {"type": "LineString", "coordinates": coords},
+        "maneuver": {"type": typ, "bearing_before": b_before, "bearing_after": b_after},
+        "intersections": [{"classes": list(classes)}] if classes else [{}],
+    }
+
+
+def _osrm_arrive(lat: float, lon: float, b_before: float) -> dict:
+    # OSRM always reports bearing_after=0 on "arrive" (and bearing_before=0 on "depart")
+    return _osrm_step("arrive", [[lon, lat], [lon, lat]], 0, 0, b_before, 0)
+
+
+def test_regression_osrm_arrive_steps_do_not_create_phantom_turns(tmp_path: Path) -> None:
+    """Via-points and the destination carry placeholder bearings; they are not 180-degree turns."""
+    from drivecycle_gen import OSRMRouteProvider, US_CROSS_COUNTRY
+
+    prov = OSRMRouteProvider(cache_dir=tmp_path / "cache")
+    a, v, z = (42.60, -83.20), (42.33, -83.20), (42.06, -83.20)
+    pts = [GeoPoint(id=n, name=n, lat=la, lon=lo) for n, (la, lo) in zip("AVZ", (a, v, z))]
+
+    # Southbound interstate straight through one via-point
+    legs = [
+        {"steps": [_osrm_step("depart", _osrm_line(*a, *v), 30_000, 1000, 0, 180), _osrm_arrive(*v, 180)]},
+        {"steps": [_osrm_step("depart", _osrm_line(*v, *z), 30_000, 1000, 0, 180), _osrm_arrive(*z, 180)]},
+    ]
+    route = prov._build_route_from_osrm(pts, US_CROSS_COUNTRY, {"routes": [{"legs": legs}]}, rng=np.random.default_rng(1))
+    assert all(abs(s.signed_turn_deg) < 1.0 for s in route.segments)
+    assert all(s.routing_turn_penalty_s == 0.0 and not s.has_signal and not s.has_stop_sign for s in route.segments)
+    cycle = synthesize_drive_cycle(
+        route=route, trip_id="osrm_via", dt_out_s=1.0, rng=np.random.default_rng(1), start_time=datetime(2026, 7, 11, 10, 0)
+    )
+    dist = np.cumsum(cycle.vel_mps)
+    mid = (dist > 0.15 * dist[-1]) & (dist < 0.95 * dist[-1])
+    assert float(cycle.vel_mps[mid].min()) * 2.23694 > 55.0  # was braking to ~12 mph at the via
+
+    # A route that really reverses at the via (out and back) keeps its genuine U-turn there
+    legs_back = [
+        {"steps": [_osrm_step("depart", _osrm_line(*a, *v), 30_000, 1000, 0, 180), _osrm_arrive(*v, 180)]},
+        {"steps": [_osrm_step("depart", _osrm_line(*v, *a), 30_000, 1000, 0, 0), _osrm_arrive(*a, 0)]},
+    ]
+    back = prov._build_route_from_osrm(
+        [pts[0], pts[1], pts[0]], US_CROSS_COUNTRY, {"routes": [{"legs": legs_back}]}, rng=np.random.default_rng(1)
+    )
+    big_turns = [s for s in back.segments if abs(s.signed_turn_deg) > 145.0]
+    assert len(big_turns) == 1 and abs(back.segments[-1].signed_turn_deg) < 1.0
+
+
+def test_regression_osrm_merge_and_fork_steps_are_not_ramps(tmp_path: Path) -> None:
+    """A "merge" step is the freeway merged onto; a "fork" step is a ramp only if short, slow, and unnumbered."""
+    from drivecycle_gen import OSRMRouteProvider, US_CROSS_COUNTRY
+
+    prov = OSRMRouteProvider(cache_dir=tmp_path / "cache")
+    b0, b1, b2, b3, b4 = (42.60, -83.20), (42.59, -83.20), (42.12, -83.20), (41.90, -83.20), (41.888, -83.20)
+    legs = [{"steps": [
+        _osrm_step("depart", _osrm_line(42.605, -83.20, *b0, n=4), 500, 40, 0, 180, classes=(), ref="", name="Main St"),
+        _osrm_step("on ramp", _osrm_line(*b0, *b1, n=6), 1100, 55, 180, 180, ref="", name=""),
+        _osrm_step("merge", _osrm_line(*b1, *b2), 53_000, 1900, 180, 180),
+        _osrm_step("fork", _osrm_line(*b2, *b3), 24_000, 860, 180, 175),
+        _osrm_step("fork", _osrm_line(*b3, *b4, n=6), 1300, 70, 175, 190, ref="", name=""),
+        _osrm_arrive(*b4, 190),
+    ]}]
+    o = GeoPoint(id="o", name="o", lat=42.605, lon=-83.20)
+    d = GeoPoint(id="d", name="d", lat=b4[0], lon=b4[1])
+    route = prov._build_route_from_osrm([o, d], US_CROSS_COUNTRY, {"routes": [{"legs": legs}]}, rng=np.random.default_rng(1))
+    km: dict[str, float] = {}
+    for s in route.segments:
+        km[s.highway_type] = km.get(s.highway_type, 0.0) + s.length_m / 1000.0
+    assert km["motorway"] > 75.0  # the 53 km merge step and the 24 km numbered fork are mainline
+    assert 2.0 < km["motorway_link"] < 3.0  # only the on-ramp and the short unnumbered fork
+    mainline = [s for s in route.segments if s.highway_type == "motorway"]
+    assert min(s.speed_limit_mps for s in mainline) * 2.23694 >= 65.0
+
+
+def test_regression_bridge_and_tunnel_names_need_a_real_structure_name(tmp_path: Path) -> None:
+    """Streets like "Cambridge Street" or "Tunnel Road" keep their grades; only real structures are flattened."""
+    from drivecycle_gen import OSRMRouteProvider, US_CROSS_COUNTRY
+    from drivecycle_gen.elevation import ElevationProvider
+
+    class _Hill(ElevationProvider):
+        def get_elevations(self, coords):
+            n = len(coords)
+            return np.array([200.0 + 40.0 * np.sin(np.pi * i / (n - 1)) for i in range(n)])
+
+    def _graph_route(name: str):
+        G = nx.MultiDiGraph()
+        for i in range(9):
+            G.add_node(i, y=42.30, x=-83.10 - i * 0.003, highway="")
+        for i in range(8):
+            for a, b in ((i, i + 1), (i + 1, i)):
+                G.add_edge(a, b, length=250.0, highway="secondary", maxspeed="35 mph", name=name)
+        prov = OSMnxRouteProvider(graph=G, cache_dir=tmp_path / "cache", elevation_provider=_Hill())
+        return prov.route(
+            GeoPoint(id="a", name="a", lat=42.30, lon=-83.10), GeoPoint(id="b", name="b", lat=42.30, lon=-83.124),
+            METRO_DETROIT_NORTH,
+        )
+
+    def _osrm_route(name: str):
+        legs = [{"steps": [
+            _osrm_step("depart", _osrm_line(42.30, -83.10, 42.30, -83.124, n=8), 2000, 130, 0, 270, classes=(), ref="", name=name),
+            _osrm_arrive(42.30, -83.124, 270),
+        ]}]
+        prov = OSRMRouteProvider(cache_dir=tmp_path / "cache", elevation_provider=_Hill())
+        o = GeoPoint(id="o", name="o", lat=42.30, lon=-83.10)
+        d = GeoPoint(id="d", name="d", lat=42.30, lon=-83.124)
+        return prov._build_route_from_osrm([o, d], US_CROSS_COUNTRY, {"routes": [{"legs": legs}]})
+
+    ordinary = ("Oak Street", "Cambridge Street", "Woodbridge Avenue", "Tunnel Road", "Arboretum Drive", "Bridge Street")
+    for name in ordinary:
+        for route in (_graph_route(name), _osrm_route(name)):
+            assert not any(s.is_bridge or s.is_tunnel for s in route.segments), name
+        assert max(abs(s.grade_pct) for s in _graph_route(name).segments) > 3.0, name
+
+    structures = {
+        "Ambassador Bridge": (False, True),
+        "Detroit-Windsor Tunnel": (True, False),
+        "MacArthur Causeway": (False, True),
+        "Caldecott Tunnel Fourth Bore": (True, False),
+        "Mackinac Bridge (Northbound)": (False, True),
+    }
+    for name, (is_tunnel, is_bridge) in structures.items():
+        for route in (_graph_route(name), _osrm_route(name)):
+            assert all(s.is_tunnel == is_tunnel and s.is_bridge == is_bridge for s in route.segments), name
+        assert max(abs(s.grade_pct) for s in _graph_route(name).segments) < 0.01, name
