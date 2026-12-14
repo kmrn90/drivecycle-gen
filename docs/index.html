@@ -1015,7 +1015,7 @@
               </div>
               <div class="field route-only">
                 <label>Towing Load <span id="loadVal" style="color:var(--accent)">0 lb (No Trailer)</span></label>
-                <input id="loadRange" type="range" min="0" max="10000" step="500" value="0" />
+                <input id="loadRange" type="range" min="0" max="12000" step="500" value="0" />
               </div>
             </div>
           </div>
@@ -1051,12 +1051,12 @@
                 <input id="coldRlRange" type="range" min="0" max="15" step="1" value="10" />
               </div>
               <div class="field">
-                <label>Cold Cabin Heat Peak <span id="auxColdVal" style="color:var(--accent)">Auto (7.0 kW)</span></label>
-                <input id="auxColdRange" type="range" min="0" max="10" step="0.2" value="7.0" />
+                <label>Cold Acc Peak Load <span id="auxColdVal" style="color:var(--accent)">Auto (7.0 kW)</span></label>
+                <input id="auxColdRange" type="range" min="0" max="12" step="0.2" value="7.0" />
               </div>
               <div class="field">
-                <label>Hot AC Peak <span id="auxHotVal" style="color:var(--accent)">Auto (4.2 kW)</span></label>
-                <input id="auxHotRange" type="range" min="0" max="7" step="0.2" value="4.2" />
+                <label>Hot Acc Peak Load <span id="auxHotVal" style="color:var(--accent)">Auto (4.2 kW)</span></label>
+                <input id="auxHotRange" type="range" min="0" max="10" step="0.2" value="4.2" />
               </div>
             </div>
           </div>
@@ -1066,7 +1066,7 @@
             <button type="button" class="acc-head" aria-expanded="false">
               <div class="acc-head-main">
                 <span class="acc-title">Weather &amp; Road</span>
-                <span id="cfgWeatherVal" class="acc-val">Dry · NASA POWER</span>
+                <span id="cfgWeatherVal" class="acc-val">Auto (Historical) · NASA POWER</span>
               </div>
               <svg class="acc-chev" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><polyline points="6 9 12 15 18 9"/></svg>
             </button>
@@ -1088,14 +1088,15 @@
               <div class="field">
                 <label>Road Surface / Friction</label>
                 <select id="condSel">
-                  <option value="dry" selected>Dry (μ = 0.85)</option>
+                  <option value="auto" selected>Auto (Historical Weather)</option>
+                  <option value="dry">Dry (μ = 0.85)</option>
                   <option value="rain">Rain (μ = 0.62)</option>
                   <option value="heavy_rain">Heavy Rain (μ = 0.48)</option>
                   <option value="snow">Snow (μ = 0.32)</option>
                   <option value="ice">Ice (μ = 0.18)</option>
-                  <option value="auto">Auto (Temp-Aware)</option>
                 </select>
               </div>
+              <p class="acc-note">Auto uses NASA POWER historical hourly precipitation and temperature to determine dry, rain, heavy rain, snow, or ice road conditions.</p>
             </div>
           </div>
 
@@ -1135,7 +1136,7 @@
             <button type="button" class="acc-head" aria-expanded="false">
               <div class="acc-head-main">
                 <span id="cfgAdvTitle" class="acc-title">Advanced &amp; CLI</span>
-                <span id="cfgAdvVal" class="acc-val">Seed 42 · OSRM + DEM</span>
+                <span id="cfgAdvVal" class="acc-val">Seed 83 · OSRM + DEM</span>
               </div>
               <svg class="acc-chev" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><polyline points="6 9 12 15 18 9"/></svg>
             </button>
@@ -1174,11 +1175,11 @@
               <div class="grid2">
                 <div class="field route-only">
                   <label>Random Seed</label>
-                  <input id="seedInput" type="number" min="0" max="9999" value="42" />
+                  <input id="seedInput" type="number" min="0" max="9999" value="83" />
                 </div>
                 <div class="field fleet-only hidden">
                   <label>Fleet Seed</label>
-                  <input id="fleetSeedInput" type="number" min="0" max="9999" value="42" />
+                  <input id="fleetSeedInput" type="number" min="0" max="9999" value="83" />
                 </div>
               </div>
               <label class="check-row route-only" style="justify-content:flex-start;gap:6px;" title="Download a local OSMnx street graph for custom trips under 55 km">
@@ -1647,7 +1648,10 @@ function updateConfigSummaryCards() {
     }
   }
   if ($('cfgWeatherVal') && $('condSel') && $('weatherSel')) {
-    const condLbl = $('condSel').options[$('condSel').selectedIndex]?.textContent.split('(')[0].trim() || 'Dry';
+    const cVal = $('condSel').value;
+    const condLbl = cVal === 'auto'
+      ? 'Auto (Historical)'
+      : ($('condSel').options[$('condSel').selectedIndex]?.textContent.split('(')[0].trim() || 'Dry');
     const wVal = $('weatherSel').value;
     const wShort = wVal === 'nasa_power'
       ? 'NASA POWER'
@@ -1670,11 +1674,11 @@ function updateConfigSummaryCards() {
       $('cfgAdvVal').textContent = `${sm} · ${akm > 0 ? akm + ' km' : 'Manual'} · ${dw}m`;
     } else if (activeMode === 'fleet') {
       $('cfgAdvTitle').textContent = 'Advanced & CLI';
-      const seed = ($('fleetSeedInput') && $('fleetSeedInput').value) || '42';
+      const seed = ($('fleetSeedInput') && $('fleetSeedInput').value) || '83';
       $('cfgAdvVal').textContent = `Seed ${seed} · CLI`;
     } else {
       $('cfgAdvTitle').textContent = 'Advanced & CLI';
-      const seed = ($('seedInput') && $('seedInput').value) || '42';
+      const seed = ($('seedInput') && $('seedInput').value) || '83';
       const osmnx = $('highDetailOsmnx') && $('highDetailOsmnx').checked;
       $('cfgAdvVal').textContent = `Seed ${seed} · ${osmnx ? 'Local OSMnx' : 'OSRM + DEM'}`;
     }
@@ -2872,7 +2876,7 @@ function loadPreset(pid) {
   syncDefaultAuxSlidersForPowertrain(false);
   const presetLf = Number(pa.load_factor || 1.0);
   const presetTowLbs = presetLf > 1.01
-    ? Math.min(10000, Math.max(500, Math.round(((presetLf - 1.0) * getSelectedVehicleEtwLbs()) / 500) * 500))
+    ? Math.min(12000, Math.max(500, Math.round(((presetLf - 1.0) * getSelectedVehicleEtwLbs()) / 500) * 500))
     : 0;
   $('loadRange').value = String(presetTowLbs);
   updateLoadLabel();
@@ -2909,13 +2913,13 @@ function getSelectedVehicleEtwLbs() {
 }
 
 function getTrailerWeightLbs() {
-  return Math.max(0, Math.min(10000, parseFloat(($('loadRange') && $('loadRange').value) || '0')));
+  return Math.max(0, Math.min(12000, parseFloat(($('loadRange') && $('loadRange').value) || '0')));
 }
 
 function getLoadFactorFromUi() {
   const lbs = getTrailerWeightLbs();
   if (lbs <= 0) return 1.0;
-  return Number(Math.min(2.6, 1.0 + lbs / getSelectedVehicleEtwLbs()).toFixed(3));
+  return Number(Math.min(3.6, 1.0 + lbs / getSelectedVehicleEtwLbs()).toFixed(3));
 }
 
 function fmtTowCompact(lbs) {
@@ -2961,7 +2965,7 @@ function buildCliCommand() {
   const cond = $('condSel').value;
   const weather = $('weatherSel').value;
   const load = getLoadFactorFromUi().toFixed(2);
-  const seed = $('seedInput').value || '42';
+  const seed = $('seedInput').value || '83';
   const vSeg = $('vehSegSel').value;
   const vType = $('vehTypeSel').value;
   const evRng = $('evRangeInput').value.trim();
@@ -3002,10 +3006,10 @@ function getVehicleThermalSettings() {
   const coldKw = Math.max(0, parseFloat(($('auxColdRange') && $('auxColdRange').value) || String(defCold)));
   const hotKw = Math.max(0, parseFloat(($('auxHotRange') && $('auxHotRange').value) || String(defHot)));
   const coldScale = auxColdCustom
-    ? Math.max(0, Math.min(25, (coldKw - 0.35) / Math.max(0.15, defCold - 0.35)))
+    ? Math.max(0, Math.min(40, (coldKw - 0.35) / Math.max(0.15, defCold - 0.35)))
     : 1.0;
   const hotScale = auxHotCustom
-    ? Math.max(0, Math.min(10, (hotKw - 0.35) / Math.max(0.15, defHot - 0.35)))
+    ? Math.max(0, Math.min(15, (hotKw - 0.35) / Math.max(0.15, defHot - 0.35)))
     : 1.0;
   return {
     cold_idle_warmup_enabled: $('coldIdleCheck') ? $('coldIdleCheck').checked : true,
@@ -3108,7 +3112,7 @@ function resynthesizeClientDemo() {
   const newTemps = baseTemps.map(t => Math.max(-30.0, Math.round((t + tempShift) * 10) / 10));
   out.prof.temp_c = newTemps;
 
-  const seed = parseInt($('seedInput').value || '42', 10);
+  const seed = parseInt($('seedInput').value || '83', 10);
   const sRand = ((Math.sin(seed * 9301 + 49297) % 1) + 1) % 1;
   const towVar = tgtLoad > 1.02 ? (0.82 + 0.36 * sRand) : 1.0;
 
@@ -3301,7 +3305,7 @@ function sleepAbortable(ms, signal) {
 
 // ---------- Browser-Side Fleet Simulator (GitHub Pages Static Mode) ----------
 function _mulberry32(seed) {
-  let a = (Number(seed) || 42) >>> 0;
+  let a = (Number(seed) || 83) >>> 0;
   return function() {
     a |= 0; a = (a + 0x6D2B79F5) | 0;
     let t = Math.imul(a ^ (a >>> 15), 1 | a);
@@ -3783,7 +3787,7 @@ async function runClientFleetDemo() {
     const vType = $('vehTypeSel').value;
     const cond = $('condSel').value;
     const weather = $('weatherSel').value;
-    const seed = parseInt(($('fleetSeedInput') && $('fleetSeedInput').value) || $('seedInput').value || '42', 10);
+    const seed = parseInt(($('fleetSeedInput') && $('fleetSeedInput').value) || $('seedInput').value || '83', 10);
     const archMix = getNormalizedMix(archMixRaw, FLEET_ARCH_DEFS);
     const plugMix = getNormalizedMix(plugMixRaw, FLEET_PLUG_DEFS);
     const rng = _mulberry32(seed);
@@ -4405,7 +4409,7 @@ async function runSimulation() {
         ev_range_mi: $('evRangeInput').value.trim() ? parseFloat($('evRangeInput').value) : null,
         plug_in_cadence: $('cadenceSel').value,
         ...therm,
-        seed: parseInt($('seedInput').value || '42', 10),
+        seed: parseInt($('seedInput').value || '83', 10),
       };
     } else if (runMode === 'road-trip') {
       body = {
@@ -4430,7 +4434,7 @@ async function runSimulation() {
         max_drive_hours: $('maxDriveHrsInput').value.trim() ? parseFloat($('maxDriveHrsInput').value) : null,
         stop_min: parseFloat($('dwellInput').value || '20'),
         snap_stops: $('snapCheck').checked,
-        seed: parseInt($('seedInput').value || '42', 10),
+        seed: parseInt($('seedInput').value || '83', 10),
       };
     } else {
       const fMode = $('fleetLocModeSel') ? $('fleetLocModeSel').value : 'region';
@@ -4457,7 +4461,7 @@ async function runSimulation() {
         ...therm,
         archetype_mix: getNormalizedMix(archMixRaw, FLEET_ARCH_DEFS),
         plug_in_mix: getNormalizedMix(plugMixRaw, FLEET_PLUG_DEFS),
-        seed: parseInt(($('fleetSeedInput') && $('fleetSeedInput').value) || $('seedInput').value || '42', 10),
+        seed: parseInt(($('fleetSeedInput') && $('fleetSeedInput').value) || $('seedInput').value || '83', 10),
       };
     }
 
@@ -6232,6 +6236,12 @@ if ($('resetThermalDefaultsBtn')) $('resetThermalDefaultsBtn').addEventListener(
   noteInputChangedWhileRunning();
 });
 if ($('auxColdRange')) $('auxColdRange').addEventListener('input', () => { auxColdCustom = true; updateVehicleSettingsReadouts(); noteInputChangedWhileRunning(); });
+if ($('condSel')) $('condSel').addEventListener('change', () => {
+  if ($('condSel').value === 'auto' && $('weatherSel') && $('weatherSel').value === 'climatology') {
+    $('weatherSel').value = 'nasa_power';
+  }
+  updateConfigSummaryCards();
+});
 if ($('auxHotRange')) $('auxHotRange').addEventListener('input', () => { auxHotCustom = true; updateVehicleSettingsReadouts(); noteInputChangedWhileRunning(); });
 if ($('vehTypeSel')) $('vehTypeSel').addEventListener('change', () => {
   const vt = $('vehTypeSel').value;

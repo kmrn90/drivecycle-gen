@@ -502,6 +502,14 @@ class NasaPowerWeatherProvider(TemperatureModel):
             t_prev2 = self._t2m.get((hdt - timedelta(hours=2)).strftime("%Y%m%d%H"))
             if t_prev2 is not None and t_prev2 > 1.0 and max(p_prev1, p_prev2) >= 0.5:
                 return "ice"
+            # 6-hour snowpack persistence: accumulated recent snow stays slick below freezing
+            if temp_c <= 0.5:
+                snow_6h = sum(
+                    float(self._precip.get((hdt - timedelta(hours=h)).strftime("%Y%m%d%H"), 0.0))
+                    for h in range(1, 7)
+                )
+                if snow_6h >= 1.5:
+                    return "snow"
             return "dry"
         if eff_precip >= 3.5:
             return "heavy_rain"
@@ -700,6 +708,25 @@ def resolve_weather_condition(
             hist_cond = temp_model.condition_at(dt, elevation_m=elevation_m, lat=lat, lon=lon)
             if hist_cond in WEATHER_CONDITIONS:
                 return WEATHER_CONDITIONS[hist_cond]
+            # Even when using ClimatologyTemperatureModel, query cached NASA POWER historical precip/temp
+            if (
+                isinstance(temp_model, ClimatologyTemperatureModel)
+                and lat is not None
+                and lon is not None
+            ):
+                try:
+                    nasa_hist = NasaPowerWeatherProvider(
+                        lat=lat,
+                        lon=lon,
+                        reference_elevation_m=temp_model.reference_elevation_m,
+                        fallback=temp_model,
+                        timeout_s=3.5,
+                    )
+                    hist_cond = nasa_hist.condition_at(dt, elevation_m=elevation_m, lat=lat, lon=lon)
+                    if hist_cond in WEATHER_CONDITIONS:
+                        return WEATHER_CONDITIONS[hist_cond]
+                except Exception:
+                    pass
         if rng is None:
             rng = np.random.default_rng(0)
         temp_c = 12.0 if ambient_temp_c is None else float(ambient_temp_c)

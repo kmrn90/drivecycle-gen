@@ -1750,20 +1750,48 @@ def test_crisp_low_speed_stop_decel_and_creep_behavior() -> None:
 
 
 def test_towing_weight_and_kw_aux_bounds() -> None:
-    """Verify physical trailer weight conversion and zero/high kW aux scaling bounds."""
+    """Verify physical trailer weight conversion (up to 12,000 lb), 12 kW cold / 10 kW hot aux bounds, and seed 83 default."""
+    from drivecycle_gen.cli import _build_parser
     from drivecycle_gen.vehicle import build_vehicle_spec, hvac_aux_power_kw, trailer_lbs_to_load_factor
+    from drivecycle_gen.weather import NasaPowerWeatherProvider, resolve_weather_condition
 
     assert trailer_lbs_to_load_factor(0.0, 4750.0) == 1.0
     assert trailer_lbs_to_load_factor(4750.0, 4750.0) == 2.0
-    assert trailer_lbs_to_load_factor(5500.0, 5500.0) == 2.0
-    assert trailer_lbs_to_load_factor(10000.0, 4750.0) <= 2.6
+    assert trailer_lbs_to_load_factor(12000.0, 5500.0) == round(1.0 + 12000.0 / 5500.0, 3)
+    assert trailer_lbs_to_load_factor(12000.0, 4750.0) <= 3.6
 
-    # Setting aux scales to 0.0 (user slides Cold Heat / Hot AC to 0 kW) must validate cleanly
-    vspec = build_vehicle_spec(segment="midsize_suv", vehicle_type="bev", aux_cold_scale=0.0, aux_hot_scale=0.0)
-    assert vspec.aux_cold_scale == 0.0
-    assert vspec.aux_hot_scale == 0.0
-    aux = hvac_aux_power_kw(np.array([-20.0, 40.0]), vehicle_type="bev", cold_scale=0.0, hot_scale=0.0)
-    assert np.allclose(aux, 0.35)
+    # Setting aux scales to 0.0 (0 kW) or up to 12 kW cold / 10 kW hot on any powertrain (even ICE) must validate cleanly
+    vspec_zero = build_vehicle_spec(segment="midsize_suv", vehicle_type="bev", aux_cold_scale=0.0, aux_hot_scale=0.0)
+    assert vspec_zero.aux_cold_scale == 0.0 and vspec_zero.aux_hot_scale == 0.0
+    aux_zero = hvac_aux_power_kw(np.array([-20.0, 40.0]), vehicle_type="bev", cold_scale=0.0, hot_scale=0.0)
+    assert np.allclose(aux_zero, 0.35)
+
+    vspec_max = build_vehicle_spec(segment="midsize_suv", vehicle_type="ice", aux_cold_scale=30.0, aux_hot_scale=12.0)
+    assert vspec_max.aux_cold_scale == 30.0 and vspec_max.aux_hot_scale == 12.0
+
+    # Default CLI seed is 83
+    args = _build_parser().parse_args(["trip", "--from", "a", "--to", "b"])
+    assert args.seed == 83
+
+    # Historical NASA POWER auto road conditions: rain, heavy_rain, snow, snowpack persistence, and ice
+    nasa = NasaPowerWeatherProvider(lat=42.5, lon=-83.0, historical_year=2024)
+    nasa._fetched_days.add("20240115")
+    nasa._t2m.update({
+        "2024011506": -4.0, "2024011507": -4.0, "2024011508": -4.0,
+        "2024011509": -4.0, "2024011510": -4.0, "2024011511": -3.0,
+        "2024011512": 0.0,  "2024011515": 10.0, "2024011516": 12.0,
+    })
+    nasa._precip.update({
+        "2024011506": 2.0, "2024011507": 0.0, "2024011508": 0.0,
+        "2024011509": 0.0, "2024011510": 0.0, "2024011511": 0.0,
+        "2024011512": 0.8, "2024011515": 1.2, "2024011516": 5.0,
+    })
+    assert resolve_weather_condition("auto", dt=datetime(2026, 1, 15, 6, 0), temp_model=nasa).name == "snow"
+    # 5 hours after a 2.0 mm snowfall below freezing -> snowpack persistence keeps roads snowy
+    assert resolve_weather_condition("auto", dt=datetime(2026, 1, 15, 11, 0), temp_model=nasa).name == "snow"
+    assert resolve_weather_condition("auto", dt=datetime(2026, 1, 15, 12, 0), temp_model=nasa).name == "ice"
+    assert resolve_weather_condition("auto", dt=datetime(2026, 1, 15, 15, 0), temp_model=nasa).name == "rain"
+    assert resolve_weather_condition("auto", dt=datetime(2026, 1, 15, 16, 0), temp_model=nasa).name == "heavy_rain"
 
 
 def test_only_bev_auto_charges_and_phev_rare_workplace_charging() -> None:

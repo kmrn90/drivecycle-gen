@@ -228,8 +228,8 @@ class VehicleSpec(BaseModel):
     cold_idle_warmup_enabled: bool = True
     cold_idle_max_s: float = Field(default=120.0, ge=0.0, le=300.0)
     cold_road_load_scale: float = Field(default=1.0, ge=0.0, le=2.0)
-    aux_cold_scale: float = Field(default=1.0, ge=0.0, le=25.0)
-    aux_hot_scale: float = Field(default=1.0, ge=0.0, le=10.0)
+    aux_cold_scale: float = Field(default=1.0, ge=0.0, le=40.0)
+    aux_hot_scale: float = Field(default=1.0, ge=0.0, le=15.0)
 
 
 class StationRecord(BaseModel):

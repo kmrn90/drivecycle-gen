@@ -38,10 +38,10 @@ DEFAULT_AUX_HOT_PEAK_KW: dict[VehicleType, float] = {
 
 
 def trailer_lbs_to_load_factor(trailer_weight_lbs: float, vehicle_etw_lbs: float = 4750.0) -> float:
-    """Convert a physical trailer weight (lb) into total mass ratio relative to vehicle ETW."""
-    t_lbs = max(0.0, float(trailer_weight_lbs))
+    """Convert a physical trailer weight (lb, up to 12,000 lb) into total mass ratio relative to vehicle ETW."""
+    t_lbs = max(0.0, min(12000.0, float(trailer_weight_lbs)))
     etw = max(2000.0, float(vehicle_etw_lbs))
-    return round(min(2.6, 1.0 + t_lbs / etw), 3)
+    return round(min(3.6, 1.0 + t_lbs / etw), 3)
 
 
 @dataclass(frozen=True)
@@ -312,8 +312,8 @@ def build_vehicle_spec(
         cold_idle_warmup_enabled=bool(cold_idle_warmup_enabled),
         cold_idle_max_s=float(np.clip(cold_idle_max_s, 0.0, 300.0)),
         cold_road_load_scale=float(np.clip(cold_road_load_scale, 0.0, 2.0)),
-        aux_cold_scale=float(np.clip(aux_cold_scale, 0.0, 25.0)),
-        aux_hot_scale=float(np.clip(aux_hot_scale, 0.0, 10.0)),
+        aux_cold_scale=float(np.clip(aux_cold_scale, 0.0, 40.0)),
+        aux_hot_scale=float(np.clip(aux_hot_scale, 0.0, 15.0)),
     )
 
 

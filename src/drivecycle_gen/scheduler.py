@@ -292,7 +292,7 @@ def generate_schedule(
     use_overpass: bool = False,
     dt_s: float = 0.05,
     grade_unit: Literal["percent", "fraction"] = "percent",
-    seed: int = 42,
+    seed: int = 83,
     cache_dir: str = "cache",
 ) -> GeneratedSchedule:
     """Generate a deterministic multi-day chronological schedule of trips and charging/refueling soaks."""
@@ -995,7 +995,7 @@ def generate_road_trip(
     use_overpass: bool = True,
     dt_s: float = 0.05,
     grade_unit: Literal["percent", "fraction"] = "percent",
-    seed: int = 42,
+    seed: int = 83,
     cache_dir: str = "cache",
 ) -> GeneratedSchedule:
     """Generate a chronological multi-stop / cross-country road trip with hybrid manual + range-driven stops."""
@@ -1441,7 +1441,7 @@ def generate_fleet(
     vehicle: VehicleSpec | None = None,
     dt_s: float = 0.05,
     grade_unit: Literal["percent", "fraction"] = "percent",
-    seed: int = 42,
+    seed: int = 83,
     cache_dir: str = "cache",
 ) -> GeneratedFleet:
     """Generate a multi-driver synthetic customer fleet sampled from the 25/55/20% behavior mix."""

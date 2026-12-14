@@ -633,7 +633,7 @@ class _StudioState:
         weather_mode = str(body.get("weather", "climatology"))
         condition = str(body.get("condition", "dry"))
         load_factor = float(body.get("load_factor", 1.0))
-        seed = int(body.get("seed", 42))
+        seed = int(body.get("seed", 83))
         v_seg = str(body.get("vehicle_segment", "midsize_suv"))
         v_type = str(body.get("vehicle_type", "bev"))
         ev_rng = float(body["ev_range_mi"]) if body.get("ev_range_mi") not in (None, "", 0, "0") else None
@@ -860,7 +860,7 @@ class _StudioState:
         max_hrs_f = float(max_hrs) if max_hrs not in (None, "") else (9.5 if span_km > 650.0 else None)
         snap_stops = bool(body.get("snap_stops", True))
         high_detail = bool(body.get("high_detail_osmnx", False))
-        seed = int(body.get("seed", 42))
+        seed = int(body.get("seed", 83))
         v_seg = str(body.get("vehicle_segment", "midsize_suv"))
         v_type = str(body.get("vehicle_type", "bev"))
         ev_rng = float(body["ev_range_mi"]) if body.get("ev_range_mi") not in (None, "", 0, "0") else None
@@ -949,7 +949,7 @@ class _StudioState:
         weather_mode = str(body.get("weather", "climatology"))
         condition = str(body.get("condition", "auto"))
         towing_share = float(np.clip(float(body.get("towing_share", 0.0)), 0.0, 1.0))
-        seed = int(body.get("seed", 42))
+        seed = int(body.get("seed", 83))
         v_seg = str(body.get("vehicle_segment", "midsize_suv"))
         v_type = str(body.get("vehicle_type", "bev"))
         ev_rng = float(body["ev_range_mi"]) if body.get("ev_range_mi") not in (None, "", 0, "0") else None
