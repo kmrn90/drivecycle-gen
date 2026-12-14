@@ -3409,7 +3409,7 @@ def test_regression_bev_plan_credits_only_what_each_stop_delivers(tmp_path: Path
     prov = _straight_corridor_provider(tmp_path, 21)
     g = generate_road_trip(
         [_corridor_pt(0, "A"), _corridor_pt(21, "Z")], GREAT_LAKES_CORRIDOR, prov, start_time=start,
-        vehicle=bev, max_daily_drive_hours=5.0, hotel_charge=False, use_overpass=False, dt_s=1.0, seed=2,
+        vehicle=bev, max_daily_drive_hours=4.0, hotel_charge=False, use_overpass=False, dt_s=1.0, seed=2,
         cache_dir=str(tmp_path / "cache"),
     )
     trips, soaks = _road_trip_events(g)
@@ -3436,9 +3436,9 @@ def test_regression_bev_plan_credits_only_what_each_stop_delivers(tmp_path: Path
             )
 
     monkeypatch.setattr(scheduler_mod, "StationFinder", _SlowFinder)
-    prov15 = _straight_corridor_provider(tmp_path, 15)
+    prov_dense = _straight_corridor_provider(tmp_path, 165, edge_km=5.0)
     g_slow = generate_road_trip(
-        [_corridor_pt(0, "A"), _corridor_pt(15, "Z")], GREAT_LAKES_CORRIDOR, prov15, start_time=start,
+        [_corridor_pt(0, "A", 5.0), _corridor_pt(165, "Z", 5.0)], GREAT_LAKES_CORRIDOR, prov_dense, start_time=start,
         vehicle=bev, use_overpass=False, dt_s=1.0, seed=0, cache_dir=str(tmp_path / "cache"),
     )
     trips_slow, soaks_slow = _road_trip_events(g_slow)
@@ -3524,3 +3524,107 @@ def test_regression_planned_stops_stay_on_the_corridor(tmp_path: Path, monkeypat
     assert abs(sum(t.distance_km for t in trips) - n_edges * edge_km) < 15.0  # no detour to the far interchange
     assert len([s for s in soaks if s.stop_type == "charge"]) >= 2
     assert g.manifest.ground_truth["snapped_stations"] == []
+
+
+def test_regression_stop_plan_continues_from_where_each_stop_really_is(tmp_path: Path, monkeypatch) -> None:
+    """Stops land on a station or route node that can be before or after the trigger; the plan follows that."""
+    import drivecycle_gen.scheduler as scheduler_mod
+    from drivecycle_gen.models import StationRecord, WaypointStop
+    from drivecycle_gen.vehicle import build_vehicle_spec
+
+    start = datetime(2026, 7, 11, 8, 0)
+    bev = build_vehicle_spec("midsize_suv", "bev")
+    real_finder = scheduler_mod.StationFinder
+
+    def _offset_finder(lon_offset: float):
+        class _Finder(real_finder):  # type: ignore[misc, valid-type]
+            def find_nearest(self, lat, lon, kind="any", max_radius_km=12.0):
+                s_lon = round((lon + lon_offset) / 0.01) * 0.01
+                return StationRecord(
+                    id=f"st_{s_lon:.2f}", name="Plaza", lat=41.5, lon=s_lon,
+                    station_type="ev_dc_fast", power_kw=150.0, source="curated",
+                )
+
+        return _Finder
+
+    def _run(prov, n_edges, edge_km, vias=(), **kw):
+        pts = [_corridor_pt(0, "A", edge_km), *vias, _corridor_pt(n_edges, "Z", edge_km)]
+        g = generate_road_trip(
+            pts, GREAT_LAKES_CORRIDOR, prov, start_time=start, vehicle=kw.pop("vehicle", bev),
+            use_overpass=False, dt_s=1.0, cache_dir=str(tmp_path / "cache"), **kw,
+        )
+        trips, soaks = _road_trip_events(g)
+        return g, trips, soaks, sum(t.distance_km for t in trips)
+
+    # 1. A station ~10 km BEFORE the trigger point (already passed, westbound) is simply an earlier stop
+    prov5 = _straight_corridor_provider(tmp_path, 165, edge_km=5.0)
+    monkeypatch.setattr(scheduler_mod, "StationFinder", _offset_finder(+0.12))
+    g, trips, soaks, total_km = _run(prov5, 165, 5.0, seed=0)
+    charges = [s for s in soaks if s.stop_type == "charge"]
+    assert g.manifest.ground_truth["completed"] is True
+    assert len(charges) >= 2 and all(s.ground_truth["location_id"].startswith("st_") for s in charges)
+    assert abs(total_km - 825.0) < 1.0
+    assert min(float(t.ground_truth["end_range_mi"]) for t in trips) > 15.0
+
+    # 2. A pass-through via between the trigger point and a station ~6 km AHEAD belongs to the leg into that
+    #    station; bucketing it after the stop made the car drive past it, charge, and double back.
+    prov3 = _straight_corridor_provider(tmp_path, 200, edge_km=3.0)
+    monkeypatch.setattr(scheduler_mod, "StationFinder", _offset_finder(-0.072))
+    _, _, soaks_ref, total_ref = _run(prov3, 200, 3.0, seed=2)
+    first_station_lon = float(soaks_ref[0].ground_truth["lon"])
+    via = WaypointStop(
+        point=GeoPoint(id="VIA", name="VIA", lat=41.5, lon=first_station_lon + 0.035), dwell_min=0.0, mode="pass_through"
+    )
+    _, trips_via, _, total_via = _run(prov3, 200, 3.0, vias=(via,), seed=2)
+    assert "VIA" in trips_via[0].ground_truth["via_ids"]
+    assert abs(total_via - total_ref) < 0.5
+
+    # 3. hotel_charge=False with a low pack: the morning fast charge is at the hotel's own plaza, not at a
+    #    made-up charger back up the road.
+    prov_long = _straight_corridor_provider(tmp_path, 231, edge_km=5.0)
+    g_h, trips_h, soaks_h, total_h = _run(prov_long, 231, 5.0, seed=0, max_daily_drive_hours=4.0, hotel_charge=False)
+    assert g_h.manifest.ground_truth["completed"] is True
+    assert abs(total_h - 1155.0) < 1.0
+    events = g_h.manifest.events
+    pairs = [
+        (a, b) for a, b in zip(events[:-1], events[1:])
+        if isinstance(a, SoakEventRecord) and isinstance(b, SoakEventRecord) and a.stop_type == "hotel" and b.stop_type == "charge"
+    ]
+    assert pairs
+    for hotel, charge in pairs:
+        assert charge.ground_truth["location_id"] == hotel.ground_truth["location_id"] + "_dc"
+        assert (charge.ground_truth["lat"], charge.ground_truth["lon"]) == (hotel.ground_truth["lat"], hotel.ground_truth["lon"])
+        assert charge.charger_kw == 150.0 and not hotel.plugged_in
+    station_ids = [st["id"] for st in g_h.manifest.ground_truth["snapped_stations"]]
+    assert len(station_ids) == len(set(station_ids))
+    monkeypatch.setattr(scheduler_mod, "StationFinder", real_finder)
+
+    # 4. Corridor with one 165 km edge: the stop goes to the reachable node just ahead of the trigger. Falling
+    #    back to the node 160+ km behind left the car at ~73% there and then running dry on the next leg.
+    edges_km = [80.0, 165.0] + [10.0] * 60
+    G = nx.MultiDiGraph()
+    G.add_node(0, y=41.5, x=-83.0, highway="")
+    cum_km = 0.0
+    for i, length_km in enumerate(edges_km):
+        cum_km += length_km
+        G.add_node(i + 1, y=41.5, x=-83.0 - cum_km / 83.4, highway="")
+        for a, b in ((i, i + 1), (i + 1, i)):
+            G.add_edge(a, b, length=length_km * 1000.0, highway="motorway", maxspeed="70 mph", name="I-80")
+    prov_edge = OSMnxRouteProvider(graph=G, cache_dir=tmp_path / "cache")
+
+    class _NoStations(real_finder):  # type: ignore[misc, valid-type]
+        def find_nearest(self, lat, lon, kind="any", max_radius_km=12.0):
+            return None
+
+    monkeypatch.setattr(scheduler_mod, "StationFinder", _NoStations)
+    compact = build_vehicle_spec("compact_car", "bev")
+    for seed in (1, 5):
+        g_e = generate_road_trip(
+            [GeoPoint(id="A", name="A", lat=41.5, lon=-83.0), GeoPoint(id="Z", name="Z", lat=41.5, lon=-83.0 - cum_km / 83.4)],
+            GREAT_LAKES_CORRIDOR, prov_edge, start_time=start, vehicle=compact, use_overpass=False, dt_s=1.0, seed=seed,
+            cache_dir=str(tmp_path / "cache"),
+        )
+        trips_e, soaks_e = _road_trip_events(g_e)
+        assert g_e.manifest.ground_truth["completed"] is True, seed
+        assert abs(sum(t.distance_km for t in trips_e) - cum_km) < 1.0
+        assert float(soaks_e[0].ground_truth["energy_pct_start"]) < 40.0
