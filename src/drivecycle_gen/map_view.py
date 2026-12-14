@@ -273,7 +273,15 @@ def build_map_viewer_html(
         "basemap": basemap,
         "trips": trips_payload,
     }
-    data_json = json.dumps(bundle, separators=(",", ":"))
+    # The bundle is inlined into a <script> block. Road and place names come from OpenStreetMap, so make sure
+    # no string in it can close the script element or open an HTML comment ("</script>", "<!--", "]]>").
+    # json.dumps already escapes every non-ASCII character, including the U+2028/U+2029 line separators.
+    data_json = (
+        json.dumps(bundle, separators=(",", ":"))
+        .replace("<", "\\u003c")
+        .replace(">", "\\u003e")
+        .replace("&", "\\u0026")
+    )
     return _HTML_TEMPLATE.replace("__MAP_DATA_JSON__", data_json)
 
 
@@ -466,6 +474,7 @@ _HTML_TEMPLATE = r"""<!DOCTYPE html>
     document.documentElement.classList.add('light');
   }
   const BUNDLE = __MAP_DATA_JSON__;
+  const escHtml = (v) => String(v ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
   const BASE = BUNDLE.basemap;
   const TRIPS = BUNDLE.trips;
 
@@ -852,9 +861,9 @@ _HTML_TEMPLATE = r"""<!DOCTYPE html>
       if (seg) {
         const [lbl, col] = trafficLabel(seg.traffic_ratio);
         hoverTip.innerHTML =
-          `<div style="font-weight:600">${seg.road_name || seg.highway_type}</div>` +
+          `<div style="font-weight:600">${escHtml(seg.road_name || seg.highway_type)}</div>` +
           `<div>${seg.mean_speed_kph.toFixed(1)} / ${seg.speed_limit_kph.toFixed(0)} kph ` +
-          `<span style="color:${col};font-weight:600">(${lbl})</span> · grade ${seg.grade_pct.toFixed(2)}%</div>`;
+          `<span style="color:${escHtml(col)};font-weight:600">(${escHtml(lbl)})</span> · grade ${seg.grade_pct.toFixed(2)}%</div>`;
         hoverTip.style.left = Math.min(rect.width - 230, mx + 14) + 'px';
         hoverTip.style.top = Math.max(8, my - 46) + 'px';
         hoverTip.style.display = 'block';

@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import mimetypes
+import socket
 import threading
 import time
 import uuid
@@ -1286,10 +1287,58 @@ class _StudioState:
             return self._job_snapshot(job, include_result=False)
 
 
-def _make_handler(state: _StudioState) -> type[BaseHTTPRequestHandler]:
+_LOOPBACK_HOSTNAMES = frozenset({"127.0.0.1", "localhost", "::1"})
+_WILDCARD_BIND_HOSTS = frozenset({"", "0.0.0.0", "::"})
+
+
+def _hostname_of(host_header: str) -> str:
+    """Lower-cased hostname from a `Host` header value (port and IPv6 brackets removed)."""
+    value = (host_header or "").strip().lower()
+    if value.startswith("["):
+        return value[1:].split("]", 1)[0]
+    return value.rsplit(":", 1)[0] if value.count(":") == 1 else value
+
+
+def _allowed_hostnames(bind_host: str) -> frozenset[str] | None:
+    """Hostnames a request may address the server by; None when bound to every interface (any name is valid)."""
+    bind = (bind_host or "").strip().lower().strip("[]")
+    if bind in _WILDCARD_BIND_HOSTS:
+        return None
+    names = set(_LOOPBACK_HOSTNAMES) | {bind}
+    if bind not in _LOOPBACK_HOSTNAMES:
+        machine = socket.gethostname().lower()
+        names |= {machine, f"{machine}.local"}
+    return frozenset(names)
+
+
+def _make_handler(state: _StudioState, bind_host: str = "127.0.0.1") -> type[BaseHTTPRequestHandler]:
+    allowed_hosts = _allowed_hostnames(bind_host)
+
     class StudioHandler(BaseHTTPRequestHandler):
         def log_message(self, fmt: str, *args: Any) -> None:
             return
+
+        def _reject_reason(self, path: str) -> str | None:
+            """Why this request must be refused, or None if it is the local UI (or a local script) calling.
+
+            The server only serves its own page, so it sends no CORS headers and refuses requests that another
+            web site could make the user's browser send: a `Host` it does not answer to (DNS rebinding), and
+            API calls whose `Origin` / `Sec-Fetch-Site` show they come from a different site.
+            """
+            host_header = str(self.headers.get("Host", ""))
+            if allowed_hosts is not None and _hostname_of(host_header) not in allowed_hosts:
+                return f"Host {host_header!r} is not served here"
+            if not path.startswith("/api/"):
+                return None
+            origin = self.headers.get("Origin")
+            if origin is not None:
+                o = urlparse(origin.strip())
+                if o.scheme not in ("http", "https") or o.netloc.lower() != host_header.strip().lower():
+                    return "cross-origin requests are not allowed"
+            fetch_site = self.headers.get("Sec-Fetch-Site")
+            if fetch_site is not None and fetch_site.strip().lower() not in ("same-origin", "none"):
+                return "cross-site requests are not allowed"
+            return None
 
         def _send_json(self, obj: Any, status: int = 200) -> None:
             raw = json.dumps(obj).encode("utf-8")
@@ -1298,7 +1347,6 @@ def _make_handler(state: _StudioState) -> type[BaseHTTPRequestHandler]:
                 self.send_header("Content-Type", "application/json; charset=utf-8")
                 self.send_header("Content-Length", str(len(raw)))
                 self.send_header("Cache-Control", "no-store")
-                self.send_header("Access-Control-Allow-Origin", "*")
                 self.end_headers()
                 self.wfile.write(raw)
             except (BrokenPipeError, ConnectionResetError):
@@ -1310,7 +1358,6 @@ def _make_handler(state: _StudioState) -> type[BaseHTTPRequestHandler]:
                 self.send_header("Content-Type", content_type)
                 self.send_header("Content-Length", str(len(raw)))
                 self.send_header("Cache-Control", "no-store")
-                self.send_header("Access-Control-Allow-Origin", "*")
                 if filename:
                     self.send_header("Content-Disposition", f'attachment; filename="{filename}"')
                 self.end_headers()
@@ -1334,14 +1381,25 @@ def _make_handler(state: _StudioState) -> type[BaseHTTPRequestHandler]:
                 return
 
         def do_OPTIONS(self) -> None:
+            # No CORS headers: a cross-origin preflight gets no permission, so the browser blocks the request
             self.send_response(HTTPStatus.NO_CONTENT)
-            self.send_header("Access-Control-Allow-Origin", "*")
-            self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
-            self.send_header("Access-Control-Allow-Headers", "Content-Type")
+            self.send_header("Allow", "GET, POST, OPTIONS")
+            self.send_header("Content-Length", "0")
             self.end_headers()
 
         def do_GET(self) -> None:
             parsed = urlparse(self.path)
+            reason = self._reject_reason(parsed.path)
+            if reason is not None:
+                self._send_json({"error": reason}, status=403)
+                return
+            try:
+                self._handle_get(parsed)
+            except (ValueError, KeyError) as exc:
+                # Malformed query values (e.g. lat=abc) get an answer instead of a dropped connection
+                self._send_json({"error": f"Bad request: {exc}"}, status=400)
+
+        def _handle_get(self, parsed: Any) -> None:
             if parsed.path == "/api/health":
                 self._send_json({"status": "ok", "mode": "live"})
                 return
@@ -1412,8 +1470,17 @@ def _make_handler(state: _StudioState) -> type[BaseHTTPRequestHandler]:
 
         def do_POST(self) -> None:
             parsed = urlparse(self.path)
+            reason = self._reject_reason(parsed.path)
+            if reason is not None:
+                self._send_json({"error": reason}, status=403)
+                return
             try:
                 length = int(self.headers.get("Content-Length", "0"))
+                ctype = str(self.headers.get("Content-Type", "")).split(";", 1)[0].strip().lower()
+                if length > 0 and ctype != "application/json":
+                    # A JSON content type forces a CORS preflight from other sites, which this server never grants
+                    self._send_json({"error": "Content-Type must be application/json"}, status=415)
+                    return
                 body = json.loads(self.rfile.read(length).decode("utf-8")) if length > 0 else {}
                 if parsed.path == "/api/jobs":
                     kind = str(body.get("kind", "trip"))
@@ -1450,7 +1517,7 @@ def serve_ui(
 ) -> None:
     """Start the local DriveCycle Studio HTTP server."""
     state = _StudioState(cache_dir=cache_dir)
-    server = ThreadingHTTPServer((host, port), _make_handler(state))
+    server = ThreadingHTTPServer((host, port), _make_handler(state, bind_host=host))
     url = f"http://{host}:{port}"
     print(f"DriveCycle Studio running at {url} (serving {state.docs_dir})")
     print("Press Ctrl+C to stop.")

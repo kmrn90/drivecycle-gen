@@ -1603,6 +1603,11 @@ function fmtTimeVal(sec, totalSec) {
 }
 
 function setStatus(msg) { $('statusMsg').textContent = msg; }
+// Escape text that is placed into HTML markup. Place, road, station and driver names come from map and
+// geocoding services (or from a manifest), so they are data, never markup.
+function escHtml(v) {
+  return String(v ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+}
 
 function findAnchorById(aid, regHint = null) {
   if (!appConfig || !aid) return null;
@@ -1954,7 +1959,7 @@ function attachAutocomplete(inputEl, listEl, onSelect) {
       for (const it of items) {
         const div = document.createElement('div');
         div.className = 'ac-item';
-        div.innerHTML = `<span class="ac-main">${it.short_name || it.label}</span><span class="ac-sub">${it.label} · (${Number(it.lat).toFixed(4)}, ${Number(it.lon).toFixed(4)})</span>`;
+        div.innerHTML = `<span class="ac-main">${escHtml(it.short_name || it.label)}</span><span class="ac-sub">${escHtml(it.label)} · (${Number(it.lat).toFixed(4)}, ${Number(it.lon).toFixed(4)})</span>`;
         div.addEventListener('pointerdown', (ev) => {
           ev.preventDefault();
           close();
@@ -2145,7 +2150,7 @@ function activateCanvasFallback() {
 function makePinElement(label, cls) {
   const el = document.createElement('div');
   el.className = `dc-pin ${cls}`;
-  el.innerHTML = `<span>${label}</span>`;
+  el.innerHTML = `<span>${escHtml(label)}</span>`;
   return el;
 }
 
@@ -2491,7 +2496,7 @@ function ensureMapLayers() {
       if (pickingTarget === null) mapGl.getCanvas().style.cursor = 'pointer';
       if (!e.features || !e.features.length) return;
       const f = e.features[0];
-      mapPopup.setLngLat(e.lngLat).setHTML(`<div style="font-size:11.5px;"><strong>${f.properties.count} fleet trips</strong> on this corridor</div>`).addTo(mapGl);
+      mapPopup.setLngLat(e.lngLat).setHTML(`<div style="font-size:11.5px;"><strong>${Number(f.properties.count) || 0} fleet trips</strong> on this corridor</div>`).addTo(mapGl);
     });
     mapGl.on('mouseleave', 'fleet-corridors-line', () => {
       mapGl.getCanvas().style.cursor = '';
@@ -2590,7 +2595,7 @@ function buildMapGeoJSON(payload) {
   for (const st of (payload.stops || [])) {
     const col = st.stop_type === 'hotel' ? '#475569' : (st.plugged_in ? '#2563eb' : (st.refueled ? '#334155' : '#64748b'));
     const kwStr = st.plugged_in && st.charger_kw > 0 ? ` · ${Math.round(st.charger_kw)} kW` : '';
-    const html = `<strong>${st.name}</strong><br/>${st.stop_type.replace(/_/g, ' ')}${kwStr}<br/>@ ${fmtDist(st.dist_km)} · Dwell ${st.duration_min.toFixed(0)} min`;
+    const html = `<strong>${escHtml(st.name)}</strong><br/>${escHtml(String(st.stop_type || '').replace(/_/g, ' '))}${kwStr}<br/>@ ${fmtDist(st.dist_km)} · Dwell ${st.duration_min.toFixed(0)} min`;
     stopFeatures.push({
       type: 'Feature',
       properties: { kind: 'stop', color: col, html },
@@ -2707,7 +2712,7 @@ function updateFleetMapOverlay(fitRing = false) {
         const vis = Number(p.visits || 0);
         const r = scaleByVisits && vis > 0 ? baseR + 4.2 * Math.sqrt(vis / maxVis) : baseR;
         const subStr = p.driver_id
-          ? `<br/><span style="opacity:0.75">${p.driver_id}</span>`
+          ? `<br/><span style="opacity:0.75">${escHtml(p.driver_id)}</span>`
           : (vis > 0 ? `<br/><span style="opacity:0.75">${vis} fleet visits</span>` : '');
         const chgNote = (tag === 'Office / Workplace' && p.has_charger)
           ? '<br/><span style="color:#2563eb;font-weight:600;">L2 Workplace Chargers</span>'
@@ -2717,7 +2722,7 @@ function updateFleetMapOverlay(fitRing = false) {
           properties: {
             color,
             radius: Number(r.toFixed(1)),
-            html: `<div style="font-size:11.5px;line-height:1.35;"><strong>${p.name}</strong><br/><span style="color:${color};font-weight:700;">${tag}</span>${chgNote}${subStr}</div>`,
+            html: `<div style="font-size:11.5px;line-height:1.35;"><strong>${escHtml(p.name)}</strong><br/><span style="color:${color};font-weight:700;">${tag}</span>${chgNote}${subStr}</div>`,
           },
           geometry: { type: 'Point', coordinates: [p.lon, p.lat] },
         });
@@ -4724,7 +4729,7 @@ function renderKPIs(items) {
   for (const [lbl, val, sub] of items) {
     const d = document.createElement('div');
     d.className = 'kpi';
-    d.innerHTML = `<div class="k-lbl">${lbl}</div><div class="k-val">${val}</div><div class="k-sub">${sub || ''}</div>`;
+    d.innerHTML = `<div class="k-lbl">${escHtml(lbl)}</div><div class="k-val">${escHtml(val)}</div><div class="k-sub">${escHtml(sub || '')}</div>`;
     grid.appendChild(d);
   }
 }
@@ -4775,11 +4780,11 @@ function renderRoutePayload(payload, fitMap = false) {
       card.className = 'station-card';
       const tag = st.stop_type === 'hotel' ? '[Hotel]' : (st.plugged_in && st.refueled ? '[Charge+Fuel]' : (st.plugged_in ? '[Charge]' : (st.refueled ? '[Fuel]' : '[Park]')));
       const kw = st.plugged_in && st.charger_kw > 0 ? ` · ${Math.round(st.charger_kw)} kW` : '';
-      const plugs = st.plugs && st.plugs.length ? ` · ${st.plugs.join(', ')}` : '';
+      const plugs = st.plugs && st.plugs.length ? ` · ${escHtml(st.plugs.join(', '))}` : '';
       card.innerHTML = `
-        <div class="st-title"><span style="color:var(--accent);font-weight:600;margin-right:4px;">${tag}</span>${st.name}</div>
-        <div class="st-meta">${st.stop_type.replace(/_/g, ' ')}${kw}${plugs}</div>
-        <div class="st-meta">@ ${fmtDist(st.dist_km)} · Dwell ${st.duration_min.toFixed(0)} min · Source: ${st.source}${st.detour_km ? ` (${fmtDist(st.detour_km)} off-corridor)` : ''}</div>
+        <div class="st-title"><span style="color:var(--accent);font-weight:600;margin-right:4px;">${tag}</span>${escHtml(st.name)}</div>
+        <div class="st-meta">${escHtml(String(st.stop_type || '').replace(/_/g, ' '))}${kw}${plugs}</div>
+        <div class="st-meta">@ ${fmtDist(st.dist_km)} · Dwell ${st.duration_min.toFixed(0)} min · Source: ${escHtml(st.source)}${st.detour_km ? ` (${fmtDist(st.detour_km)} off-corridor)` : ''}</div>
       `;
       card.addEventListener('click', () => {
         if (mapGl && mapGlReady && !mapUseFallback) {
@@ -4895,17 +4900,17 @@ function renderFleetTable() {
     const plug = String(d.plug_in_cadence || '-').replace(/_/g, ' ');
     const loadTxt = d.grade_load_factor && d.grade_load_factor > 1.05 ? `${Number(d.grade_load_factor).toFixed(1)}x` : '1.0x';
     const selCls = d.driver_id === selectedFleetDriverId ? ' selected' : '';
-    html += `<tr class="drv-row${selCls}" data-drv-id="${d.driver_id}">
-      <td><strong>${d.driver_id}</strong></td>
-      <td>${routine}</td>
-      <td title="${(d.home_name || '')} → ${(d.work_name || '')}">${hw}</td>
-      <td>${d.driving_tier} (${d.aggressiveness_z >= 0 ? '+' : ''}${d.aggressiveness_z.toFixed(2)})</td>
-      <td>${plug}</td>
+    html += `<tr class="drv-row${selCls}" data-drv-id="${escHtml(d.driver_id)}">
+      <td><strong>${escHtml(d.driver_id)}</strong></td>
+      <td>${escHtml(routine)}</td>
+      <td title="${escHtml(d.home_name || '')} → ${escHtml(d.work_name || '')}">${escHtml(hw)}</td>
+      <td>${escHtml(d.driving_tier)} (${d.aggressiveness_z >= 0 ? '+' : ''}${Number(d.aggressiveness_z).toFixed(2)})</td>
+      <td>${escHtml(plug)}</td>
       <td>${loadTxt}</td>
-      <td>${d.trips}</td>
+      <td>${Number(d.trips) || 0}</td>
       <td>${fmtDist(d.distance_km)}</td>
       <td>${convSpdKph(d.mean_speed_kph).toFixed(1)} / ${convSpdKph(d.max_speed_kph).toFixed(1)}</td>
-      <td>${d.charge_stops}c / ${d.refuel_stops}f</td>
+      <td>${Number(d.charge_stops) || 0}c / ${Number(d.refuel_stops) || 0}f</td>
     </tr>`;
   }
   html += '</tbody></table>';
@@ -5542,7 +5547,7 @@ function renderCompareStrip() {
   strip.classList.remove('hidden');
   const base = pinnedBaseline.payload;
   if (pinnedBaseline.sourceRef === currentPayload) {
-    strip.innerHTML = `<span class="cmp-tag"><i class="cmp-dash"></i>Base: ${pinnedBaseline.label}</span>` +
+    strip.innerHTML = `<span class="cmp-tag"><i class="cmp-dash"></i>Base: ${escHtml(pinnedBaseline.label)}</span>` +
       `<span class="cmp-chip">Change any parameter or preset and click <strong>Run Simulation</strong> to overlay and compare.</span>`;
     return;
   }
@@ -5560,7 +5565,7 @@ function renderCompareStrip() {
     return `<span class="cmp-delta ${cls}">${sign}${Math.abs(v).toFixed(dec)} ${unit}</span>`;
   };
   const chips = [
-    `<span class="cmp-tag"><i class="cmp-dash"></i>Base: ${pinnedBaseline.label}</span>`,
+    `<span class="cmp-tag"><i class="cmp-dash"></i>Base: ${escHtml(pinnedBaseline.label)}</span>`,
     `<span class="cmp-chip">Drive Time: <strong>${Number(sA.drive_min || 0).toFixed(1)} min</strong> (${fmtDelta(dMin, 1, 'min', true)})</span>`,
     `<span class="cmp-chip">Avg Speed: <strong>${fmtSpd(Number(sA.mean_speed_kph || 0))}</strong> (${fmtDelta(dSpd, 1, speedUnit(), false)})</span>`,
     `<span class="cmp-chip">Peak: <strong>${fmtSpd(Number(sA.max_speed_kph || 0))}</strong> (${fmtDelta(dPkSpd, 1, speedUnit(), false)})</span>`,

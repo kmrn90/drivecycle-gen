@@ -3896,3 +3896,110 @@ def test_regression_elevation_cache_is_not_poisoned_by_a_transient_failure(tmp_p
     time.sleep(0.08)
     assert float(prov3.get_elevations(denver, reference_elevation_m=1609.0).max()) == 1638.0
     assert calls3 == ["ned10m", "ned10m"]
+
+
+def test_regression_ui_server_refuses_other_sites_and_bad_requests(tmp_path: Path) -> None:
+    """The local UI server answers its own page and local scripts, not requests another web site can forge."""
+    import http.client
+    import json
+    import threading
+    from http.server import ThreadingHTTPServer
+
+    from drivecycle_gen.web import _allowed_hostnames, _make_handler, _StudioState
+
+    state = _StudioState(cache_dir=str(tmp_path / "cache"))
+    started: list[str] = []
+    state.start_job = lambda kind, params, cancel_previous=True: (started.append(kind) or {"id": "job1"})  # type: ignore[method-assign]
+    state.cancel_job = lambda job_id: {"id": job_id, "status": "cancelled"}  # type: ignore[method-assign]
+    state.get_job = lambda job_id: {"id": job_id, "result": {"private": 1}}  # type: ignore[method-assign]
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _make_handler(state, bind_host="127.0.0.1"))
+    port = server.server_address[1]
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+
+    def req(method, path, headers=None, body=None, host=None):
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+        data = body.encode() if isinstance(body, str) else body
+        conn.putrequest(method, path, skip_host=True)
+        conn.putheader("Host", host or f"127.0.0.1:{port}")
+        if data is not None:
+            conn.putheader("Content-Length", str(len(data)))
+        for k, v in (headers or {}).items():
+            conn.putheader(k, v)
+        conn.endheaders(data)
+        resp = conn.getresponse()
+        resp.read()
+        conn.close()
+        return resp.status, resp.getheader("Access-Control-Allow-Origin")
+
+    try:
+        same = f"http://127.0.0.1:{port}"
+        evil = "https://evil.example"
+        job = json.dumps({"kind": "fleet", "params": {}})
+        as_json = {"Content-Type": "application/json"}
+
+        # The UI itself (same origin) and a local script (no Origin header) are served, with no CORS grant
+        assert req("POST", "/api/jobs", {**as_json, "Origin": same, "Sec-Fetch-Site": "same-origin"}, job) == (202, None)
+        assert req("POST", "/api/jobs", as_json, job) == (202, None)
+        assert req("POST", "/api/jobs/job1/cancel", {"Origin": same}) == (200, None)
+        assert req("GET", "/api/jobs/job1", {"Sec-Fetch-Site": "same-origin"}) == (200, None)
+        assert req("GET", "/api/health", host=f"localhost:{port}") == (200, None)
+        assert len(started) == 2
+
+        # Another site cannot start, cancel or read jobs; a "simple" text/plain POST is refused outright
+        assert req("POST", "/api/jobs", {"Content-Type": "text/plain", "Origin": evil}, job)[0] == 403
+        assert req("POST", "/api/jobs", {**as_json, "Origin": evil}, job)[0] == 403
+        assert req("POST", "/api/jobs", {**as_json, "Origin": "null"}, job)[0] == 403
+        assert req("POST", "/api/jobs", {"Content-Type": "text/plain"}, job)[0] == 415
+        assert req("POST", "/api/jobs/job1/cancel", {"Origin": evil})[0] == 403
+        assert req("GET", "/api/jobs/job1", {"Sec-Fetch-Site": "cross-site"})[0] == 403
+        assert req("GET", "/api/jobs/job1", host=f"evil.example:{port}")[0] == 403  # DNS rebinding
+        assert req("OPTIONS", "/api/jobs", {"Origin": evil, "Access-Control-Request-Method": "POST"}) == (204, None)
+        assert len(started) == 2
+
+        # Opening the page from a link on another site still works; malformed queries get an answer (W4)
+        assert req("GET", "/", {"Sec-Fetch-Site": "cross-site", "Sec-Fetch-Mode": "navigate"})[0] == 200
+        assert req("GET", "/api/geocode?q=x&limit=abc")[0] == 400
+        assert req("GET", "/api/reverse?lat=abc")[0] == 400
+    finally:
+        server.shutdown()
+        server.server_close()
+
+    # Bound to every interface, any host name is valid; bound to one address, only that and loopback names
+    assert _allowed_hostnames("0.0.0.0") is None
+    assert {"127.0.0.1", "localhost", "::1", "192.168.1.20"} <= _allowed_hostnames("192.168.1.20")
+
+
+def test_regression_names_are_escaped_in_ui_and_map_viewer(tmp_path: Path) -> None:
+    """Road and place names from map services are data: they cannot inject markup or close a script block."""
+    evil = '</script><script>window.__pwned=1</script><img src=x onerror="window.__pwned=2">'
+    G = _build_synthetic_detroit_graph()
+    for _, _, data in G.edges(data=True):
+        data["name"] = evil
+    provider = OSMnxRouteProvider(graph=G)
+    sched = generate_schedule(METRO_DETROIT_NORTH, provider, persona="nightly_commuter", days=1, dt_s=0.5, seed=7)
+    out_dir = tmp_path / "evil_names"
+    export_schedule(sched, out_dir, formats=("npz",))
+    html_text = write_map_viewer(out_dir, out_dir / "map_view.html", cache_dir=tmp_path / "cache", provider=provider).read_text()
+    assert "window.__pwned" in html_text  # the name is still in the data ...
+    assert "<script>window.__pwned" not in html_text and "</script><script>" not in html_text  # ... but inert
+    assert '<img src=x onerror="window.__pwned' not in html_text
+    assert html_text.count("</script>") == 1
+    assert "escHtml(seg.road_name || seg.highway_type)" in html_text
+
+    # The web UI escapes every name it places into markup
+    ui = (Path(__file__).resolve().parents[1] / "docs" / "index.html").read_text()
+    assert "function escHtml(" in ui
+    for raw in (
+        "${it.short_name || it.label}</span>",
+        "${it.label} ·",
+        "<span>${label}</span>",
+        "<strong>${st.name}</strong>",
+        "<strong>${p.name}</strong>",
+        "</span>${st.name}</div>",
+        "Source: ${st.source}",
+        '<div class="k-val">${val}</div>',
+        "<td><strong>${d.driver_id}</strong></td>",
+        'data-drv-id="${d.driver_id}"',
+        "Base: ${pinnedBaseline.label}</span>",
+    ):
+        assert raw not in ui, raw
