@@ -3327,3 +3327,200 @@ def test_regression_trip_time_budget_is_independent_of_time_step() -> None:
     assert cyc.validate() == []
     assert abs(cyc.distance_m - 420_000.0) < 50.0
     assert cyc.duration_s > 30_000.0  # longer than the old 300,000-step x 0.1 s cap
+
+
+def _straight_corridor_provider(tmp_path: Path, n_edges: int, edge_km: float = 55.0) -> OSMnxRouteProvider:
+    """Two-way straight motorway with a node every `edge_km`, for long road-trip planning tests."""
+    G = nx.MultiDiGraph()
+    for i in range(n_edges + 1):
+        G.add_node(i, y=41.5, x=-83.0 - i * 0.66 * (edge_km / 55.0), highway="")
+    for i in range(n_edges):
+        for a, b in ((i, i + 1), (i + 1, i)):
+            G.add_edge(a, b, length=edge_km * 1000.0, highway="motorway", maxspeed="70 mph", name="I-80")
+    return OSMnxRouteProvider(graph=G, cache_dir=tmp_path / "cache")
+
+
+def _corridor_pt(i: int, name: str, edge_km: float = 55.0) -> GeoPoint:
+    return GeoPoint(id=name, name=name, lat=41.5, lon=-83.0 - i * 0.66 * (edge_km / 55.0))
+
+
+def _road_trip_events(generated):
+    trips = [e for e in generated.manifest.events if isinstance(e, TripEventRecord)]
+    soaks = [e for e in generated.manifest.events if isinstance(e, SoakEventRecord)]
+    return trips, soaks
+
+
+def test_regression_fuel_stops_follow_tank_range_and_hotel_fillups(tmp_path: Path) -> None:
+    """Fuel stops are planned from fuel actually burned, so small tanks, towing, and hotel days never run dry."""
+    from drivecycle_gen.vehicle import build_vehicle_spec
+
+    start = datetime(2026, 7, 11, 8, 0)
+
+    # 1. Compact hybrid (7.6 gal): a 200-300 mile habit interval outruns the tank at highway speed
+    prov = _straight_corridor_provider(tmp_path, 15)
+    hyb = build_vehicle_spec("compact_car", "hybrid")
+    for seed in (1, 5):
+        g = generate_road_trip(
+            [_corridor_pt(0, "A"), _corridor_pt(15, "Z")], GREAT_LAKES_CORRIDOR, prov, start_time=start,
+            vehicle=hyb, use_overpass=False, dt_s=1.0, seed=seed, cache_dir=str(tmp_path / "cache"),
+        )
+        trips, soaks = _road_trip_events(g)
+        assert g.manifest.ground_truth["completed"] is True, seed
+        assert all(not t.ground_truth.get("stopped_on_empty") for t in trips)
+        assert sum(t.distance_km for t in trips) > 800.0
+        assert len([s for s in soaks if s.refueled]) >= 2
+        assert min(float(t.ground_truth["end_range_mi"]) for t in trips) > 5.0
+
+    # 2. Towing a 10,000 lb trailer roughly halves range: the truck must stop well before 200 miles
+    truck = build_vehicle_spec("light_duty_truck", "ice")
+    g_tow = generate_road_trip(
+        [_corridor_pt(0, "A"), _corridor_pt(15, "Z")], GREAT_LAKES_CORRIDOR, prov, start_time=start,
+        vehicle=truck, trailer_weight_lbs=10_000.0, use_overpass=False, dt_s=1.0, seed=0, cache_dir=str(tmp_path / "cache"),
+    )
+    trips_tow, soaks_tow = _road_trip_events(g_tow)
+    assert g_tow.manifest.ground_truth["completed"] is True
+    assert max(t.distance_km for t in trips_tow) * 0.621371 < 190.0
+    assert len([s for s in soaks_tow if s.refueled]) >= 3
+
+    # 3. Short driving days: a hotel that does not refill the tank must not be counted as a fill-up
+    prov_long = _straight_corridor_provider(tmp_path, 31)
+    ice = build_vehicle_spec("midsize_suv", "ice")
+    g_cap = generate_road_trip(
+        [_corridor_pt(0, "A"), _corridor_pt(31, "Z")], GREAT_LAKES_CORRIDOR, prov_long, start_time=start,
+        vehicle=ice, max_daily_drive_hours=5.5, use_overpass=False, dt_s=1.0, seed=1, cache_dir=str(tmp_path / "cache"),
+    )
+    trips_cap, soaks_cap = _road_trip_events(g_cap)
+    assert g_cap.manifest.ground_truth["completed"] is True
+    assert sum(t.distance_km for t in trips_cap) > 1690.0
+    assert any(s.stop_type == "hotel" for s in soaks_cap)
+
+
+def test_regression_bev_plan_credits_only_what_each_stop_delivers(tmp_path: Path, monkeypatch) -> None:
+    """Hotels without charging and slow DC stations are planned for what they add, not a flat 85%."""
+    import drivecycle_gen.scheduler as scheduler_mod
+    from drivecycle_gen.models import StationRecord
+    from drivecycle_gen.vehicle import build_vehicle_spec
+
+    start = datetime(2026, 7, 11, 8, 0)
+    bev = build_vehicle_spec("midsize_suv", "bev")
+
+    # 1. hotel_charge=False: the pack leaves the hotel as it arrived, so the plan fast-charges there first.
+    #    On this sparse graph the hotel and its charger share a node: the zero-length hop must be skipped.
+    prov = _straight_corridor_provider(tmp_path, 21)
+    g = generate_road_trip(
+        [_corridor_pt(0, "A"), _corridor_pt(21, "Z")], GREAT_LAKES_CORRIDOR, prov, start_time=start,
+        vehicle=bev, max_daily_drive_hours=5.0, hotel_charge=False, use_overpass=False, dt_s=1.0, seed=2,
+        cache_dir=str(tmp_path / "cache"),
+    )
+    trips, soaks = _road_trip_events(g)
+    assert g.manifest.ground_truth["completed"] is True
+    assert sum(t.distance_km for t in trips) > 1140.0
+    hotels = [s for s in soaks if s.stop_type == "hotel"]
+    assert hotels and all(not h.plugged_in for h in hotels)
+    assert all(h.ground_truth["energy_pct_end"] == h.ground_truth["energy_pct_start"] for h in hotels)
+    events = g.manifest.events
+    hotel_then_charge = [
+        (a, b) for a, b in zip(events[:-1], events[1:])
+        if isinstance(a, SoakEventRecord) and isinstance(b, SoakEventRecord) and a.stop_type == "hotel" and b.stop_type == "charge"
+    ]
+    assert hotel_then_charge, "a low pack at a non-charging hotel should be fast-charged before departure"
+
+    # 2. 50 kW stations add ~39% in the 60-minute dwell cap; the plan must stop again sooner instead of assuming 85%
+    real_finder = scheduler_mod.StationFinder
+
+    class _SlowFinder(real_finder):  # type: ignore[misc, valid-type]
+        def find_nearest(self, lat, lon, kind="any", max_radius_km=12.0):
+            return StationRecord(
+                id=f"slow_{lat:.3f}_{lon:.3f}", name="Slow DC", lat=lat, lon=lon,
+                station_type="ev_dc_fast", power_kw=50.0, source="curated",
+            )
+
+    monkeypatch.setattr(scheduler_mod, "StationFinder", _SlowFinder)
+    prov15 = _straight_corridor_provider(tmp_path, 15)
+    g_slow = generate_road_trip(
+        [_corridor_pt(0, "A"), _corridor_pt(15, "Z")], GREAT_LAKES_CORRIDOR, prov15, start_time=start,
+        vehicle=bev, use_overpass=False, dt_s=1.0, seed=0, cache_dir=str(tmp_path / "cache"),
+    )
+    trips_slow, soaks_slow = _road_trip_events(g_slow)
+    assert g_slow.manifest.ground_truth["completed"] is True
+    charges = [s for s in soaks_slow if s.stop_type == "charge"]
+    assert len(charges) >= 4
+    assert all(s.charger_kw == 50.0 and s.duration_s <= 3600.0 for s in charges)
+    assert any(float(s.ground_truth["energy_pct_end"]) < 80.0 for s in charges)
+    monkeypatch.setattr(scheduler_mod, "StationFinder", real_finder)
+
+
+def test_regression_via_points_are_ordered_by_route_distance(tmp_path: Path) -> None:
+    """A pass-through via on an out-and-back trip lands in the sub-leg where the route actually passes it."""
+    from drivecycle_gen.models import WaypointStop
+    from drivecycle_gen.vehicle import build_vehicle_spec
+
+    prov = _straight_corridor_provider(tmp_path, 8)
+    turn = _corridor_pt(8, "Turn")
+    g = generate_road_trip(
+        [_corridor_pt(0, "A"), WaypointStop(point=turn, dwell_min=0.0, mode="pass_through"), _corridor_pt(0, "A2")],
+        GREAT_LAKES_CORRIDOR, prov, start_time=datetime(2026, 7, 11, 8, 0),
+        vehicle=build_vehicle_spec("midsize_suv", "bev"), use_overpass=False, dt_s=1.0, seed=0,
+        cache_dir=str(tmp_path / "cache"),
+    )
+    trips, soaks = _road_trip_events(g)
+    assert g.manifest.ground_truth["completed"] is True
+    assert abs(sum(t.distance_km for t in trips) - 880.0) < 10.0  # 2 x 440 km, not a detour past the turn twice
+    legs_with_via = [i for i, t in enumerate(trips) if "Turn" in t.ground_truth["via_ids"]]
+    assert len(legs_with_via) == 1 and legs_with_via[0] > 0
+    assert len([s for s in soaks if s.stop_type == "charge"]) >= 2
+
+    # Unit check of the along-route ordering on the out-and-back trace
+    from drivecycle_gen.scheduler import _ordered_along_route_m, _route_trace
+
+    route = prov.route_through([_corridor_pt(0, "A"), turn, _corridor_pt(0, "A2")], GREAT_LAKES_CORRIDOR)
+    tr_lat, tr_lon, tr_cum = _route_trace(route)
+    out_pt, back_pt = _corridor_pt(3, "out"), _corridor_pt(3, "back")
+    d_out, d_turn, d_back = _ordered_along_route_m(tr_lat, tr_lon, tr_cum, [out_pt, turn, back_pt])
+    assert abs(d_out - 165_000.0) < 1.0
+    assert abs(d_turn - 440_000.0) < 1.0
+    assert abs(d_back - 715_000.0) < 1.0
+
+
+def test_regression_planned_stops_stay_on_the_corridor(tmp_path: Path, monkeypatch) -> None:
+    """A station that is close in a straight line but a long drive away (opposite carriageway) is not used."""
+    import drivecycle_gen.scheduler as scheduler_mod
+    from drivecycle_gen.models import StationRecord
+    from drivecycle_gen.vehicle import build_vehicle_spec
+
+    # Dual carriageway: westbound nodes 0..75 and separate eastbound nodes 100..175, joined only at both ends
+    n_edges, edge_km = 75, 11.0
+    G = nx.MultiDiGraph()
+    for i in range(n_edges + 1):
+        G.add_node(i, y=41.5, x=-83.0 - i * 0.132, highway="")
+        G.add_node(100 + i, y=41.501, x=-83.0 - i * 0.132, highway="")
+    for i in range(n_edges):
+        G.add_edge(i, i + 1, length=edge_km * 1000.0, highway="motorway", maxspeed="70 mph", name="I-80 W")
+        G.add_edge(100 + i + 1, 100 + i, length=edge_km * 1000.0, highway="motorway", maxspeed="70 mph", name="I-80 E")
+    for a, b in ((0, 100), (n_edges, 100 + n_edges)):
+        G.add_edge(a, b, length=300.0, highway="motorway_link", maxspeed="35 mph", name="ramp")
+        G.add_edge(b, a, length=300.0, highway="motorway_link", maxspeed="35 mph", name="ramp")
+    prov = OSMnxRouteProvider(graph=G, cache_dir=tmp_path / "cache")
+
+    real_finder = scheduler_mod.StationFinder
+
+    class _WrongSideFinder(real_finder):  # type: ignore[misc, valid-type]
+        def find_nearest(self, lat, lon, kind="any", max_radius_km=12.0):
+            # ~130 m north of the route: nearest graph node is on the opposite (eastbound) carriageway
+            return StationRecord(
+                id=f"wrong_side_{lon:.3f}", name="Wrong-Side Plaza", lat=41.5012, lon=lon,
+                station_type="ev_dc_fast", power_kw=150.0, source="curated",
+            )
+
+    monkeypatch.setattr(scheduler_mod, "StationFinder", _WrongSideFinder)
+    g = generate_road_trip(
+        [GeoPoint(id="A", name="A", lat=41.5, lon=-83.0), GeoPoint(id="Z", name="Z", lat=41.5, lon=-83.0 - n_edges * 0.132)],
+        GREAT_LAKES_CORRIDOR, prov, start_time=datetime(2026, 7, 11, 8, 0),
+        vehicle=build_vehicle_spec("midsize_suv", "bev"), use_overpass=False, dt_s=1.0, seed=0,
+        cache_dir=str(tmp_path / "cache"),
+    )
+    trips, soaks = _road_trip_events(g)
+    assert g.manifest.ground_truth["completed"] is True
+    assert abs(sum(t.distance_km for t in trips) - n_edges * edge_km) < 15.0  # no detour to the far interchange
+    assert len([s for s in soaks if s.stop_type == "charge"]) >= 2
+    assert g.manifest.ground_truth["snapped_stations"] == []
