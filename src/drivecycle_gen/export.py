@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import csv
+import io
 import json
+import zipfile
 from pathlib import Path
 from typing import Literal
 
@@ -10,7 +13,7 @@ import numpy as np
 from scipy.io import savemat
 
 from drivecycle_gen.models import DriveCycle, SoakEventRecord, TripEventRecord
-from drivecycle_gen.scheduler import GeneratedSchedule
+from drivecycle_gen.scheduler import GeneratedFleet, GeneratedSchedule
 
 
 def export_cycle_npz(
@@ -182,6 +185,7 @@ def stitch_continuous_cycle(
     ref_parts: list[np.ndarray] = []
     wp_parts: list[np.ndarray] = []
     aux_parts: list[np.ndarray] = []
+    hw_parts: list[np.ndarray] = []
     rng_parts: list[np.ndarray] = []
     en_parts: list[np.ndarray] = []
 
@@ -214,6 +218,7 @@ def stitch_continuous_cycle(
         ref_b: np.ndarray,
         wp_b: np.ndarray,
         aux_b: np.ndarray,
+        hw_b: np.ndarray,
         rng_b: np.ndarray,
         en_b: np.ndarray,
     ) -> None:
@@ -234,6 +239,7 @@ def stitch_continuous_cycle(
         ref_parts.append(ref_b[mask])
         wp_parts.append(wp_b[mask])
         aux_parts.append(aux_b[mask])
+        hw_parts.append(hw_b[mask])
         rng_parts.append(rng_b[mask])
         en_parts.append(en_b[mask])
         last_t = float(t_b[mask][-1])
@@ -250,9 +256,10 @@ def stitch_continuous_cycle(
             ref_b = cyc.refueling if cyc.refueling is not None else np.zeros(n, dtype=float)
             wp_b = cyc.wheel_power_kw if cyc.wheel_power_kw is not None else np.zeros(n, dtype=float)
             aux_b = cyc.aux_power_kw if cyc.aux_power_kw is not None else np.zeros(n, dtype=float)
+            hw_b = cyc.headwind_mps if cyc.headwind_mps is not None else np.zeros(n, dtype=float)
             rng_b = cyc.est_range_mi if cyc.est_range_mi is not None else np.full(n, last_range, dtype=float)
             en_b = cyc.energy_pct if cyc.energy_pct is not None else np.full(n, last_energy_pct, dtype=float)
-            _append_block(t_b, cyc.vel_mps, cyc.accel_mps2, cyc.grade_pct, e_b, cyc.ambient_temp_c, plug_b, chg_b, ref_b, wp_b, aux_b, rng_b, en_b)
+            _append_block(t_b, cyc.vel_mps, cyc.accel_mps2, cyc.grade_pct, e_b, cyc.ambient_temp_c, plug_b, chg_b, ref_b, wp_b, aux_b, hw_b, rng_b, en_b)
             if n > 0:
                 last_elev = float(e_b[-1])
                 last_range = float(rng_b[-1])
@@ -303,7 +310,7 @@ def stitch_continuous_cycle(
             rng_b = start_rng + ramp * (end_rng - start_rng)
 
             z = np.zeros(n, dtype=float)
-            _append_block(t_b, z, z, z, e_b, amb_b, plug_b, chg_b, ref_b, z, z, rng_b, en_b)
+            _append_block(t_b, z, z, z, e_b, amb_b, plug_b, chg_b, ref_b, z, z, z, rng_b, en_b)
             last_elev = soak_elev
             last_energy_pct = end_en
             last_range = end_rng
@@ -325,6 +332,7 @@ def stitch_continuous_cycle(
         refueling=np.concatenate(ref_parts),
         wheel_power_kw=np.concatenate(wp_parts),
         aux_power_kw=np.concatenate(aux_parts),
+        headwind_mps=np.concatenate(hw_parts),
         est_range_mi=np.concatenate(rng_parts),
         energy_pct=np.concatenate(en_parts),
         metadata={
@@ -381,3 +389,227 @@ def export_schedule(
     manifest_path = root / "schedule.json"
     manifest_path.write_text(generated.manifest.model_dump_json(indent=2))
     return manifest_path
+
+
+def export_cycle_csv_bytes(cycle: DriveCycle) -> bytes:
+    """Serialize a DriveCycle to UTF-8 CSV bytes."""
+    n = len(cycle.time_s)
+    elev = cycle.elevation_m if cycle.elevation_m is not None else np.zeros(n, dtype=np.float64)
+    hw = cycle.headwind_mps if cycle.headwind_mps is not None else np.zeros(n, dtype=np.float64)
+    wp = cycle.wheel_power_kw if cycle.wheel_power_kw is not None else np.zeros(n, dtype=np.float64)
+    aux = cycle.aux_power_kw if cycle.aux_power_kw is not None else np.zeros(n, dtype=np.float64)
+    plug = cycle.plugged_in if cycle.plugged_in is not None else np.zeros(n, dtype=np.float64)
+    chg = cycle.charger_kw if cycle.charger_kw is not None else np.zeros(n, dtype=np.float64)
+    ref = cycle.refueling if cycle.refueling is not None else np.zeros(n, dtype=np.float64)
+    rng = cycle.est_range_mi if cycle.est_range_mi is not None else np.zeros(n, dtype=np.float64)
+    en = cycle.energy_pct if cycle.energy_pct is not None else np.zeros(n, dtype=np.float64)
+
+    sio = io.StringIO()
+    sio.write(
+        "time_s,vel_mps,accel_mps2,grade_pct,elevation_m,ambient_temp_c,"
+        "headwind_mps,wheel_power_kw,aux_power_kw,plugged_in,charger_kw,"
+        "refueling,est_range_mi,energy_pct\n"
+    )
+    rows = [
+        f"{cycle.time_s[i]:.2f},{cycle.vel_mps[i]:.4f},{cycle.accel_mps2[i]:.4f},"
+        f"{cycle.grade_pct[i]:.3f},{elev[i]:.2f},{cycle.ambient_temp_c[i]:.2f},"
+        f"{hw[i]:.3f},{wp[i]:.3f},{aux[i]:.3f},{int(round(plug[i]))},{chg[i]:.2f},"
+        f"{int(round(ref[i]))},{rng[i]:.2f},{en[i]:.2f}\n"
+        for i in range(n)
+    ]
+    sio.writelines(rows)
+    return sio.getvalue().encode("utf-8")
+
+
+def export_cycle_npz_bytes(
+    cycle: DriveCycle,
+    grade_unit: Literal["percent", "fraction"] = "percent",
+) -> bytes:
+    """Serialize a DriveCycle to compressed NumPy .npz bytes in memory."""
+    grade = cycle.grade_pct if grade_unit == "percent" else (cycle.grade_pct / 100.0)
+    n = len(cycle.time_s)
+    payload: dict[str, np.ndarray] = {
+        "time": cycle.time_s.astype(np.float64),
+        "vel": cycle.vel_mps.astype(np.float64),
+        "accel": cycle.accel_mps2.astype(np.float64),
+        "grade": grade.astype(np.float64),
+        "elevation": (
+            cycle.elevation_m.astype(np.float64)
+            if cycle.elevation_m is not None
+            else np.zeros(n, dtype=np.float64)
+        ),
+        "ambient_temp": cycle.ambient_temp_c.astype(np.float64),
+        "plugged_in": (
+            cycle.plugged_in.astype(np.float64)
+            if cycle.plugged_in is not None
+            else np.zeros(n, dtype=np.float64)
+        ),
+        "charger_kw": (
+            cycle.charger_kw.astype(np.float64)
+            if cycle.charger_kw is not None
+            else np.zeros(n, dtype=np.float64)
+        ),
+        "refueling": (
+            cycle.refueling.astype(np.float64)
+            if cycle.refueling is not None
+            else np.zeros(n, dtype=np.float64)
+        ),
+        "dt": np.array([cycle.dt_s], dtype=np.float64),
+    }
+    if cycle.wheel_power_kw is not None:
+        payload["wheel_power_kw"] = cycle.wheel_power_kw.astype(np.float64)
+    if cycle.aux_power_kw is not None:
+        payload["aux_power_kw"] = cycle.aux_power_kw.astype(np.float64)
+    if cycle.headwind_mps is not None:
+        payload["headwind_mps"] = cycle.headwind_mps.astype(np.float64)
+    if cycle.est_range_mi is not None:
+        payload["est_range_mi"] = cycle.est_range_mi.astype(np.float64)
+    if cycle.energy_pct is not None:
+        payload["energy_pct"] = cycle.energy_pct.astype(np.float64)
+    if cycle.lat is not None and cycle.lon is not None:
+        payload["lat"] = cycle.lat.astype(np.float64)
+        payload["lon"] = cycle.lon.astype(np.float64)
+    if cycle.speed_limit_mps is not None:
+        payload["speed_limit"] = cycle.speed_limit_mps.astype(np.float64)
+    buf = io.BytesIO()
+    np.savez_compressed(buf, **payload)
+    return buf.getvalue()
+
+
+def export_cycle_mat_bytes(
+    cycle: DriveCycle,
+    grade_unit: Literal["percent", "fraction"] = "percent",
+) -> bytes:
+    """Serialize a DriveCycle to compressed MATLAB .mat bytes in memory."""
+    grade = cycle.grade_pct if grade_unit == "percent" else (cycle.grade_pct / 100.0)
+    n = len(cycle.time_s)
+    mat_payload: dict[str, object] = {
+        "cyc_time": cycle.time_s.reshape(-1, 1).astype(np.float64),
+        "cyc_vel": cycle.vel_mps.reshape(-1, 1).astype(np.float64),
+        "cyc_accel": cycle.accel_mps2.reshape(-1, 1).astype(np.float64),
+        "cyc_grade": grade.reshape(-1, 1).astype(np.float64),
+        "cyc_elev": (
+            cycle.elevation_m.reshape(-1, 1).astype(np.float64)
+            if cycle.elevation_m is not None
+            else np.zeros((n, 1), dtype=np.float64)
+        ),
+        "cyc_amb_temp": cycle.ambient_temp_c.reshape(-1, 1).astype(np.float64),
+        "cyc_plugged_in": (
+            cycle.plugged_in.reshape(-1, 1).astype(np.float64)
+            if cycle.plugged_in is not None
+            else np.zeros((n, 1), dtype=np.float64)
+        ),
+        "cyc_charger_kw": (
+            cycle.charger_kw.reshape(-1, 1).astype(np.float64)
+            if cycle.charger_kw is not None
+            else np.zeros((n, 1), dtype=np.float64)
+        ),
+        "cyc_refueling": (
+            cycle.refueling.reshape(-1, 1).astype(np.float64)
+            if cycle.refueling is not None
+            else np.zeros((n, 1), dtype=np.float64)
+        ),
+        "cyc_dt": np.array([[cycle.dt_s]], dtype=np.float64),
+        "cyc_distance_m": np.array([[cycle.distance_m]], dtype=np.float64),
+        "cyc_duration_s": np.array([[cycle.duration_s]], dtype=np.float64),
+        "cyc_grade_unit": grade_unit,
+    }
+    if cycle.wheel_power_kw is not None:
+        mat_payload["cyc_wheel_power_kw"] = cycle.wheel_power_kw.reshape(-1, 1).astype(np.float64)
+    if cycle.aux_power_kw is not None:
+        mat_payload["cyc_aux_power_kw"] = cycle.aux_power_kw.reshape(-1, 1).astype(np.float64)
+    if cycle.headwind_mps is not None:
+        mat_payload["cyc_headwind_mps"] = cycle.headwind_mps.reshape(-1, 1).astype(np.float64)
+    if cycle.est_range_mi is not None:
+        mat_payload["cyc_est_range_mi"] = cycle.est_range_mi.reshape(-1, 1).astype(np.float64)
+    if cycle.energy_pct is not None:
+        mat_payload["cyc_energy_pct"] = cycle.energy_pct.reshape(-1, 1).astype(np.float64)
+    buf = io.BytesIO()
+    savemat(buf, mat_payload, do_compression=True)
+    return buf.getvalue()
+
+
+def export_fleet_zip_bytes(
+    fleet: GeneratedFleet,
+    formats: tuple[str, ...] = ("csv",),
+    soak_dt_s: float = 60.0,
+) -> bytes:
+    """Package a full fleet simulation into an in-memory ZIP archive.
+
+    Archive layout:
+      - `fleet_manifest.json`
+      - `drivers_summary.csv`
+      - `drivers/<driver_id>/schedule.json`
+      - `drivers/<driver_id>/full_cycle.{csv,mat,npz}` (for each requested format)
+    """
+    valid_formats = tuple(f.lower() for f in formats if f.lower() in ("csv", "mat", "npz"))
+    if not valid_formats:
+        valid_formats = ("csv",)
+
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=6) as zf:
+        zf.writestr("fleet_manifest.json", json.dumps(fleet.fleet_manifest, indent=2))
+
+        # Per-driver summary CSV
+        drv_rows = fleet.fleet_manifest.get("drivers") or []
+        csv_buf = io.StringIO()
+        fieldnames = [
+            "driver_id",
+            "archetype",
+            "driving_tier",
+            "driving_style",
+            "plug_in_cadence",
+            "grade_load_factor",
+            "home_name",
+            "work_name",
+            "trips",
+            "distance_km",
+            "distance_mi",
+            "mean_speed_kph",
+            "max_speed_kph",
+            "mean_a_rms_mps2",
+            "charge_stops",
+            "refuel_stops",
+        ]
+        writer = csv.DictWriter(csv_buf, fieldnames=fieldnames)
+        writer.writeheader()
+        for row in drv_rows:  # type: ignore[union-attr]
+            d_km = float(row.get("distance_km", 0.0))
+            writer.writerow(
+                {
+                    "driver_id": row.get("driver_id", ""),
+                    "archetype": row.get("archetype", ""),
+                    "driving_tier": row.get("driving_tier", ""),
+                    "driving_style": row.get("driving_style", ""),
+                    "plug_in_cadence": row.get("plug_in_cadence", ""),
+                    "grade_load_factor": row.get("grade_load_factor", 1.0),
+                    "home_name": row.get("home_name", ""),
+                    "work_name": row.get("work_name", ""),
+                    "trips": row.get("trips", 0),
+                    "distance_km": round(d_km, 2),
+                    "distance_mi": round(d_km * 0.621371, 2),
+                    "mean_speed_kph": row.get("mean_speed_kph", 0.0),
+                    "max_speed_kph": row.get("max_speed_kph", 0.0),
+                    "mean_a_rms_mps2": row.get("mean_a_rms_mps2", 0.0),
+                    "charge_stops": row.get("charge_stops", 0),
+                    "refuel_stops": row.get("refuel_stops", 0),
+                }
+            )
+        zf.writestr("drivers_summary.csv", csv_buf.getvalue().encode("utf-8"))
+
+        for driver_id in sorted(fleet.schedules.keys()):
+            sched = fleet.schedules[driver_id]
+            prefix = f"drivers/{driver_id}"
+            zf.writestr(f"{prefix}/schedule.json", sched.manifest.model_dump_json(indent=2))
+            if not sched.manifest.events:
+                continue
+            stitched = stitch_continuous_cycle(sched, soak_dt_s=soak_dt_s)
+            grade_unit = sched.manifest.grade_unit
+            if "csv" in valid_formats:
+                zf.writestr(f"{prefix}/full_cycle.csv", export_cycle_csv_bytes(stitched))
+            if "mat" in valid_formats:
+                zf.writestr(f"{prefix}/full_cycle.mat", export_cycle_mat_bytes(stitched, grade_unit=grade_unit))
+            if "npz" in valid_formats:
+                zf.writestr(f"{prefix}/full_cycle.npz", export_cycle_npz_bytes(stitched, grade_unit=grade_unit))
+
+    return buf.getvalue()

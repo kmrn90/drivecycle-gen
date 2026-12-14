@@ -26,6 +26,7 @@ import numpy as np
 from drivecycle_gen.city_fleet import build_city_fleet_region, expand_curated_fleet_region
 from drivecycle_gen.cli import parse_location, parse_stop_spec
 from drivecycle_gen.elevation import MetroDetroitTerrainProvider, OpenTopoDataProvider
+from drivecycle_gen.export import export_fleet_zip_bytes
 from drivecycle_gen.fleet_stats import compute_fleet_analytics
 from drivecycle_gen.geocoding import geocode_search, reverse_geocode
 from drivecycle_gen.kinematics import DRIVING_STYLES, TRAFFIC_PROFILES, get_driving_style, sample_driver_style, synthesize_drive_cycle
@@ -1127,6 +1128,24 @@ class _StudioState:
         dp["router_used"] = router_used
         return dp
 
+    def export_fleet_zip(
+        self,
+        fleet_id: str,
+        formats: tuple[str, ...] = ("csv",),
+    ) -> tuple[bytes, str] | None:
+        with self._jobs_lock:
+            entry = self._fleets.get(fleet_id)
+        if entry is None:
+            return None
+        fleet, _cmd, _router_used = entry
+        region_slug = str(fleet.fleet_manifest.get("region", "fleet")).replace(" ", "_").lower()
+        n_drv = int(fleet.fleet_manifest.get("n_drivers", len(fleet.schedules)))
+        days = int(fleet.fleet_manifest.get("days", 1))
+        fmt_tag = "_".join(f.lower() for f in formats if f.lower() in ("csv", "mat", "npz")) or "csv"
+        filename = f"fleet_{region_slug}_{n_drv}drv_{days}d_{fmt_tag}.zip"
+        raw = export_fleet_zip_bytes(fleet, formats=formats)
+        return raw, filename
+
     def _job_snapshot(self, job: _StudioJob, include_result: bool = True) -> dict[str, Any]:
         end_ts = job.finished_at if job.finished_at is not None else time.monotonic()
         snap: dict[str, Any] = {
@@ -1236,6 +1255,20 @@ def _make_handler(state: _StudioState) -> type[BaseHTTPRequestHandler]:
             except (BrokenPipeError, ConnectionResetError):
                 return
 
+        def _send_bytes(self, raw: bytes, content_type: str, filename: str | None = None) -> None:
+            try:
+                self.send_response(HTTPStatus.OK)
+                self.send_header("Content-Type", content_type)
+                self.send_header("Content-Length", str(len(raw)))
+                self.send_header("Cache-Control", "no-store")
+                self.send_header("Access-Control-Allow-Origin", "*")
+                if filename:
+                    self.send_header("Content-Disposition", f'attachment; filename="{filename}"')
+                self.end_headers()
+                self.wfile.write(raw)
+            except (BrokenPipeError, ConnectionResetError):
+                return
+
         def _send_file(self, path: Path) -> None:
             if not path.exists() or not path.is_file():
                 self.send_error(HTTPStatus.NOT_FOUND, "File not found")
@@ -1273,6 +1306,18 @@ def _make_handler(state: _StudioState) -> type[BaseHTTPRequestHandler]:
                     self._send_json({"error": f"Unknown job {job_id}"}, status=404)
                 else:
                     self._send_json(snap)
+                return
+            if parsed.path.startswith("/api/fleet/") and parsed.path.endswith("/export.zip"):
+                fid = parsed.path[len("/api/fleet/") : -len("/export.zip")].strip("/")
+                qs = parse_qs(parsed.query)
+                fmt_raw = str(qs.get("formats", ["csv"])[0])
+                fmts = tuple(f.strip().lower() for f in fmt_raw.split(",") if f.strip())
+                exported = state.export_fleet_zip(fid, formats=fmts or ("csv",))
+                if exported is None:
+                    self._send_json({"error": f"Unknown or expired fleet {fid}"}, status=404)
+                else:
+                    raw_zip, fname = exported
+                    self._send_bytes(raw_zip, "application/zip", filename=fname)
                 return
             if parsed.path.startswith("/api/fleet/") and "/driver/" in parsed.path:
                 tail = parsed.path[len("/api/fleet/") :]

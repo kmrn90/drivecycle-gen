@@ -2021,3 +2021,58 @@ def test_multicore_fleet_spawn_determinism() -> None:
             cyc4 = f4.schedules[did].cycles[tid]
             assert np.allclose(cyc1.vel_mps, cyc4.vel_mps)
             assert np.allclose(cyc1.aux_power_kw, cyc4.aux_power_kw)
+
+
+def test_fleet_zip_batch_export_csv_mat_npz() -> None:
+    """Verify export_fleet_zip_bytes packages manifest, drivers_summary.csv, and per-driver CSV/MAT/NPZ cycles."""
+    import io
+    import json
+    import zipfile
+
+    from drivecycle_gen.export import export_fleet_zip_bytes
+    from drivecycle_gen.vehicle import build_vehicle_spec
+
+    G = _build_synthetic_detroit_graph()
+    provider = OSMnxRouteProvider(graph=G)
+    veh = build_vehicle_spec(segment="midsize_suv", vehicle_type="bev")
+
+    fleet = generate_fleet(
+        METRO_DETROIT_NORTH,
+        provider,
+        n_drivers=3,
+        days=2,
+        vehicle=veh,
+        weather="detroit_winter",
+        weather_condition="dry",
+        dt_s=0.5,
+        seed=83,
+        workers=1,
+    )
+    raw_zip = export_fleet_zip_bytes(fleet, formats=("csv", "mat", "npz"), soak_dt_s=60.0)
+    assert len(raw_zip) > 2000
+
+    with zipfile.ZipFile(io.BytesIO(raw_zip), "r") as zf:
+        names = set(zf.namelist())
+        assert "fleet_manifest.json" in names
+        assert "drivers_summary.csv" in names
+
+        manifest = json.loads(zf.read("fleet_manifest.json").decode("utf-8"))
+        assert manifest["n_drivers"] == 3
+        summary_lines = zf.read("drivers_summary.csv").decode("utf-8").strip().splitlines()
+        assert len(summary_lines) == 4  # header + 3 drivers
+        assert "driver_id" in summary_lines[0] and "distance_mi" in summary_lines[0]
+
+        for did in sorted(fleet.schedules.keys()):
+            assert f"drivers/{did}/schedule.json" in names
+            assert f"drivers/{did}/full_cycle.csv" in names
+            assert f"drivers/{did}/full_cycle.mat" in names
+            assert f"drivers/{did}/full_cycle.npz" in names
+
+            csv_head = zf.read(f"drivers/{did}/full_cycle.csv").decode("utf-8").splitlines()[0]
+            assert "headwind_mps" in csv_head and "aux_power_kw" in csv_head
+
+            npz_data = np.load(io.BytesIO(zf.read(f"drivers/{did}/full_cycle.npz")))
+            assert "time" in npz_data and "headwind_mps" in npz_data and len(npz_data["time"]) > 50
+
+            mat_data = loadmat(io.BytesIO(zf.read(f"drivers/{did}/full_cycle.mat")))
+            assert "cyc_time" in mat_data and "cyc_headwind_mps" in mat_data

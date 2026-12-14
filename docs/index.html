@@ -424,6 +424,85 @@
       font-size: 11.5px;
       font-weight: 600;
     }
+    .compare-strip {
+      display: flex;
+      align-items: center;
+      flex-wrap: wrap;
+      gap: 6px 10px;
+      padding: 6px 10px;
+      border-radius: 7px;
+      border: 1px solid var(--border);
+      background: var(--card);
+      font-size: 11.5px;
+      color: var(--fg);
+    }
+    .cmp-tag {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      font-weight: 700;
+      color: #b45309;
+      background: rgba(217, 119, 6, 0.11);
+      border: 1px solid rgba(217, 119, 6, 0.28);
+      border-radius: 5px;
+      padding: 2px 7px;
+      font-size: 11px;
+    }
+    html.dark .cmp-tag {
+      color: #fbbf24;
+      background: rgba(245, 158, 11, 0.15);
+      border-color: rgba(245, 158, 11, 0.35);
+    }
+    .cmp-dash {
+      display: inline-block;
+      width: 14px;
+      border-top: 2px dashed #d97706;
+    }
+    .cmp-chip {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      font-variant-numeric: tabular-nums;
+      color: var(--muted);
+    }
+    .cmp-chip strong { color: var(--fg); font-weight: 650; }
+    .cmp-delta { font-weight: 700; }
+    .cmp-delta.up { color: #b45309; }
+    .cmp-delta.down { color: #15803d; }
+    html.dark .cmp-delta.up { color: #fbbf24; }
+    html.dark .cmp-delta.down { color: #4ade80; }
+    .fleet-export-bar {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      flex-wrap: wrap;
+    }
+    .fleet-export-bar select {
+      width: auto;
+      padding: 4px 8px;
+      font-size: 11.5px;
+      height: 27px;
+    }
+    .fleet-export-bar button.primary-mini {
+      background: var(--accent);
+      color: #fff;
+      border-color: var(--accent);
+      font-weight: 600;
+      padding: 4px 10px;
+      height: 27px;
+    }
+    .fleet-export-bar button.primary-mini:hover {
+      filter: brightness(1.06);
+    }
+    #pinCompareBtn.pinned {
+      background: rgba(217, 119, 6, 0.14);
+      border-color: #d97706;
+      color: #b45309;
+      font-weight: 700;
+    }
+    html.dark #pinCompareBtn.pinned {
+      color: #fbbf24;
+    }
     .grid2 {
       display: grid;
       grid-template-columns: 1fr 1fr;
@@ -1259,8 +1338,21 @@
       <!-- Fleet Breakdown Panel (Filterable Driver Table) -->
       <div id="fleetPanel" class="box hidden" style="display:flex;flex-direction:column;gap:8px;">
         <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;">
-          <div id="fleetPanelTitle" style="font-weight:700;font-size:13px;">Fleet Drivers</div>
-          <span id="fleetPoiBadge" style="font-size:11px;color:var(--muted);">Click any driver row to inspect routes &amp; multi-day cycle</span>
+          <div style="display:flex;align-items:baseline;gap:8px;flex-wrap:wrap;">
+            <div id="fleetPanelTitle" style="font-weight:700;font-size:13px;">Fleet Drivers</div>
+            <span id="fleetPoiBadge" style="font-size:11px;color:var(--muted);">Click any driver row to inspect routes &amp; multi-day cycle</span>
+          </div>
+          <div class="fleet-export-bar">
+            <select id="fleetExportFmtSel" aria-label="Fleet export format" title="Select fleet batch export format">
+              <option value="csv_zip" selected>CSV Bundle (.zip)</option>
+              <option value="mat_csv_zip">MATLAB .mat + CSV (.zip)</option>
+              <option value="npz_csv_zip">NumPy .npz + CSV (.zip)</option>
+              <option value="all_zip">All Formats: CSV+MAT+NPZ (.zip)</option>
+              <option value="summary_csv">Drivers Summary (.csv)</option>
+              <option value="fleet_json">Fleet Analytics (.json)</option>
+            </select>
+            <button id="fleetExportBtn" type="button" class="mini primary-mini" title="Export simulated fleet package">Export Fleet</button>
+          </div>
         </div>
         <div class="fleet-filter-bar">
           <input id="fleetSearchInput" type="text" placeholder="Filter driver, home, office…" />
@@ -1330,8 +1422,14 @@
             <button id="secRangeBtn" type="button" class="mini active">Range &amp; Energy</button>
             <button id="secPowerBtn" type="button" class="mini">Wheel Power</button>
             <button id="secAuxBtn" type="button" class="mini">Aux / HVAC</button>
+            <span class="route-only" style="color:var(--border);margin:0 2px;">|</span>
+            <button id="pinCompareBtn" type="button" class="mini route-only" title="Pin current run as baseline to overlay and compare against your next run">Pin Compare</button>
+            <button id="clearCompareBtn" type="button" class="mini route-only hidden" title="Clear pinned comparison baseline">×</button>
           </div>
         </div>
+
+        <!-- Side-by-Side Comparison Delta Strip -->
+        <div id="compareStrip" class="compare-strip hidden"></div>
 
         <!-- Primary Plot: Velocity + Speed Limit + DEM Elevation -->
         <div class="canvas-wrap">
@@ -1397,6 +1495,7 @@ let activePresetId = null;
 let preferredRegion = 'colorado_i70_corridor';
 let basePayload = null;
 let currentPayload = null;
+let pinnedBaseline = null; // { payload, label, sourceRef }
 let currentFleet = null;
 let ptIdx = 0;
 let playing = false;
@@ -1716,6 +1815,7 @@ function syncModeUI() {
   updateFleetMapOverlay();
   refreshDraggableMarkers();
   if (activeMode === 'fleet' && currentFleet) drawFleetStats();
+  if (typeof renderCompareStrip === 'function') renderCompareStrip();
   if (mapGl) setTimeout(() => mapGl.resize(), 40);
 }
 
@@ -4677,6 +4777,7 @@ function renderRoutePayload(payload, fitMap = false) {
   }
 
   updateMapGlData(payload, fitMap);
+  renderCompareStrip();
   drawAll();
 }
 
@@ -5323,12 +5424,150 @@ function drawMapFallback() {
   }
 }
 
+// ---------- Side-by-Side Comparison Helpers ----------
+const CMP_COLOR = '#d97706';
+
+function getBaselineForPlot() {
+  if (!pinnedBaseline || !currentPayload || activeMode === 'fleet') return null;
+  if (pinnedBaseline.sourceRef === currentPayload) return null;
+  return pinnedBaseline.payload;
+}
+
+function interpAtX(xs, ys, targetX) {
+  if (!xs || !ys || xs.length === 0 || xs.length !== ys.length) return null;
+  if (targetX < xs[0] - 1e-6 || targetX > xs[xs.length - 1] + 1e-6) return null;
+  if (targetX <= xs[0]) return ys[0];
+  if (targetX >= xs[xs.length - 1]) return ys[ys.length - 1];
+  let lo = 0, hi = xs.length - 1;
+  while (hi - lo > 1) {
+    const mid = (lo + hi) >> 1;
+    if (xs[mid] <= targetX) lo = mid;
+    else hi = mid;
+  }
+  const dx = xs[hi] - xs[lo];
+  if (dx <= 1e-9) return ys[lo];
+  const t = (targetX - xs[lo]) / dx;
+  return ys[lo] + t * (ys[hi] - ys[lo]);
+}
+
+function getAuxArrayForPayload(payload) {
+  const p = payload.prof;
+  const s = payload.summary || {};
+  const n = (p.dist_km || []).length;
+  if (p.aux_power_kw && p.aux_power_kw.length === n) return p.aux_power_kw;
+  const vtype = (s.vehicle_type || 'bev').toLowerCase();
+  const therm = getVehicleThermalSettings();
+  const t0P = (p.time_s && p.time_s[0]) || 0;
+  return (p.temp_c || new Array(n).fill(20)).map((tc, i) =>
+    (p.speed_kph[i] < 0.2 && p.plugged_in && p.plugged_in[i] === 1)
+      ? 0
+      : clientHvacAuxPowerKw(tc, vtype, ((p.time_s && p.time_s[i]) || 0) - t0P, 1.0, s.grade_load_factor || 1.0, therm.aux_cold_scale, therm.aux_hot_scale)
+  );
+}
+
+function getPrimaryRangeArrayForPayload(payload) {
+  const p = payload.prof;
+  const vtype = ((payload.summary && payload.summary.vehicle_type) || 'bev').toLowerCase();
+  if (vtype === 'bev' && p.ev_range_mi && p.ev_range_mi.length) return p.ev_range_mi;
+  if ((vtype === 'hybrid' || vtype === 'ice') && p.fuel_range_mi && p.fuel_range_mi.length) return p.fuel_range_mi;
+  return (p.est_range_mi && p.est_range_mi.length) ? p.est_range_mi : (p.ev_range_mi || p.fuel_range_mi || []);
+}
+
+function meanNumeric(arr) {
+  if (!arr || !arr.length) return 0;
+  let sum = 0;
+  for (let i = 0; i < arr.length; i++) sum += Number(arr[i]) || 0;
+  return sum / arr.length;
+}
+
+function makeRunLabel(payload) {
+  const s = payload.summary || {};
+  const vtype = (s.vehicle_type || 'bev').toUpperCase();
+  const style = s.driving_style || '';
+  const cond = s.weather_condition || 'dry';
+  const lf = Number(s.grade_load_factor || 1.0);
+  const towTxt = lf > 1.01 ? ` · Tow ${Math.round((lf - 1.0) * 100)}%` : '';
+  const titleShort = (payload.title || '').split('→')[0].trim().slice(0, 22);
+  return [titleShort, vtype, style, cond].filter(Boolean).join(' · ') + towTxt;
+}
+
+function pinCurrentForComparison() {
+  if (!currentPayload || activeMode === 'fleet') return;
+  pinnedBaseline = {
+    payload: structuredClone(currentPayload),
+    label: makeRunLabel(currentPayload),
+    sourceRef: currentPayload,
+  };
+  renderCompareStrip();
+  drawAll();
+  setStatus(`Pinned baseline (${pinnedBaseline.label}). Adjust settings and click Run Simulation to compare.`);
+}
+
+function clearPinnedComparison() {
+  pinnedBaseline = null;
+  renderCompareStrip();
+  drawAll();
+}
+
+function renderCompareStrip() {
+  const strip = $('compareStrip');
+  const pinBtn = $('pinCompareBtn');
+  const clrBtn = $('clearCompareBtn');
+  if (!strip || !pinBtn || !clrBtn) return;
+  const active = Boolean(pinnedBaseline && activeMode !== 'fleet');
+  pinBtn.classList.toggle('pinned', active);
+  pinBtn.textContent = active ? 'Re-Pin Base' : 'Pin Compare';
+  clrBtn.classList.toggle('hidden', !active);
+  if (!active || !currentPayload) {
+    strip.classList.add('hidden');
+    strip.innerHTML = '';
+    return;
+  }
+  strip.classList.remove('hidden');
+  const base = pinnedBaseline.payload;
+  if (pinnedBaseline.sourceRef === currentPayload) {
+    strip.innerHTML = `<span class="cmp-tag"><i class="cmp-dash"></i>Base: ${pinnedBaseline.label}</span>` +
+      `<span class="cmp-chip">Change any parameter or preset and click <strong>Run Simulation</strong> to overlay and compare.</span>`;
+    return;
+  }
+  const sA = currentPayload.summary || {};
+  const sB = base.summary || {};
+  const dMin = (Number(sA.drive_min || 0) - Number(sB.drive_min || 0));
+  const dSpd = convSpdKph(Number(sA.mean_speed_kph || 0)) - convSpdKph(Number(sB.mean_speed_kph || 0));
+  const dPkSpd = convSpdKph(Number(sA.max_speed_kph || 0)) - convSpdKph(Number(sB.max_speed_kph || 0));
+  const auxA = meanNumeric(getAuxArrayForPayload(currentPayload));
+  const auxB = meanNumeric(getAuxArrayForPayload(base));
+  const dAux = auxA - auxB;
+  const fmtDelta = (v, dec, unit, invertGood = false) => {
+    const sign = v >= 0 ? '+' : '-';
+    const cls = Math.abs(v) < 1e-4 ? '' : ((invertGood ? v < 0 : v > 0) ? 'down' : 'up');
+    return `<span class="cmp-delta ${cls}">${sign}${Math.abs(v).toFixed(dec)} ${unit}</span>`;
+  };
+  const chips = [
+    `<span class="cmp-tag"><i class="cmp-dash"></i>Base: ${pinnedBaseline.label}</span>`,
+    `<span class="cmp-chip">Drive Time: <strong>${Number(sA.drive_min || 0).toFixed(1)} min</strong> (${fmtDelta(dMin, 1, 'min', true)})</span>`,
+    `<span class="cmp-chip">Avg Speed: <strong>${fmtSpd(Number(sA.mean_speed_kph || 0))}</strong> (${fmtDelta(dSpd, 1, speedUnit(), false)})</span>`,
+    `<span class="cmp-chip">Peak: <strong>${fmtSpd(Number(sA.max_speed_kph || 0))}</strong> (${fmtDelta(dPkSpd, 1, speedUnit(), false)})</span>`,
+  ];
+  if ((sA.end_range_mi || 0) > 0 && (sB.end_range_mi || 0) > 0) {
+    const dRng = convRangeMi(Number(sA.end_range_mi)) - convRangeMi(Number(sB.end_range_mi));
+    chips.push(`<span class="cmp-chip">End Range: <strong>${fmtRange(Number(sA.end_range_mi))}</strong> (${fmtDelta(dRng, 1, distUnit(), false)})</span>`);
+  }
+  chips.push(`<span class="cmp-chip">Mean Aux: <strong>${auxA.toFixed(2)} kW</strong> (${fmtDelta(dAux, 2, 'kW', true)})</span>`);
+  strip.innerHTML = chips.join('');
+}
+
 // ---------- Synchronized Zoom & X-Axis Helpers ----------
 function getXArray(p) { return xAxisMode === 'time' ? p.time_s : p.dist_km; }
 function getXBounds(p) {
   const arr = getXArray(p);
   const fullMin = arr[0] || 0;
-  const fullMax = Math.max(fullMin + 1e-4, arr[arr.length - 1] || 1);
+  let fullMax = Math.max(fullMin + 1e-4, arr[arr.length - 1] || 1);
+  const bp = getBaselineForPlot();
+  if (bp && bp.prof) {
+    const bArr = getXArray(bp.prof);
+    if (bArr && bArr.length) fullMax = Math.max(fullMax, bArr[bArr.length - 1] || 0);
+  }
   const x0 = fullMin + zoomMinF * (fullMax - fullMin);
   const x1 = fullMin + zoomMaxF * (fullMax - fullMin);
   return { arr, fullMin, fullMax, x0, x1 };
@@ -5548,6 +5787,10 @@ function drawProfile() {
   const xSpan = Math.max(1e-4, x1 - x0);
   const xOf = x => padL + ((x - x0) / xSpan) * plotW;
 
+  const baseRun = getBaselineForPlot();
+  const baseXs = baseRun ? getXArray(baseRun.prof) : null;
+  const baseSpds = baseRun ? baseRun.prof.speed_kph : null;
+
   let vMinE = Infinity, vMaxE = -Infinity, vMaxSpd = 10;
   for (let i = 0; i < n; i++) {
     if (xs[i] < x0 - xSpan * 0.05 || xs[i] > x1 + xSpan * 0.05) continue;
@@ -5559,6 +5802,13 @@ function drawProfile() {
     if (sls[i] !== undefined) {
       const slDisp = convSpdKph(sls[i]);
       if (slDisp > vMaxSpd) vMaxSpd = slDisp;
+    }
+  }
+  if (baseXs && baseSpds) {
+    for (let i = 0; i < baseXs.length; i++) {
+      if (baseXs[i] < x0 - xSpan * 0.05 || baseXs[i] > x1 + xSpan * 0.05) continue;
+      const bv = convSpdKph(baseSpds[i]);
+      if (bv > vMaxSpd) vMaxSpd = bv;
     }
   }
   if (!isFinite(vMinE)) { vMinE = 0; vMaxE = 100; }
@@ -5606,6 +5856,20 @@ function drawProfile() {
     ctx.stroke(); ctx.restore();
   }
 
+  if (baseXs && baseSpds && baseXs.length) {
+    ctx.save();
+    ctx.setLineDash([5, 4]);
+    ctx.strokeStyle = CMP_COLOR;
+    ctx.lineWidth = 1.75;
+    ctx.beginPath();
+    for (let i = 0; i < baseXs.length; i++) {
+      const x = xOf(baseXs[i]), y = ySpd(convSpdKph(baseSpds[i]));
+      if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
+    }
+    ctx.stroke();
+    ctx.restore();
+  }
+
   ctx.beginPath();
   for (let i = 0; i < n; i++) { const x = xOf(xs[i]), y = ySpd(convSpdKph(spds[i])); if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y); }
   ctx.strokeStyle = spdCol; ctx.lineWidth = 2.0; ctx.stroke();
@@ -5632,7 +5896,8 @@ function drawProfile() {
 
   ctx.font = '600 11.5px system-ui, sans-serif';
   ctx.textAlign = 'left'; ctx.fillStyle = elevCol; ctx.fillText(`DEM Elevation (${elevUnit()})`, padL + 4, 15);
-  ctx.textAlign = 'right'; ctx.fillStyle = spdCol; ctx.fillText(`Speed (${speedUnit()})  ·  - - Limit`, w - padR - 4, 15);
+  ctx.textAlign = 'right'; ctx.fillStyle = spdCol;
+  ctx.fillText(`Speed (${speedUnit()})  ·  - - Limit${baseRun ? '  ·  - - Base' : ''}`, w - padR - 4, 15);
 
   ctx.font = '11px system-ui, sans-serif'; ctx.fillStyle = muted;
   for (let i = 0; i <= 4; i++) {
@@ -5652,6 +5917,17 @@ function drawProfile() {
     const eDisp = convElevM(elevs[curIdx]);
     const grd = (p.grade_pct && p.grade_pct[curIdx] !== undefined) ? p.grade_pct[curIdx] : 0;
     const elevTxt = `${Math.round(eDisp).toLocaleString()} ${elevUnit()} (${grd >= 0 ? '+' : ''}${grd.toFixed(1)}%)`;
+    const profCallouts = [
+      { y: ySpd(vDisp), text: spdTxt, color: spdCol },
+      { y: yElev(eDisp), text: elevTxt, color: elevCol },
+    ];
+    if (baseXs && baseSpds) {
+      const bRaw = interpAtX(baseXs, baseSpds, xs[curIdx]);
+      if (bRaw !== null) {
+        const bDisp = convSpdKph(bRaw);
+        profCallouts.push({ y: ySpd(bDisp), text: `Base ${bDisp.toFixed(1)} ${speedUnit()}`, color: CMP_COLOR });
+      }
+    }
     drawCursorCallouts(
       ctx,
       cx,
@@ -5659,10 +5935,7 @@ function drawProfile() {
       plotW,
       padT,
       plotH,
-      [
-        { y: ySpd(vDisp), text: spdTxt, color: spdCol },
-        { y: yElev(eDisp), text: elevTxt, color: elevCol },
-      ],
+      profCallouts,
       fmtXLabel(xs[curIdx], fullMax),
     );
   }
@@ -5692,14 +5965,24 @@ function drawEnergyProfile() {
   const cx = xOf(xs[curIdx]);
   const showCursor = cx >= padL && cx <= padL + plotW;
   let cursorItems = [];
+  const baseRun = getBaselineForPlot();
+  const baseXs = baseRun ? getXArray(baseRun.prof) : null;
 
   if (secPlotMode === 'power') {
     const wp = p.wheel_power_kw || new Array(n).fill(0);
+    const baseWp = baseRun ? (baseRun.prof.wheel_power_kw || []) : null;
     let minP = -30, maxP = 60;
     for (let i = 0; i < n; i++) {
       if (xs[i] < x0 - xSpan * 0.05 || xs[i] > x1 + xSpan * 0.05) continue;
       if (wp[i] < minP) minP = wp[i];
       if (wp[i] > maxP) maxP = wp[i];
+    }
+    if (baseXs && baseWp) {
+      for (let i = 0; i < baseXs.length; i++) {
+        if (baseXs[i] < x0 - xSpan * 0.05 || baseXs[i] > x1 + xSpan * 0.05) continue;
+        if (baseWp[i] < minP) minP = baseWp[i];
+        if (baseWp[i] > maxP) maxP = baseWp[i];
+      }
     }
     minP = Math.floor(minP / 20) * 20;
     maxP = Math.max(40, Math.ceil(maxP / 20) * 20);
@@ -5727,6 +6010,12 @@ function drawEnergyProfile() {
       ctx.fillStyle = (wp[i] + wp[i - 1]) >= 0 ? 'rgba(194,65,12,0.18)' : 'rgba(21,128,61,0.20)';
       ctx.fill();
     }
+    if (baseXs && baseWp && baseWp.length === baseXs.length) {
+      ctx.save(); ctx.setLineDash([5, 4]); ctx.strokeStyle = CMP_COLOR; ctx.lineWidth = 1.65;
+      ctx.beginPath();
+      for (let i = 0; i < baseXs.length; i++) { const x = xOf(baseXs[i]), y = yP(baseWp[i]); if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y); }
+      ctx.stroke(); ctx.restore();
+    }
     ctx.beginPath();
     for (let i = 0; i < n; i++) { const x = xOf(xs[i]), y = yP(wp[i]); if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y); }
     ctx.strokeStyle = pwrPos; ctx.lineWidth = 1.8; ctx.stroke();
@@ -5741,19 +6030,26 @@ function drawEnergyProfile() {
         text: `${pwVal >= 0 ? '+' : '−'}${Math.abs(pwVal).toFixed(1)} kW`,
         color: pwCol,
       });
+      if (baseXs && baseWp && baseWp.length === baseXs.length) {
+        const bPw = interpAtX(baseXs, baseWp, xs[curIdx]);
+        if (bPw !== null) {
+          cursorItems.push({
+            y: yP(bPw),
+            text: `Base ${bPw >= 0 ? '+' : '−'}${Math.abs(bPw).toFixed(1)} kW`,
+            color: CMP_COLOR,
+          });
+        }
+      }
     }
     drawDragSelection(ctx, canvas, padL, plotW, padT, plotH);
     ctx.restore();
 
     ctx.font = '600 11.5px system-ui, sans-serif';
-    ctx.textAlign = 'left'; ctx.fillStyle = pwrPos; ctx.fillText('Wheel Power: Traction (+kW)', padL + 4, 15);
+    ctx.textAlign = 'left'; ctx.fillStyle = pwrPos; ctx.fillText(`Wheel Power: Traction (+kW)${baseRun ? '  ·  - - Base' : ''}`, padL + 4, 15);
     ctx.textAlign = 'right'; ctx.fillStyle = pwrNeg; ctx.fillText('Braking / Regen (−kW)', w - padR - 4, 15);
   } else if (secPlotMode === 'aux') {
-    const therm = getVehicleThermalSettings();
-    const t0P = (p.time_s && p.time_s[0]) || 0;
-    const auxArr = (p.aux_power_kw && p.aux_power_kw.length === n)
-      ? p.aux_power_kw
-      : p.temp_c.map((tc, i) => (p.speed_kph[i] < 0.2 && p.plugged_in && p.plugged_in[i] === 1) ? 0 : clientHvacAuxPowerKw(tc, vtype, ((p.time_s && p.time_s[i]) || 0) - t0P, 1.0, s.grade_load_factor || 1.0, therm.aux_cold_scale, therm.aux_hot_scale));
+    const auxArr = getAuxArrayForPayload(currentPayload);
+    const baseAuxArr = baseRun ? getAuxArrayForPayload(baseRun) : null;
     const temps = p.temp_c || new Array(n).fill(20);
     let maxA = 2.0, minT = Infinity, maxT = -Infinity;
     for (let i = 0; i < n; i++) {
@@ -5761,6 +6057,11 @@ function drawEnergyProfile() {
       const td = isImp() ? (temps[i] * 9 / 5 + 32) : temps[i];
       if (td < minT) minT = td;
       if (td > maxT) maxT = td;
+    }
+    if (baseAuxArr) {
+      for (let i = 0; i < baseAuxArr.length; i++) {
+        if (baseAuxArr[i] > maxA) maxA = baseAuxArr[i];
+      }
     }
     maxA = Math.max(3.0, Math.ceil((maxA + 0.5) * 2) / 2);
     if (!isFinite(minT)) { minT = 0; maxT = 100; }
@@ -5789,6 +6090,13 @@ function drawEnergyProfile() {
     ctx.fillStyle = document.documentElement.classList.contains('dark') ? 'rgba(96,165,250,0.18)' : 'rgba(37,99,235,0.13)';
     ctx.fill();
 
+    if (baseXs && baseAuxArr && baseAuxArr.length === baseXs.length) {
+      ctx.save(); ctx.setLineDash([5, 4]); ctx.strokeStyle = CMP_COLOR; ctx.lineWidth = 1.75;
+      ctx.beginPath();
+      for (let i = 0; i < baseXs.length; i++) { const x = xOf(baseXs[i]), y = yAux(baseAuxArr[i]); if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y); }
+      ctx.stroke(); ctx.restore();
+    }
+
     ctx.beginPath();
     for (let i = 0; i < n; i++) { const x = xOf(xs[i]), y = yAux(auxArr[i]); if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y); }
     ctx.strokeStyle = auxCol; ctx.lineWidth = 2.0; ctx.stroke();
@@ -5808,13 +6116,19 @@ function drawEnergyProfile() {
       const aVal = auxArr[curIdx] || 0;
       const tdCur = isImp() ? (temps[curIdx] * 9 / 5 + 32) : temps[curIdx];
       cursorItems.push({ y: yAux(aVal), text: `${aVal.toFixed(2)} kW`, color: auxCol });
+      if (baseXs && baseAuxArr && baseAuxArr.length === baseXs.length) {
+        const bAux = interpAtX(baseXs, baseAuxArr, xs[curIdx]);
+        if (bAux !== null) {
+          cursorItems.push({ y: yAux(bAux), text: `Base ${bAux.toFixed(2)} kW`, color: CMP_COLOR });
+        }
+      }
       cursorItems.push({ y: yTmp(tdCur), text: `${tdCur.toFixed(1)}${tUnit}`, color: tmpCol });
     }
     drawDragSelection(ctx, canvas, padL, plotW, padT, plotH);
     ctx.restore();
 
     ctx.font = '600 11.5px system-ui, sans-serif';
-    ctx.textAlign = 'left'; ctx.fillStyle = auxCol; ctx.fillText(`Aux / HVAC Power (kW) · ${vtype.toUpperCase()}`, padL + 4, 15);
+    ctx.textAlign = 'left'; ctx.fillStyle = auxCol; ctx.fillText(`Aux / HVAC Power (kW) · ${vtype.toUpperCase()}${baseRun ? '  ·  - - Base' : ''}`, padL + 4, 15);
     ctx.textAlign = 'right'; ctx.fillStyle = tmpCol; ctx.fillText(`- - Ambient Temp (${tUnit})`, w - padR - 4, 15);
   } else {
     const evR = p.ev_range_mi || [];
@@ -5825,12 +6139,16 @@ function drawEnergyProfile() {
     const chgKw = p.charger_kw || [];
     const showEv = (vtype === 'bev' || vtype === 'phev');
     const showFuel = (vtype === 'phev' || vtype === 'hybrid' || vtype === 'ice');
+    const baseRng = baseRun ? getPrimaryRangeArrayForPayload(baseRun) : null;
 
     let maxR = 40;
     for (let i = 0; i < n; i++) {
       if (showEv) maxR = Math.max(maxR, convRangeMi(evR[i] || 0));
       if (showFuel) maxR = Math.max(maxR, convRangeMi(flR[i] || 0));
       maxR = Math.max(maxR, convRangeMi(totR[i] || 0));
+    }
+    if (baseRng) {
+      for (let i = 0; i < baseRng.length; i++) maxR = Math.max(maxR, convRangeMi(baseRng[i] || 0));
     }
     const rStep = 50;
     maxR = Math.ceil((maxR + 15) / rStep) * rStep;
@@ -5871,6 +6189,13 @@ function drawEnergyProfile() {
     for (let i = 0; i < n; i++) { const x = xOf(xs[i]), y = yPct(enPct[i] || 0); if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y); }
     ctx.stroke(); ctx.restore();
 
+    if (baseXs && baseRng && baseRng.length === baseXs.length) {
+      ctx.save(); ctx.setLineDash([5, 4]); ctx.strokeStyle = CMP_COLOR; ctx.lineWidth = 1.75;
+      ctx.beginPath();
+      for (let i = 0; i < baseXs.length; i++) { const x = xOf(baseXs[i]), y = yRng(convRangeMi(baseRng[i] || 0)); if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y); }
+      ctx.stroke(); ctx.restore();
+    }
+
     if (showFuel) {
       ctx.beginPath();
       for (let i = 0; i < n; i++) { const x = xOf(xs[i]), y = yRng(convRangeMi(flR[i] || 0)); if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y); }
@@ -5909,6 +6234,17 @@ function drawEnergyProfile() {
           color: fuelCol,
         });
       }
+      if (baseXs && baseRng && baseRng.length === baseXs.length) {
+        const bRngRaw = interpAtX(baseXs, baseRng, xs[curIdx]);
+        if (bRngRaw !== null) {
+          const bDisp = convRangeMi(bRngRaw);
+          cursorItems.push({
+            y: yRng(bDisp),
+            text: `Base ${bDisp.toFixed(1)} ${distUnit()}`,
+            color: CMP_COLOR,
+          });
+        }
+      }
       const pctVal = enPct[curIdx] || 0;
       const isPlug = plug[curIdx] === 1;
       const pctTxt = isPlug
@@ -5936,7 +6272,11 @@ function drawEnergyProfile() {
     }
     ctx.textAlign = 'right'; ctx.fillStyle = socCol;
     const pctLabel = vtype === 'bev' ? '- - Battery SOC (%)' : (vtype === 'phev' ? '- - Combined Energy (%)' : '- - Fuel Tank (%)');
-    ctx.fillText(pctLabel + (p.plugged_in && p.plugged_in.some(v => v === 1) ? '  ·  Shaded: Plugged In' : ''), w - padR - 4, 15);
+    ctx.fillText(
+      pctLabel + (baseRun ? '  ·  - - Base' : '') + (p.plugged_in && p.plugged_in.some(v => v === 1) ? '  ·  Shaded: Plugged In' : ''),
+      w - padR - 4,
+      15,
+    );
   }
 
   ctx.font = '11px system-ui, sans-serif'; ctx.fillStyle = muted;
@@ -6027,10 +6367,206 @@ function tick(ts) {
 }
 
 function downloadBlob(content, filename, mime) {
+  const blob = content instanceof Blob ? content : new Blob([content], { type: mime });
+  const url = URL.createObjectURL(blob);
   const a = document.createElement('a');
-  a.href = URL.createObjectURL(new Blob([content], { type: mime }));
+  a.href = url;
   a.download = filename;
   a.click();
+  setTimeout(() => URL.revokeObjectURL(url), 4000);
+}
+
+// ---------- Zero-Dependency Pure-JS PKZIP (STORE) Builder & Fleet Export ----------
+const _CRC32_TABLE = (() => {
+  const t = new Uint32Array(256);
+  for (let i = 0; i < 256; i++) {
+    let c = i;
+    for (let k = 0; k < 8; k++) c = (c & 1) ? (0xedb88320 ^ (c >>> 1)) : (c >>> 1);
+    t[i] = c >>> 0;
+  }
+  return t;
+})();
+
+function crc32Bytes(bytes) {
+  let c = 0xffffffff;
+  for (let i = 0; i < bytes.length; i++) c = _CRC32_TABLE[(c ^ bytes[i]) & 0xff] ^ (c >>> 8);
+  return (c ^ 0xffffffff) >>> 0;
+}
+
+function buildZipBlob(entries) {
+  const enc = new TextEncoder();
+  const localParts = [];
+  const centralParts = [];
+  let offset = 0;
+  for (const ent of entries) {
+    const nameBytes = enc.encode(ent.name);
+    const dataBytes = ent.data instanceof Uint8Array ? ent.data : enc.encode(String(ent.data));
+    const crc = crc32Bytes(dataBytes);
+    const lhdr = new Uint8Array(30 + nameBytes.length);
+    const lv = new DataView(lhdr.buffer);
+    lv.setUint32(0, 0x04034b50, true);
+    lv.setUint16(4, 20, true);
+    lv.setUint16(6, 0x0800, true);
+    lv.setUint16(8, 0, true);
+    lv.setUint32(14, crc, true);
+    lv.setUint32(18, dataBytes.length, true);
+    lv.setUint32(22, dataBytes.length, true);
+    lv.setUint16(26, nameBytes.length, true);
+    lhdr.set(nameBytes, 30);
+    localParts.push(lhdr, dataBytes);
+
+    const chdr = new Uint8Array(46 + nameBytes.length);
+    const cv = new DataView(chdr.buffer);
+    cv.setUint32(0, 0x02014b50, true);
+    cv.setUint16(4, 20, true);
+    cv.setUint16(6, 20, true);
+    cv.setUint16(8, 0x0800, true);
+    cv.setUint16(10, 0, true);
+    cv.setUint32(16, crc, true);
+    cv.setUint32(20, dataBytes.length, true);
+    cv.setUint32(24, dataBytes.length, true);
+    cv.setUint16(28, nameBytes.length, true);
+    cv.setUint32(42, offset, true);
+    chdr.set(nameBytes, 46);
+    centralParts.push(chdr);
+    offset += lhdr.length + dataBytes.length;
+  }
+  const centralSize = centralParts.reduce((s, p) => s + p.length, 0);
+  const eocd = new Uint8Array(22);
+  const ev = new DataView(eocd.buffer);
+  ev.setUint32(0, 0x06054b50, true);
+  ev.setUint16(8, entries.length, true);
+  ev.setUint16(10, entries.length, true);
+  ev.setUint32(12, centralSize, true);
+  ev.setUint32(16, offset, true);
+  return new Blob([...localParts, ...centralParts, eocd], { type: 'application/zip' });
+}
+
+function csvEscapeCell(val) {
+  const s = String(val ?? '');
+  return /[",\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
+}
+
+function buildSingleCycleCsv(payload) {
+  const p = payload.prof;
+  const rows = ['time_s,dist_km,speed_kph,elev_m,grade_pct,ambient_temp_c,headwind_mps,wheel_power_kw,aux_power_kw,ev_range_mi,fuel_range_mi,energy_pct,plugged_in,charger_kw,lat,lon'];
+  for (let i = 0; i < p.dist_km.length; i++) {
+    rows.push([
+      p.time_s[i], p.dist_km[i], p.speed_kph[i], p.elev_m[i], p.grade_pct[i], p.temp_c[i],
+      (p.headwind_mps && p.headwind_mps[i]) ?? 0,
+      (p.wheel_power_kw && p.wheel_power_kw[i]) ?? 0,
+      (p.aux_power_kw && p.aux_power_kw[i]) ?? 0,
+      (p.ev_range_mi && p.ev_range_mi[i]) ?? 0,
+      (p.fuel_range_mi && p.fuel_range_mi[i]) ?? 0,
+      (p.energy_pct && p.energy_pct[i]) ?? 0,
+      (p.plugged_in && p.plugged_in[i]) ?? 0,
+      (p.charger_kw && p.charger_kw[i]) ?? 0,
+      p.lat[i], p.lon[i],
+    ].join(','));
+  }
+  return rows.join('\n');
+}
+
+function buildFleetDriversSummaryCsv(fleetData) {
+  const drivers = (fleetData && fleetData.fleet && fleetData.fleet.drivers) || [];
+  const hdr = [
+    'driver_id', 'archetype', 'driving_tier', 'driving_style', 'plug_in_cadence',
+    'grade_load_factor', 'home_name', 'work_name', 'trips', 'distance_km',
+    'distance_mi', 'mean_speed_kph', 'max_speed_kph', 'mean_a_rms_mps2',
+    'charge_stops', 'refuel_stops',
+  ];
+  const lines = [hdr.join(',')];
+  for (const d of drivers) {
+    const dKm = Number(d.distance_km || 0);
+    lines.push([
+      d.driver_id, d.archetype || d.persona || '', d.driving_tier || '',
+      d.driving_style || '', d.plug_in_cadence || '', d.grade_load_factor ?? 1.0,
+      d.home_name || '', d.work_name || '', d.trips ?? 0, dKm.toFixed(2),
+      (dKm * KM_TO_MI).toFixed(2), d.mean_speed_kph ?? 0, d.max_speed_kph ?? 0,
+      d.mean_a_rms_mps2 ?? 0, d.charge_stops ?? 0, d.refuel_stops ?? 0,
+    ].map(csvEscapeCell).join(','));
+  }
+  return lines.join('\n');
+}
+
+function syncFleetExportOptions() {
+  const sel = $('fleetExportFmtSel');
+  if (!sel) return;
+  const serverOnly = ['mat_csv_zip', 'npz_csv_zip', 'all_zip'];
+  const baseLabels = {
+    mat_csv_zip: 'MATLAB .mat + CSV (.zip)',
+    npz_csv_zip: 'NumPy .npz + CSV (.zip)',
+    all_zip: 'All Formats: CSV+MAT+NPZ (.zip)',
+  };
+  for (const opt of sel.options) {
+    if (serverOnly.includes(opt.value)) {
+      opt.disabled = !isLive;
+      opt.textContent = isLive ? baseLabels[opt.value] : `${baseLabels[opt.value]} (Local Python)`;
+    }
+  }
+  if (!isLive && serverOnly.includes(sel.value)) sel.value = 'csv_zip';
+}
+
+async function exportFleetBundle() {
+  if (!currentFleet || !currentFleet.fleet) return;
+  const fl = currentFleet.fleet;
+  const fmt = ($('fleetExportFmtSel') && $('fleetExportFmtSel').value) || 'csv_zip';
+  const slug = String(fl.region || 'fleet').replace(/[^a-z0-9_-]+/gi, '_').toLowerCase();
+  const baseName = `fleet_${slug}_${fl.n_drivers}drv_${fl.days}d`;
+  const btn = $('fleetExportBtn');
+
+  if (fmt === 'summary_csv') {
+    downloadBlob(buildFleetDriversSummaryCsv(currentFleet), `${baseName}_drivers.csv`, 'text/csv');
+    setStatus(`Exported ${fl.n_drivers}-driver summary CSV.`);
+    return;
+  }
+  if (fmt === 'fleet_json') {
+    const clean = { fleet: currentFleet.fleet, analytics: currentFleet.analytics || null, cli_command: currentFleet.cli_command || '' };
+    downloadBlob(JSON.stringify(clean, null, 2), `${baseName}_analytics.json`, 'application/json');
+    setStatus(`Exported ${fl.n_drivers}-driver fleet manifest & analytics JSON.`);
+    return;
+  }
+
+  const fmtMap = { csv_zip: 'csv', mat_csv_zip: 'csv,mat', npz_csv_zip: 'csv,npz', all_zip: 'csv,mat,npz' };
+  const apiFormats = fmtMap[fmt] || 'csv';
+
+  if (btn) { btn.disabled = true; btn.textContent = 'Packaging…'; }
+  try {
+    if (isLive && currentFleet.fleet_id) {
+      setStatus(`Packaging ${fl.n_drivers}-driver fleet archive (${apiFormats.toUpperCase()})…`);
+      const resp = await fetch(`/api/fleet/${encodeURIComponent(currentFleet.fleet_id)}/export.zip?formats=${encodeURIComponent(apiFormats)}`, { cache: 'no-store' });
+      if (!resp.ok) throw new Error(`Server returned HTTP ${resp.status}`);
+      const blob = await resp.blob();
+      const mb = (blob.size / (1024 * 1024)).toFixed(2);
+      downloadBlob(blob, `${baseName}_${apiFormats.replace(/,/g, '_')}.zip`, 'application/zip');
+      setStatus(`Exported ${baseName} ZIP (${mb} MB, ${fl.n_drivers} drivers, ${apiFormats.toUpperCase()}).`);
+    } else {
+      // Static / browser-side ZIP assembly (works on GitHub Pages with zero backend)
+      setStatus(`Packaging browser-side CSV bundle for ${fl.n_drivers} drivers…`);
+      const entries = [
+        { name: 'fleet_manifest.json', data: JSON.stringify(fl, null, 2) },
+        { name: 'drivers_summary.csv', data: buildFleetDriversSummaryCsv(currentFleet) },
+      ];
+      let nCycles = 0;
+      for (const drv of (fl.drivers || [])) {
+        let dp = currentFleet.driver_payloads && currentFleet.driver_payloads[drv.driver_id];
+        if (!dp && currentFleet._clientSpec) dp = buildClientDriverPayload(currentFleet, drv.driver_id);
+        if (dp && dp.prof) {
+          ensureProfileRangeFields(dp);
+          entries.push({ name: `drivers/${drv.driver_id}/full_cycle.csv`, data: buildSingleCycleCsv(dp) });
+          nCycles++;
+        }
+      }
+      const blob = buildZipBlob(entries);
+      const kb = (blob.size / 1024).toFixed(0);
+      downloadBlob(blob, `${baseName}_csv.zip`, 'application/zip');
+      setStatus(`Exported ${baseName}_csv.zip (${kb} KB, ${nCycles} driver cycles + manifest & summary).`);
+    }
+  } catch (err) {
+    setStatus(`Fleet export failed: ${err.message}`);
+  } finally {
+    if (btn) { btn.disabled = false; btn.textContent = 'Export Fleet'; }
+  }
 }
 
 function rerenderActiveForUnits() {
@@ -6369,6 +6905,9 @@ function setSecPlotMode(mode) {
 $('secRangeBtn').addEventListener('click', () => setSecPlotMode('range'));
 $('secPowerBtn').addEventListener('click', () => setSecPlotMode('power'));
 if ($('secAuxBtn')) $('secAuxBtn').addEventListener('click', () => setSecPlotMode('aux'));
+if ($('pinCompareBtn')) $('pinCompareBtn').addEventListener('click', pinCurrentForComparison);
+if ($('clearCompareBtn')) $('clearCompareBtn').addEventListener('click', clearPinnedComparison);
+if ($('fleetExportBtn')) $('fleetExportBtn').addEventListener('click', exportFleetBundle);
 $('zoomInBtn').addEventListener('click', () => zoomByFactor(0.5));
 $('zoomOutBtn').addEventListener('click', () => zoomByFactor(2.0));
 $('panLeftBtn').addEventListener('click', () => panZoom(-1));
@@ -6405,26 +6944,25 @@ $('themeBtn').addEventListener('click', () => {
   drawAll();
 });
 $('csvBtn').addEventListener('click', () => {
-  if (!currentPayload) return;
-  const p = currentPayload.prof;
-  const rows = ['time_s,dist_km,speed_kph,elev_m,grade_pct,ambient_temp_c,headwind_mps,wheel_power_kw,aux_power_kw,ev_range_mi,fuel_range_mi,energy_pct,plugged_in,charger_kw,lat,lon'];
-  for (let i = 0; i < p.dist_km.length; i++) {
-    rows.push([
-      p.time_s[i], p.dist_km[i], p.speed_kph[i], p.elev_m[i], p.grade_pct[i], p.temp_c[i],
-      (p.headwind_mps && p.headwind_mps[i]) ?? 0,
-      (p.wheel_power_kw && p.wheel_power_kw[i]) ?? 0,
-      (p.aux_power_kw && p.aux_power_kw[i]) ?? 0,
-      (p.ev_range_mi && p.ev_range_mi[i]) ?? 0,
-      (p.fuel_range_mi && p.fuel_range_mi[i]) ?? 0,
-      (p.energy_pct && p.energy_pct[i]) ?? 0,
-      (p.plugged_in && p.plugged_in[i]) ?? 0,
-      (p.charger_kw && p.charger_kw[i]) ?? 0,
-      p.lat[i], p.lon[i],
-    ].join(','));
+  if (activeMode === 'fleet' && currentFleet && currentFleet.fleet) {
+    const fl = currentFleet.fleet;
+    const slug = String(fl.region || 'fleet').replace(/[^a-z0-9_-]+/gi, '_').toLowerCase();
+    downloadBlob(buildFleetDriversSummaryCsv(currentFleet), `fleet_${slug}_${fl.n_drivers}drv_drivers.csv`, 'text/csv');
+    setStatus(`Exported ${fl.n_drivers}-driver summary CSV.`);
+    return;
   }
-  downloadBlob(rows.join('\n'), `drivecycle_${currentPayload.region}.csv`, 'text/csv');
+  if (!currentPayload) return;
+  downloadBlob(buildSingleCycleCsv(currentPayload), `drivecycle_${currentPayload.region}.csv`, 'text/csv');
 });
 $('jsonBtn').addEventListener('click', () => {
+  if (activeMode === 'fleet' && currentFleet && currentFleet.fleet) {
+    const fl = currentFleet.fleet;
+    const slug = String(fl.region || 'fleet').replace(/[^a-z0-9_-]+/gi, '_').toLowerCase();
+    const clean = { fleet: currentFleet.fleet, analytics: currentFleet.analytics || null, cli_command: currentFleet.cli_command || '' };
+    downloadBlob(JSON.stringify(clean, null, 2), `fleet_${slug}_${fl.n_drivers}drv_analytics.json`, 'application/json');
+    setStatus(`Exported ${fl.n_drivers}-driver fleet analytics JSON.`);
+    return;
+  }
   if (!currentPayload) return;
   downloadBlob(JSON.stringify(currentPayload, null, 2), `drivecycle_${currentPayload.region}.json`, 'application/json');
 });
@@ -6468,6 +7006,7 @@ async function boot() {
   if (appConfig) populateRegions();
   renderMixSliders('archMixRows', FLEET_ARCH_DEFS, archMixRaw, 'archMix');
   renderMixSliders('plugMixRows', FLEET_PLUG_DEFS, plugMixRaw, 'plugMix');
+  syncFleetExportOptions();
   updateFleetControlVisibility();
   updateVehicleSettingsReadouts();
   buildPresetPills();
