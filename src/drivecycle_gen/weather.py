@@ -966,6 +966,34 @@ SEASON_PRESETS: dict[str, dict[str, float]] = {
 }
 
 
+# Where each set of built-in monthly normals was measured: (latitude, elevation in m)
+_CLIMATE_ZONE_STATION: dict[str, tuple[float, float]] = {
+    "denver": (39.74, 1609.0),
+    "pacific": (47.60, 50.0),
+    "detroit": (42.50, 195.0),
+}
+
+
+def _climate_zone(lat: float, lon: float, reference_elevation_m: float | None = None) -> str:
+    """Which built-in normals apply at a location: 'denver', 'pacific' or 'detroit' (the default)."""
+    ref = reference_elevation_m
+    if (ref is not None and ref >= 1000.0) or (-112.0 <= lon <= -101.0 and 35.0 <= lat <= 45.0):
+        return "denver"
+    if lon <= -116.5 and 30.0 <= lat <= 52.0 and (ref is None or ref < 600.0):
+        return "pacific"
+    return "detroit"
+
+
+def climate_reference_elevation_m(lat: float, lon: float) -> float:
+    """Elevation (m) at which the built-in climate normals for this location hold.
+
+    A region's `reference_elevation_m` is the height its temperatures are lapsed from, so a region made on
+    the fly (a custom map route, a city fleet) must take it from the normals it will be given. A fixed
+    guess such as 250 m makes mile-high Denver about 9 degC too cold.
+    """
+    return _CLIMATE_ZONE_STATION[_climate_zone(lat, lon)][1]
+
+
 def get_temperature_model(
     mode: str = "climatology",
     reference_elevation_m: float = 195.0,
@@ -976,31 +1004,25 @@ def get_temperature_model(
 ) -> TemperatureModel:
     """Create a TemperatureModel from 'climatology', 'open-meteo', or a fixed season preset.
 
-    Automatically selects Colorado Front Range NOAA normals when `lon < -100` or
-    `reference_elevation_m >= 1000 m`.
+    Climatology picks its monthly normals by location (see `_climate_zone`): Colorado Front Range, Pacific
+    coast or Great Lakes. `reference_elevation_m` is the height a fixed season preset's mean applies at,
+    and the fallback reference for live weather whose grid elevation is unknown.
     """
     rng = np.random.default_rng(seed)
     phase = float(rng.uniform(0.0, 2.0 * math.pi))
-    use_denver = (reference_elevation_m >= 1000.0) or (-112.0 <= lon <= -101.0 and 35.0 <= lat <= 45.0)
-    use_pacific = (not use_denver) and (lon <= -116.5 and 30.0 <= lat <= 52.0 and reference_elevation_m < 600.0)
-    if use_denver:
-        normals = DENVER_MONTHLY_NORMALS_C
-        ref_lat = 39.74
-        clim_name = "climatology_denver"
-    elif use_pacific:
-        normals = PACIFIC_COAST_MONTHLY_NORMALS_C
-        ref_lat = 47.60
-        clim_name = "climatology_pacific"
-    else:
-        normals = DETROIT_MONTHLY_NORMALS_C
-        ref_lat = 42.50
-        clim_name = "climatology"
+    zone = _climate_zone(lat, lon, reference_elevation_m)
+    normals = {"denver": DENVER_MONTHLY_NORMALS_C, "pacific": PACIFIC_COAST_MONTHLY_NORMALS_C}.get(zone, DETROIT_MONTHLY_NORMALS_C)
+    ref_lat = _CLIMATE_ZONE_STATION[zone][0]
+    clim_name = "climatology" if zone == "detroit" else f"climatology_{zone}"
+    # Monthly normals are lapsed from the height they were measured at, not from the caller's region: a
+    # cross-country corridor passes one region reference for every station, Denver's included.
+    normals_elev_m = _CLIMATE_ZONE_STATION[zone][1]
 
     if mode == "climatology":
         return ClimatologyTemperatureModel(
             monthly_normals_c=normals,
             name=clim_name,
-            reference_elevation_m=reference_elevation_m,
+            reference_elevation_m=normals_elev_m,
             phase_offset_rad=phase,
             reference_lat=ref_lat,
         )
@@ -1008,7 +1030,7 @@ def get_temperature_model(
         fallback = ClimatologyTemperatureModel(
             monthly_normals_c=normals,
             name=clim_name,
-            reference_elevation_m=reference_elevation_m,
+            reference_elevation_m=normals_elev_m,
             phase_offset_rad=phase,
             reference_lat=ref_lat,
         )
@@ -1026,7 +1048,7 @@ def get_temperature_model(
         fallback = ClimatologyTemperatureModel(
             monthly_normals_c=normals,
             name=clim_name,
-            reference_elevation_m=reference_elevation_m,
+            reference_elevation_m=normals_elev_m,
             phase_offset_rad=phase,
             reference_lat=ref_lat,
         )

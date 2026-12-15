@@ -524,6 +524,12 @@ def _matches_kind(st: StationRecord, kind: StationKind) -> bool:
     return False
 
 
+# Elements asked for in the first, wide Overpass query, and the ring that is fetched without a limit when that
+# query comes back full (see StationFinder._query_overpass)
+_OVERPASS_WIDE_LIMIT = 250
+_OVERPASS_NEAR_RADIUS_M = 3000
+
+
 class StationFinder:
     """Discovers real-world gas stations & EV fast chargers via OSM Overpass + curated fallback."""
 
@@ -540,7 +546,8 @@ class StationFinder:
         self._mem_cache: dict[str, list[StationRecord]] = {}
 
     def _query_overpass(self, lat: float, lon: float, radius_m: int, kind: StationKind) -> list[StationRecord]:
-        cache_key = f"ov_{lat:.2f}_{lon:.2f}_{kind}_{radius_m}"
+        # "ov2": lists cached under the older "ov_" key were cut to 30 elements in ID order and are not reused
+        cache_key = f"ov2_{lat:.2f}_{lon:.2f}_{kind}_{radius_m}"
         if cache_key in self._mem_cache:
             return self._mem_cache[cache_key]
 
@@ -557,6 +564,43 @@ class StationFinder:
         if not self.use_overpass:
             return []
 
+        # Overpass returns elements in ID order, not by distance, so a result cut off at a limit can leave out
+        # the station next door. Ask wide with a limit first (enough outside cities); when that comes back
+        # full, fetch the ring around the point without a limit so the nearest stations are always present.
+        complete = True
+        elements = self._fetch_overpass(lat, lon, radius_m, kind, limit=_OVERPASS_WIDE_LIMIT)
+        if elements is None:
+            elements, complete = [], False
+        elif len(elements) >= _OVERPASS_WIDE_LIMIT:
+            near_radius_m = min(radius_m, _OVERPASS_NEAR_RADIUS_M)
+            near = self._fetch_overpass(lat, lon, near_radius_m, kind, limit=None)
+            near_has_match = near is not None and any(
+                _matches_kind(rec, kind) for rec in self._records_from_elements(near, lat, lon)
+            )
+            if near_has_match or kind == "both":  # Overpass has no combined plazas, so 'both' never matches here
+                seen = {(el.get("type"), el.get("id")) for el in near or []}
+                elements = list(near or []) + [el for el in elements if (el.get("type"), el.get("id")) not in seen]
+                complete = near is not None
+            else:
+                # Nothing of this kind close by: the nearest one is somewhere in the wide ring, so fetch all of it
+                everything = self._fetch_overpass(lat, lon, radius_m, kind, limit=None)
+                if everything is not None:
+                    elements = everything
+                else:
+                    complete = False
+
+        records = self._records_from_elements(elements, lat, lon)
+        # A list that may be missing the nearest station is used for this run but never written to disk
+        if records and complete:
+            try:
+                cache_file.write_text(json.dumps([r.model_dump() for r in records], indent=2))
+            except Exception:
+                pass
+        self._mem_cache[cache_key] = records
+        return records
+
+    def _fetch_overpass(self, lat: float, lon: float, radius_m: int, kind: StationKind, limit: int | None) -> list[dict] | None:
+        """Raw Overpass elements of `kind` within `radius_m`, at most `limit` of them; None when no server answered."""
         filters: list[str] = []
         if kind in ("fuel", "any", "both"):
             filters.append(f'node["amenity"="fuel"](around:{radius_m},{lat:.5f},{lon:.5f});')
@@ -564,11 +608,10 @@ class StationFinder:
         if kind in ("ev_dc_fast", "ev_l2", "any", "both"):
             filters.append(f'node["amenity"="charging_station"](around:{radius_m},{lat:.5f},{lon:.5f});')
             filters.append(f'way["amenity"="charging_station"](around:{radius_m},{lat:.5f},{lon:.5f});')
-
         if not filters:
             return []
-        ql = f"[out:json][timeout:8];({''.join(filters)});out center 30;"
-        elements: list[dict] = []
+        out_stmt = f"out center {int(limit)};" if limit else "out center;"
+        ql = f"[out:json][timeout:8];({''.join(filters)});{out_stmt}"
         from drivecycle_gen.progress import SimulationCancelled, check_active_cancelled
 
         for url in OVERPASS_URLS:
@@ -576,13 +619,16 @@ class StationFinder:
             try:
                 resp = requests.post(url, data={"data": ql}, timeout=(4.0, self.timeout_s))
                 resp.raise_for_status()
-                elements = resp.json().get("elements", [])
-                break
+                return list(resp.json().get("elements", []))
             except SimulationCancelled:
                 raise
             except Exception:
                 continue
+        return None
 
+    @staticmethod
+    def _records_from_elements(elements: list[dict], lat: float, lon: float) -> list[StationRecord]:
+        """Turn Overpass elements into station records, with `detour_km` measured from `(lat, lon)`."""
         records: list[StationRecord] = []
         for el in elements:
             tags = el.get("tags") or {}
@@ -618,12 +664,6 @@ class StationFinder:
                 )
             )
 
-        if records:
-            try:
-                cache_file.write_text(json.dumps([r.model_dump() for r in records], indent=2))
-            except Exception:
-                pass
-        self._mem_cache[cache_key] = records
         return records
 
     def find_nearest(

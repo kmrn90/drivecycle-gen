@@ -4234,3 +4234,118 @@ def test_regression_weather_and_traffic_follow_the_trip_not_the_departure():
     assert early_mph(216, 224) < noon_mph(216, 224) - 15.0
     assert len(early.metadata["traffic_profiles_en_route"]) >= 2, early.metadata["traffic_profiles_en_route"]
     assert early.metadata["traffic_profile"] in early.metadata["traffic_profiles_en_route"]
+
+
+def test_regression_station_search_is_not_cut_off_before_the_nearest(tmp_path: Path, monkeypatch) -> None:
+    """Overpass answers in ID order, so a limited result must never be taken for the full list of stations."""
+    import math
+    import re
+
+    from drivecycle_gen import stations as st_mod
+
+    lat0, lon0 = 40.0, -100.0  # open country, far from every curated station
+
+    def element(el_id: int, amenity: str, km_north: float, km_east: float, **tags: str) -> dict:
+        return {
+            "type": "node", "id": el_id,
+            "lat": lat0 + km_north / 111.32,
+            "lon": lon0 + km_east / (111.32 * math.cos(math.radians(lat0))),
+            "tags": {"amenity": amenity, **tags},
+        }
+
+    class FakeOverpass:
+        """Answers like the real service: what lies inside the radius, in ID order, cut to the `out` limit."""
+
+        def __init__(self, elements: list[dict]) -> None:
+            self.elements = sorted(elements, key=lambda e: e["id"])
+            self.queries: list[str] = []
+
+        def post(self, url, data=None, timeout=None):
+            ql = data["data"]
+            self.queries.append(ql)
+            limit = re.search(r"out center (\d+);", ql)
+            hits: dict[int, dict] = {}
+            for amenity, radius, q_lat, q_lon in re.findall(r'\["amenity"="(\w+)"\]\(around:(\d+),([-\d.]+),([-\d.]+)\)', ql):
+                for e in self.elements:
+                    if e["tags"]["amenity"] == amenity and st_mod._haversine_km(float(q_lat), float(q_lon), e["lat"], e["lon"]) * 1000.0 <= float(radius):
+                        hits[e["id"]] = e
+            found = [hits[k] for k in sorted(hits)]
+            if limit:
+                found = found[: int(limit.group(1))]
+
+            class Response:
+                def raise_for_status(self) -> None:
+                    return None
+
+                def json(self) -> dict:
+                    return {"elements": found}
+
+            return Response()
+
+    def nearest(elements: list[dict], kind: str, cache_name: str):
+        fake = FakeOverpass(elements)
+        monkeypatch.setattr(st_mod.requests, "post", fake.post)
+        finder = st_mod.StationFinder(cache_dir=tmp_path / cache_name, use_overpass=True)
+        return finder.find_nearest(lat0, lon0, kind=kind, max_radius_km=12.0), fake
+
+    # 400 long-standing fuel stations 2-9 km out, and a new one (highest ID) 20 m from the point
+    old_fuel = [element(i, "fuel", 2.0 + 7.0 * (i % 50) / 50.0, -3.0 + 6.0 * (i // 50) / 8.0, name=f"Old {i}") for i in range(1, 401)]
+    found, fake = nearest(old_fuel + [element(9000, "fuel", 0.02, 0.0, name="Corner Gas")], "fuel", "c1")
+    assert found is not None and found.name == "Corner Gas" and found.detour_km <= 0.05
+    assert not any(re.search(r"out center 30;", q) for q in fake.queries)
+
+    # kind='any': the early IDs are all fuel, the nearest station is a charger
+    found, _ = nearest(old_fuel + [element(9001, "charging_station", 0.3, 0.0, name="Plaza Charger")], "any", "c2")
+    assert found is not None and found.name == "Plaza Charger"
+
+    # DC fast: hundreds of slow chargers close by, the only fast one 5 km out with the newest ID
+    slow = [element(i, "charging_station", 0.2 + 2.5 * (i % 40) / 40.0, -1.0 + 2.0 * (i // 40) / 10.0, name=f"L2 {i}") for i in range(1, 401)]
+    found, _ = nearest(slow + [element(9002, "charging_station", 5.0, 0.0, name="Fast Hub", **{"socket:ccs:output": "150 kW"})], "ev_dc_fast", "c3")
+    assert found is not None and found.name == "Fast Hub" and 4.9 <= found.detour_km <= 5.1
+
+    # Outside cities one request is enough
+    found, fake = nearest([element(5, "fuel", 6.0, 0.0, name="Lonely Fuel")], "fuel", "c4")
+    assert found is not None and found.name == "Lonely Fuel" and len(fake.queries) == 1
+
+
+def test_regression_custom_regions_use_the_elevation_their_climate_normals_hold_at() -> None:
+    """A custom map route or city fleet in Denver must be as warm as the curated Colorado region, not 9 degC colder."""
+    from datetime import datetime
+
+    from drivecycle_gen.models import GeoPoint
+    from drivecycle_gen.regions import REGIONS
+    from drivecycle_gen.routing import build_dynamic_bbox_region
+    from drivecycle_gen.weather import climate_reference_elevation_m, get_corridor_temperature_model, get_temperature_model
+
+    july_3pm = datetime(2026, 7, 14, 15, 0)
+    denver = (39.74, -104.99, 1609.0)
+
+    def temp_c(region, mode: str) -> float:
+        model = get_temperature_model(
+            mode, reference_elevation_m=region.reference_elevation_m, seed=3,
+            lat=0.5 * (region.north + region.south), lon=0.5 * (region.east + region.west),
+        )
+        return model.temperature_at(july_3pm, elevation_m=denver[2], lat=denver[0], lon=denver[1])
+
+    curated = REGIONS["colorado_i70_corridor"]
+    custom = build_dynamic_bbox_region([
+        GeoPoint(id="a", name="a", lat=39.74, lon=-104.99), GeoPoint(id="b", name="b", lat=39.80, lon=-104.90),
+    ])
+    assert custom.reference_elevation_m == curated.reference_elevation_m == 1609.0
+    for mode in ("climatology", "denver_summer"):
+        assert abs(temp_c(custom, mode) - temp_c(curated, mode)) < 0.5, mode
+
+    assert climate_reference_elevation_m(42.33, -83.05) == 195.0   # Detroit
+    assert climate_reference_elevation_m(47.61, -122.33) == 50.0   # Seattle
+
+    # A cross-country corridor passes one region reference to every station; Denver's normals must still be
+    # lapsed from Denver's own elevation.
+    corridor = get_corridor_temperature_model(
+        [(42.33, -83.05), (41.26, -95.94), (39.74, -104.99), (36.17, -115.14)],
+        mode="climatology", reference_elevation_m=REGIONS["us_cross_country"].reference_elevation_m, seed=3,
+    )
+    by_zone = {model.name: model.reference_elevation_m for _, _, model in corridor.stations}
+    assert by_zone == {"climatology": 195.0, "climatology_denver": 1609.0}, by_zone
+    # Denver sits between a Great Lakes and a Front Range station here, so it is blended, but no longer ~9 degC low
+    in_denver = corridor.temperature_at(july_3pm, elevation_m=denver[2], lat=denver[0], lon=denver[1])
+    assert abs(in_denver - temp_c(curated, "climatology")) < 4.5

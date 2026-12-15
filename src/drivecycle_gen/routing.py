@@ -25,6 +25,7 @@ from drivecycle_gen.elevation import (
 )
 from drivecycle_gen.models import GeoPoint, RegionSpec, Route, RouteSegment, RoutingCostConfig
 from drivecycle_gen.progress import check_active_cancelled
+from drivecycle_gen.weather import climate_reference_elevation_m
 
 _OSMNX_LOCK = threading.Lock()
 
@@ -1119,7 +1120,7 @@ def build_dynamic_bbox_region(
         east=east,
         west=west,
         default_season="detroit_spring",
-        reference_elevation_m=250.0,
+        reference_elevation_m=climate_reference_elevation_m(0.5 * (south + north), 0.5 * (west + east)),
         bottlenecks=matched_bns,
         anchors=anchors,
     )

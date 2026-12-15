@@ -20,6 +20,7 @@ from drivecycle_gen.personas import FLEET_ARCHETYPES, sample_weighted_key
 from drivecycle_gen.progress import check_active_cancelled, get_active_progress
 from drivecycle_gen.regions import REGIONS
 from drivecycle_gen.stations import OVERPASS_URLS, StationFinder
+from drivecycle_gen.weather import climate_reference_elevation_m
 
 _EARTH_KM = 6371.0
 _USER_AGENT = "drivecycle-gen/0.1 (https://github.com/kmrn90/drivecycle-gen; MIT)"
@@ -771,7 +772,7 @@ def build_city_fleet_region(
         south=round(south, 5),
         east=round(east, 5),
         west=round(west, 5),
-        reference_elevation_m=220.0,
+        reference_elevation_m=climate_reference_elevation_m(float(center_lat), float(center_lon)),
         anchors=anchors,
         bottlenecks=matching_bns,
     )
