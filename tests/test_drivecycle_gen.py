@@ -5921,11 +5921,12 @@ def test_regression_low_severity_web_findings(tmp_path: Path) -> None:
             assert (" --no-plug" in cmd) == (params["stop_mode"] in ("park", "refuel")), preset["preset_id"]
     assert demo["sample_fleet"]["cli_command"].endswith("--dt 0.35")
 
-    # W29: every supported Python is tested, and the site is published only from a commit that passes
+    # W29: the oldest supported Python is tested, and the site is published only from a commit that passes.
+    # The merge rule on main waits for a check named exactly "pytest".
     ci = (root / ".github" / "workflows" / "ci.yml").read_text()
     pages = (root / ".github" / "workflows" / "pages.yml").read_text()
-    assert 'python-version: ["3.11", "3.12"]' in ci and "workflow_call:" in ci
-    assert 'requires-python = ">=3.11"' in (root / "pyproject.toml").read_text()
+    assert 'python-version: "3.12"' in ci and "\n    name: pytest\n" in ci and "workflow_call:" in ci
+    assert 'requires-python = ">=3.12"' in (root / "pyproject.toml").read_text()
     assert "uses: ./.github/workflows/ci.yml" in pages and "needs: test" in pages
     assert "enablement: true\n" not in pages.replace('("enablement: true")', "")
 

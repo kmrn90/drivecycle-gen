@@ -6,7 +6,7 @@ cd "$(dirname "$0")" || exit 1
 PATH="$PATH:$HOME/.local/bin:$HOME/.cargo/bin:/opt/homebrew/bin:/usr/local/bin"
 py=.venv/bin/python
 stamp=.venv/installed-from
-supported='import sys; sys.exit(sys.version_info < (3, 11))'
+supported='import sys; sys.exit(sys.version_info < (3, 12))'
 
 fail() {
   printf '\n%s\n' "$1" >&2
@@ -26,12 +26,12 @@ if [ ! -x "$py" ] || [ "$want" != "$(cat "$stamp" 2>/dev/null)" ]; then
   if ! "$py" -c "$supported" 2>/dev/null; then
     rm -rf .venv
     if command -v uv >/dev/null; then
-      uv venv --python '>=3.11' .venv || fail "Could not create the Python environment."
+      uv venv --python '>=3.12' .venv || fail "Could not create the Python environment."
     else
-      for base in python3 python3.14 python3.13 python3.12 python3.11 ''; do
+      for base in python3 python3.14 python3.13 python3.12 ''; do
         [ -z "$base" ] || ! "$base" -c "$supported" 2>/dev/null || break
       done
-      [ -n "$base" ] || fail "DriveCycle Studio needs Python 3.11 or newer: https://www.python.org/downloads/"
+      [ -n "$base" ] || fail "DriveCycle Studio needs Python 3.12 or newer: https://www.python.org/downloads/"
       "$base" -m venv .venv || fail "Could not create the Python environment."
     fi
   fi

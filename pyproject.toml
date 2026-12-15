@@ -9,7 +9,7 @@ description = "Map-based synthetic vehicle drive cycle, road-trip, and multi-day
 readme = "README.md"
 license = { file = "LICENSE" }
 authors = [{ name = "kmrn90" }]
-requires-python = ">=3.11"
+requires-python = ">=3.12"
 keywords = [
     "drive-cycle",
     "automotive",
@@ -26,7 +26,6 @@ classifiers = [
     "Intended Audience :: Science/Research",
     "License :: OSI Approved :: MIT License",
     "Programming Language :: Python :: 3",
-    "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
     "Topic :: Scientific/Engineering",
 ]

@@ -8,7 +8,7 @@ set "PATH=%PATH%;%USERPROFILE%\.local\bin"
 set "PY=.venv\Scripts\python.exe"
 set "STAMP=.venv\installed-from"
 set "WANT=%TEMP%\drivecycle-gen-%RANDOM%%RANDOM%.txt"
-set "SUPPORTED=import sys; sys.exit(sys.version_info < (3, 11))"
+set "SUPPORTED=import sys; sys.exit(sys.version_info < (3, 12))"
 
 rem Set up again if the dependencies changed or the folder was moved
 (cd & type pyproject.toml) > "%WANT%"
@@ -26,14 +26,14 @@ where uv >nul 2>&1 && set "HAVE_UV=1"
 "%PY%" -c "%SUPPORTED%" >nul 2>&1 && goto install
 if exist .venv rmdir /s /q .venv
 if defined HAVE_UV (
-  uv venv --python ">=3.11" .venv || goto failed
+  uv venv --python ">=3.12" .venv || goto failed
   goto install
 )
 set "BASE="
 py -3 -c "%SUPPORTED%" >nul 2>&1 && set "BASE=py -3"
 if not defined BASE python -c "%SUPPORTED%" >nul 2>&1 && set "BASE=python"
 if not defined BASE (
-  echo DriveCycle Studio needs Python 3.11 or newer: https://www.python.org/downloads/
+  echo DriveCycle Studio needs Python 3.12 or newer: https://www.python.org/downloads/
   goto failed
 )
 %BASE% -m venv .venv || goto failed

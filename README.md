@@ -24,7 +24,7 @@ Download the repository (**Code → Download ZIP**, then unpack it, or `git clon
 | Windows | `Launch DriveCycle Studio.bat` |
 | Linux | `launch.sh` (in most file managers: right-click, **Run as a Program**) |
 
-The first start needs a network connection. It creates `.venv` in the folder, installs the package there with [uv](https://docs.astral.sh/uv/) if you have it and with Python 3.11 or newer and `pip` otherwise, and opens DriveCycle Studio in your browser. This takes a minute or two; later starts take a second or two. To stop it, close its browser tab or window: the app ends about three seconds after its last tab is gone, and a simulation still running is cancelled. A second double-click while it is running opens another tab of the same app.
+The first start needs a network connection. It creates `.venv` in the folder, installs the package there with [uv](https://docs.astral.sh/uv/) if you have it and with Python 3.12 or newer and `pip` otherwise, and opens DriveCycle Studio in your browser. This takes a minute or two; later starts take a second or two. To stop it, close its browser tab or window: the app ends about three seconds after its last tab is gone, and a simulation still running is cancelled. A second double-click while it is running opens another tab of the same app.
 
 If macOS blocks a launcher from a downloaded ZIP, allow it under **System Settings → Privacy & Security → Open Anyway**. On Windows, choose **More info → Run anyway**.
 
