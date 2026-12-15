@@ -15,6 +15,7 @@ import numpy as np
 import requests
 from scipy.signal import savgol_filter
 
+from drivecycle_gen.cachefile import read_json_cache, write_json_cache
 from drivecycle_gen.progress import SimulationCancelled, check_active_cancelled, sleep_or_cancel
 
 
@@ -100,6 +101,12 @@ _NEXT_REQUEST_SLOT: dict[str, float] = {}
 _METRO_DETROIT_BOUNDS = (41.9, 43.1, -84.1, -82.4)  # lat_min, lat_max, lon_min, lon_max
 
 
+# Most points one elevation lookup sends to the service; longer routes are sampled along their length
+_MAX_QUERY_POINTS = 380
+# Largest share of points a dataset may leave empty and still be used (the gaps are interpolated)
+_MAX_MISSING_SHARE = 0.10
+
+
 class OpenTopoDataProvider(ElevationProvider):
     """SRTM/NED elevation queries via OpenTopoData with local JSON disk caching.
 
@@ -142,7 +149,11 @@ class OpenTopoDataProvider(ElevationProvider):
 
     def _cache_key(self, coords: list[tuple[float, float]]) -> str:
         rounded = [(round(lat, 5), round(lon, 5)) for lat, lon in coords]
-        payload = json.dumps({"dataset": self.dataset, "coords": rounded}, separators=(",", ":"))
+        key: dict[str, object] = {"dataset": self.dataset, "coords": rounded}
+        if len(coords) > _MAX_QUERY_POINTS:
+            # Long routes are sampled; files written when sampling went by node count are not reused
+            key["sampling"] = "distance"
+        payload = json.dumps(key, separators=(",", ":"))
         return hashlib.sha256(payload.encode()).hexdigest()[:20]
 
     def _count(self, kind: str) -> None:
@@ -160,7 +171,10 @@ class OpenTopoDataProvider(ElevationProvider):
             sleep_or_cancel(slot - now)
 
     def _request_batch(self, ds: str, chunk: list[tuple[float, float]]) -> list[float]:
-        """Fetch one batch, retrying rate limits / server errors / network errors with backoff."""
+        """Fetch one batch, retrying rate limits / server errors / network errors with backoff.
+
+        Points without data are returned as NaN.
+        """
         url = f"{self.base_url}/{ds}"
         locations = "|".join(f"{lat:.5f},{lon:.5f}" for lat, lon in chunk)
         attempt = 0
@@ -184,9 +198,11 @@ class OpenTopoDataProvider(ElevationProvider):
                     raise _NoCoverage(f"HTTP {status} from {ds}")
                 else:
                     raw = [r.get("elevation") for r in resp.json().get("results", [])]
-                    if len(raw) != len(chunk) or any(v is None for v in raw):
+                    if len(raw) != len(chunk):
                         raise _NoCoverage(f"incomplete elevation response from {ds}")
-                    return [float(v) for v in raw]
+                    # A point the dataset has no value for comes back as null; the caller decides whether
+                    # the gaps are few enough to fill from the neighbouring points
+                    return [math.nan if v is None else float(v) for v in raw]
             except (requests.exceptions.ConnectionError, requests.exceptions.Timeout) as exc:
                 reason = f"{type(exc).__name__} from {ds}"
             if attempt >= len(self.retry_delays_s):
@@ -240,8 +256,8 @@ class OpenTopoDataProvider(ElevationProvider):
             return np.zeros(0, dtype=float)
 
         cache_file = self.cache_dir / f"{self.dataset}_{self._cache_key(coords)}.json"
-        if cache_file.exists():
-            data = json.loads(cache_file.read_text())
+        data = read_json_cache(cache_file)
+        if isinstance(data, dict) and isinstance(data.get("elevations"), list) and len(data["elevations"]) == len(coords):
             self._count("cached")
             return np.asarray(data["elevations"], dtype=float)
 
@@ -250,14 +266,24 @@ class OpenTopoDataProvider(ElevationProvider):
 
         # OpenTopoData allows up to 100 locations/request (1 req/s public limit).
         # Sample up to 380 points across at most 4 chunked batches for crisp mountain DEM resolution.
-        max_pts = 380
-        if len(coords) > max_pts:
-            idx = np.linspace(0, len(coords) - 1, max_pts).round().astype(int)
-            idx = np.unique(idx)
+        # Distance along the route, so a long route is sampled evenly along the road (not every k-th node,
+        # which bunches the samples where nodes are dense) and the gaps are filled in by distance.
+        lat_arr = np.radians(np.asarray([c[0] for c in coords], dtype=float))
+        lon_arr = np.radians(np.asarray([c[1] for c in coords], dtype=float))
+        step_m = 6_371_000.0 * np.hypot(np.diff(lat_arr), np.diff(lon_arr) * np.cos(0.5 * (lat_arr[1:] + lat_arr[:-1])))
+        dist_m = np.concatenate([[0.0], np.cumsum(step_m)])
+        if len(coords) > _MAX_QUERY_POINTS and dist_m[-1] > 0.0:
+            targets = np.linspace(0.0, dist_m[-1], _MAX_QUERY_POINTS)
+            right = np.clip(np.searchsorted(dist_m, targets), 1, len(coords) - 1)
+            nearest = np.where(targets - dist_m[right - 1] <= dist_m[right] - targets, right - 1, right)
+            idx = np.unique(np.concatenate([[0], nearest, [len(coords) - 1]]))
             query_coords = [coords[i] for i in idx]
         else:
             idx = np.arange(len(coords))
             query_coords = coords
+        # Positions to interpolate over: distance where the points are spread out, node order otherwise
+        # (a list of repeated points has no distance to go by)
+        pos = dist_m if dist_m[-1] > 0.0 and np.all(np.diff(dist_m[idx]) > 0.0) else np.arange(len(coords), dtype=float)
 
         max_lat = max(abs(lat) for lat, _ in query_coords)
         datasets_to_try = [self.dataset]
@@ -290,8 +316,18 @@ class OpenTopoDataProvider(ElevationProvider):
                 self.last_failure = f"{type(exc).__name__} from {ds}"
                 continue
             queried = np.asarray(queried_all, dtype=float)
-            elevs = np.interp(np.arange(len(coords)), idx, queried)
-            cache_file.write_text(json.dumps({"elevations": elevs.tolist(), "dataset": ds}))
+            known = np.isfinite(queried)
+            if known.sum() < max(1, math.ceil((1.0 - _MAX_MISSING_SHARE) * len(queried))):
+                # Mostly empty: this dataset does not cover the route, try the next one
+                self.last_failure = f"{int((~known).sum())} of {len(queried)} points have no elevation in {ds}"
+                continue
+            # A few gaps (a void in the DEM, a point just off the coast) are filled from the points around
+            # them rather than throwing away the whole dataset for a coarser one
+            elevs = np.interp(pos, pos[idx][known], queried[known])
+            try:
+                write_json_cache(cache_file, {"elevations": elevs.tolist(), "dataset": ds})
+            except OSError:
+                pass
             self._count("primary" if ds == self.dataset else "other_dataset")
             return elevs
         return self._substitute_terrain(coords, reference_elevation_m)

@@ -4473,7 +4473,7 @@ def test_regression_cli_says_when_it_drops_or_replaces_something(tmp_path: Path,
 
     cache = tmp_path / "cache"
     with pytest.warns(UserWarning, match="Could not load the street map"):
-        basemap = extract_vector_basemap(METRO_DETROIT_NORTH, cache_dir=cache, provider=OfflineProvider(cache_dir=cache))
+        basemap = extract_vector_basemap(METRO_DETROIT_NORTH, cache_dir=cache, provider=OfflineProvider(cache_dir=cache), allow_download=True)
     assert basemap["layers"] == {"0": [], "1": [], "2": [], "3": []} and len(basemap["anchors"]) == len(METRO_DETROIT_NORTH.anchors)
     assert not (cache / "metro_detroit_north_basemap.json").exists(), "the stand-in basemap is not cached"
 
@@ -4817,3 +4817,405 @@ def test_regression_fleet_towing_template_zip_paths_and_worker_failures() -> Non
         assert not any(p.is_alive() for p in procs)
     finally:
         pool.shutdown(wait=False, cancel_futures=True)
+
+
+class _FakeHttp:
+    """Minimal stand-in for a `requests` response."""
+
+    def __init__(self, status: int, payload=None, headers: dict | None = None) -> None:
+        self.status_code = status
+        self.ok = status < 400
+        self._payload = payload
+        self.headers = headers or {}
+
+    def json(self):
+        if self._payload is None:
+            raise ValueError("not JSON")
+        return self._payload
+
+
+def test_regression_odd_speed_tags_unreachable_points_and_osrm_errors(tmp_path: Path, monkeypatch) -> None:
+    """Bad maxspeed tags get the class default, and a route that cannot be found says so in plain words."""
+    import pytest
+
+    import drivecycle_gen.routing as routing_mod
+    from drivecycle_gen.routing import NoRouteError, OSRMRouteProvider
+
+    # Speed tags that are not a usable speed fall back to the road class (primary: 45 mph)
+    default = 45.0 * 0.44704
+    for tag in ("0", "walk", True, "none", "signals", "-5", "999", None, "", "DE:urban"):
+        assert parse_maxspeed_mps(tag, "primary") == default, tag
+    assert abs(parse_maxspeed_mps("50 km/h", "primary") - 50 / 3.6) < 1e-9
+    assert abs(parse_maxspeed_mps(["25 mph", "35 mph"], "primary") - 25 * 0.44704) < 1e-9
+    assert abs(parse_maxspeed_mps("walk;30 mph", "primary") - 30 * 0.44704) < 1e-9
+    assert abs(parse_maxspeed_mps(40, "primary") - 40 / 3.6) < 1e-9
+
+    def line_graph(maxspeed) -> nx.MultiDiGraph:
+        G = nx.MultiDiGraph()
+        for i in range(4):
+            G.add_node(i, y=42.50 + 0.01 * i, x=-83.10)
+        for u, v in ((0, 1), (1, 2), (2, 3)):
+            G.add_edge(u, v, length=1100.0, highway="primary", maxspeed=maxspeed, name="Main")
+            G.add_edge(v, u, length=1100.0, highway="primary", maxspeed=maxspeed, name="Main")
+        # A second piece of road with no link to the first
+        G.add_node(10, y=42.60, x=-83.10)
+        G.add_node(11, y=42.61, x=-83.10)
+        G.add_edge(10, 11, length=1100.0, highway="primary", name="Island Rd")
+        G.add_edge(11, 10, length=1100.0, highway="primary", name="Island Rd")
+        return G
+
+    a = GeoPoint(id="a", name="Start", lat=42.50, lon=-83.10)
+    b = GeoPoint(id="b", name="End", lat=42.53, lon=-83.10)
+    island = GeoPoint(id="island", name="Island", lat=42.61, lon=-83.10)
+    # maxspeed="0" used to fail route construction with a pydantic error
+    route = OSMnxRouteProvider(graph=line_graph("0")).route(a, b, METRO_DETROIT_NORTH)
+    assert {round(seg.speed_limit_mps, 4) for seg in route.segments} == {round(default, 4)}
+    # An unreachable destination used to leak networkx.NetworkXNoPath ("No path between 0 and 11")
+    for penalties in (True, False):
+        prov = OSMnxRouteProvider(graph=line_graph("35 mph"), use_turn_and_signal_penalties=penalties)
+        with pytest.raises(NoRouteError, match="No drivable route from 'Start' .* to 'Island' .* not connected"):
+            prov.route(a, island, METRO_DETROIT_NORTH)
+    assert issubclass(NoRouteError, ValueError), "reported as a problem with the input, not a crash"
+
+    # OSRM: the error body is read before the HTTP status, a busy server is retried, HTML is not parsed as JSON
+    answers: list[_FakeHttp] = []
+    asked: list[str] = []
+
+    def fake_get(url, **kwargs):
+        asked.append(url)
+        return answers.pop(0)
+
+    waits: list[float] = []
+    monkeypatch.setattr(routing_mod.requests, "get", fake_get)
+    monkeypatch.setattr(routing_mod, "sleep_or_cancel", lambda s: waits.append(float(s)))
+    osrm = OSRMRouteProvider(cache_dir=tmp_path / "cache")
+
+    answers[:] = [_FakeHttp(400, {"code": "NoRoute", "message": "Impossible route between points"})]
+    with pytest.raises(NoRouteError, match="No drivable route from 'Start' .* Impossible route between points"):
+        osrm._fetch_osrm_json([a, b])
+    answers[:] = [_FakeHttp(200, None)]  # an HTML error page served with status 200
+    with pytest.raises(RuntimeError, match="HTTP 200 without a route"):
+        osrm._fetch_osrm_json([a, b])
+    answers[:] = [_FakeHttp(429, None)] * 3
+    with pytest.raises(RuntimeError, match="rate limited"):
+        osrm._fetch_osrm_json([a, b])
+    assert len(waits) == 2 and not list(osrm.cache_dir.glob("*.json")), "failures are retried, and never cached"
+
+    good = {"code": "Ok", "routes": [{"legs": []}]}
+    answers[:] = [_FakeHttp(429, {"message": "Too Many Requests"}, {"Retry-After": "7"}), _FakeHttp(200, good)]
+    waits.clear()
+    assert osrm._fetch_osrm_json([a, b]) == good and waits == [7.0]
+    (cache_file,) = osrm.cache_dir.glob("osrm_*.json")
+    asked.clear()
+    assert osrm._fetch_osrm_json([a, b]) == good and asked == [], "the answer is served from the cache"
+
+    # A cache file cut short by an interrupted run is fetched again instead of failing every later call
+    cache_file.write_text(cache_file.read_text()[:9])
+    answers[:] = [_FakeHttp(200, good)]
+    assert osrm._fetch_osrm_json([a, b]) == good and len(asked) == 1
+    assert json_loads_file(cache_file) == good
+
+
+def json_loads_file(path: Path):
+    import json
+
+    return json.loads(path.read_text())
+
+
+def test_regression_cache_files_recover_and_offline_search_is_not_kept(tmp_path: Path, monkeypatch) -> None:
+    """Cache files are written whole or not at all, a damaged one is refetched, and offline answers are not stored."""
+    import requests
+
+    import drivecycle_gen.geocoding as geocoding_mod
+    from drivecycle_gen.cachefile import read_json_cache, write_json_cache
+    from drivecycle_gen.elevation import OpenTopoDataProvider
+    from drivecycle_gen.map_view import extract_vector_basemap
+
+    # The helper: nothing is left behind by a failed write, and an unreadable file reads as "not cached"
+    target = tmp_path / "c" / "data.json"
+    write_json_cache(target, {"a": 1})
+    assert read_json_cache(target) == {"a": 1}
+    try:
+        write_json_cache(target, {"a": {1, 2}})  # a set cannot be written as JSON
+    except TypeError:
+        pass
+    assert read_json_cache(target) == {"a": 1} and [f.name for f in target.parent.iterdir()] == ["data.json"]
+    target.write_text('{"a": [1, 2')
+    assert read_json_cache(target) is None and not target.exists()
+    assert read_json_cache(tmp_path / "c" / "missing.json") is None
+
+    # Elevation: a truncated file used to raise JSONDecodeError on every later lookup
+    coords = [(40.0 + 0.001 * i, -105.0) for i in range(6)]
+    calls, _ = _patch_elevation_service(monkeypatch, lambda ds, n, k: _dem_ok(ds, n))
+    dem = OpenTopoDataProvider(cache_dir=tmp_path / "elev", min_request_interval_s=0.0)
+    first = dem.get_elevations(coords)
+    (elev_file,) = (tmp_path / "elev").rglob("*.json")
+    elev_file.write_text(elev_file.read_text()[:15])
+    assert list(dem.get_elevations(coords)) == list(first) and len(calls) == 2
+    assert list(dem.get_elevations(coords)) == list(first) and len(calls) == 2, "and it is cached again"
+
+    # Basemap: the same for the map viewer's cached background
+    bm_cache = tmp_path / "bm"
+    bm_cache.mkdir()
+    (bm_cache / "metro_detroit_north_basemap.json").write_text('{"region": "metro_detr')
+    basemap = extract_vector_basemap(METRO_DETROIT_NORTH, cache_dir=bm_cache, provider=OSMnxRouteProvider(graph=_build_synthetic_detroit_graph()))
+    assert sum(len(v) for v in basemap["layers"].values()) > 0
+    assert json_loads_file(bm_cache / "metro_detroit_north_basemap.json") == basemap
+
+    # Geocoder: built-in anchors offered while offline used to be stored for good, hiding real results later
+    def offline(*args, **kwargs):
+        raise requests.exceptions.ConnectionError("offline")
+
+    monkeypatch.setattr(geocoding_mod.requests, "get", offline)
+    while_offline = geocoding_mod.geocode_search("troy", cache_dir=tmp_path / "geo", limit=5)
+    assert while_offline and {r["source"] for r in while_offline} == {"anchor"}
+    assert not list((tmp_path / "geo").rglob("search_*.json"))
+
+    feature = {"geometry": {"coordinates": [-73.69, 42.73]}, "properties": {"name": "Troy", "state": "New York", "country": "United States", "osm_key": "place", "osm_value": "city"}}
+    monkeypatch.setattr(geocoding_mod.requests, "get", lambda *a, **k: _FakeHttp(200, {"features": [feature]}))
+    online = geocoding_mod.geocode_search("troy", cache_dir=tmp_path / "geo", limit=5)
+    assert online[0]["source"] == "photon" and abs(online[0]["lat"] - 42.73) < 1e-6
+    monkeypatch.setattr(geocoding_mod.requests, "get", offline)
+    assert geocoding_mod.geocode_search("troy", cache_dir=tmp_path / "geo", limit=5) == online, "a real answer is kept"
+
+
+def test_regression_elevation_samples_long_routes_by_distance_and_fills_gaps(tmp_path: Path, monkeypatch) -> None:
+    """A long route is sampled along the road, and a single missing value does not discard the dataset."""
+    import drivecycle_gen.elevation as elevation_mod
+    from drivecycle_gen.elevation import OpenTopoDataProvider
+
+    # A constant 5% climb with very uneven node spacing (15 m in town, 400 m on the open road), 1,500 nodes.
+    # Sampling every k-th node and interpolating by node count reported grades from 1.4% to over 100%.
+    rng = np.random.default_rng(1)
+    dist = np.concatenate([[0.0], np.cumsum(rng.choice([15.0, 400.0], 1499))])
+    coords = [(40.0 + d / 111_194.9, -100.0) for d in dist]
+    asked: list[int] = []
+
+    def slope(url, json=None, timeout=None, **kwargs):
+        pts = [float(p.split(",")[0]) for p in json["locations"].split("|")]
+        asked.append(len(pts))
+        return _FakeElevationResponse(200, [{"elevation": 1000.0 + 0.05 * (lat - 40.0) * 111_194.9} for lat in pts])
+
+    monkeypatch.setattr(elevation_mod.requests, "post", slope)
+    dem = OpenTopoDataProvider(cache_dir=tmp_path / "elev", min_request_interval_s=0.0)
+    elev = dem.get_elevations(coords)
+    assert sum(asked) <= 380
+    grades = np.diff(elev) / np.diff(dist) * 100.0
+    assert float(np.max(np.abs(elev - (1000.0 + 0.05 * dist)))) < 0.5
+    assert 4.8 < float(grades.min()) <= float(grades.max()) < 5.2, (grades.min(), grades.max())
+
+    # One null among 20 points: the value is filled from its neighbours. It used to throw away the 10 m
+    # dataset and store the 90 m one in its place.
+    def one_void(dataset, n, call_no):
+        base = {"ned10m": 1609.0, "srtm90m": 900.0}[dataset]
+        return _FakeElevationResponse(200, [{"elevation": None if i == 3 else base + 2.0 * i} for i in range(n)])
+
+    calls, _ = _patch_elevation_service(monkeypatch, one_void)
+    short = [(39.7 + 0.001 * i, -105.0) for i in range(20)]
+    dem2 = OpenTopoDataProvider(cache_dir=tmp_path / "elev2", min_request_interval_s=0.0)
+    filled = dem2.get_elevations(short)
+    assert calls == ["ned10m"] and dem2.lookup_stats["primary"] == 1
+    assert np.allclose(filled, 1609.0 + 2.0 * np.arange(20))
+
+    # A dataset that is mostly empty here still gives way to the next one
+    def no_coverage(dataset, n, call_no):
+        if dataset == "ned10m":
+            return _FakeElevationResponse(200, [{"elevation": None if i % 2 else 5.0} for i in range(n)])
+        return _dem_ok(dataset, n)
+
+    calls, _ = _patch_elevation_service(monkeypatch, no_coverage)
+    dem3 = OpenTopoDataProvider(cache_dir=tmp_path / "elev3", min_request_interval_s=0.0)
+    assert float(dem3.get_elevations(short)[0]) == 1500.0 and calls == ["ned10m", "srtm90m"]
+
+
+def test_regression_station_lookup_radius_cells_outages_and_charger_tags(tmp_path: Path) -> None:
+    """The station search honours the radius asked for, forgets an outage, and reads charger tags correctly."""
+    from drivecycle_gen.stations import StationFinder, _parse_plugs, _parse_power_kw
+
+    # Charger output tags
+    assert _parse_power_kw({"socket:type2_combo:output": "2 x 150 kW"}) == 150.0  # was 2 kW
+    assert _parse_power_kw({"socket:type2:output": "3x22kW"}) == 22.0
+    assert _parse_power_kw({"socket:type2:output": "150000"}) == 150.0  # watts; was 150,000 kW
+    assert _parse_power_kw({"maxpower": "22000"}) == 22.0
+    assert _parse_power_kw({"socket:ccs:output": "50 kW;150 kW"}) == 150.0
+    assert _parse_power_kw({"socket:type2:output": "11000 W"}) == 11.0
+    assert _parse_power_kw({"maxpower": "7.4"}) == 7.4
+    assert _parse_power_kw({"charging_station:output": "350kW"}) == 350.0
+    # "This station has no CHAdeMO socket" is not a DC fast charger (it was read as 150 kW)
+    assert _parse_power_kw({"socket:chademo": "no"}) == 7.2 and _parse_plugs({"socket:chademo": "no"}, False) == ["CCS1"]
+    assert _parse_power_kw({"socket:type1_combo": "0"}) == 7.2
+    assert _parse_power_kw({"socket:chademo": "2"}) == 150.0 and _parse_plugs({"socket:chademo": "2"}, False) == ["CHAdeMO"]
+    assert _parse_plugs({"name": "Tesla Supercharger", "socket:type1": "no"}, False) == ["NACS"]
+
+    asked: list[tuple[float, float, int]] = []
+
+    class Finder(StationFinder):
+        answer: list | None = []
+
+        def _fetch_overpass(self, lat, lon, radius_m, kind, limit):
+            asked.append((lat, lon, radius_m))
+            return self.answer
+
+    # The radius asked for is the radius searched: 20, 28 and 35 km were all cut to 15 km
+    finder = Finder(cache_dir=tmp_path / "st")
+    for km in (12.0, 20.0, 28.0, 35.0):
+        finder.find_nearest(46.0 + km / 100.0, -100.0, kind="fuel", max_radius_km=km)
+    assert [r for _, _, r in asked] == [12_800, 20_800, 28_800, 35_800]
+
+    # A fuel station 30 km out is found when 35 km is asked for (the scheduler's last resort)
+    far = {"type": "node", "id": 7, "lat": 48.27, "lon": -100.0, "tags": {"amenity": "fuel", "name": "Far Fuel"}}
+    finder.answer = [far]
+    found = finder.find_nearest(48.0, -100.0, kind="fuel", max_radius_km=35.0)
+    assert found is not None and found.name == "Far Fuel" and 29.0 < found.detour_km < 31.0
+    assert finder.find_nearest(48.0, -100.0, kind="fuel", max_radius_km=12.0) is None
+
+    # Points in the same cache cell share one answer, fetched around the cell centre with a margin, so it
+    # holds for each of them; distances are measured from the point that asked
+    asked.clear()
+    near = {"type": "node", "id": 1, "lat": 46.005, "lon": -100.0, "tags": {"amenity": "fuel", "name": "A"}}
+    finder.answer = [near]
+    north = finder.find_nearest(46.0049, -100.0, kind="fuel")
+    south = finder.find_nearest(45.9951, -100.0, kind="fuel")
+    assert asked == [(46.0, -100.0, 12_800)]
+    assert north.detour_km == 0.01 and south.detour_km == 1.1
+    assert len(list((tmp_path / "st").rglob("ov3_46.00_-100.00_fuel_12000.json"))) == 1
+
+    # No server answering is not "no stations here": it used to be remembered for the life of the finder
+    asked.clear()
+    outage = Finder(cache_dir=tmp_path / "st2")
+    outage.answer = None
+    assert outage.find_nearest(47.0, -100.0, kind="fuel") is None
+    assert outage.find_nearest(47.0, -100.0, kind="fuel") is None and len(asked) == 1, "no hammering during the outage"
+    outage.answer = [{"type": "node", "id": 2, "lat": 47.001, "lon": -100.0, "tags": {"amenity": "fuel", "name": "B"}}]
+    outage._outage_until = 0.0  # the cooldown has passed
+    assert outage.find_nearest(47.0, -100.0, kind="fuel").name == "B"
+
+
+def test_regression_city_pois_cache_order_and_curated_fleet_regions(tmp_path: Path, monkeypatch) -> None:
+    """Place discovery is repeatable and cached consistently; curated fleets stay in their own metro area."""
+    import json
+    import random
+    import time
+
+    import requests
+
+    import drivecycle_gen.city_fleet as city_fleet_mod
+    from drivecycle_gen import US_CROSS_COUNTRY
+    from drivecycle_gen.city_fleet import _haversine_km, discover_city_pois, expand_curated_fleet_region
+
+    def no_overpass(*args, **kwargs):
+        raise requests.exceptions.ConnectionError("offline")
+
+    monkeypatch.setattr(city_fleet_mod.requests, "post", no_overpass)
+
+    # A cached set for another centre is cut to the area asked for (a workplace 75.7 km out was returned)
+    cdir = tmp_path / "poi" / "city_pois"
+    cdir.mkdir(parents=True)
+    other_centre = {
+        "center_lat": 42.5, "center_lon": -83.1, "radius_km": 60, "source": "osm_photon",
+        "workplaces": [{"name": "Far Works", "lat": 43.03, "lon": -83.1, "category": "office"}, {"name": "Near Works", "lat": 42.36, "lon": -83.06, "category": "office"}],
+        "stores": [{"name": "Far Store", "lat": 42.5, "lon": -83.1, "category": "mall"}],
+        "neighborhoods": [],
+    }
+    (cdir / "pois_other.json").write_text(json.dumps(other_centre))
+    offline = discover_city_pois(42.35, -83.05, radius_km=10.0, cache_dir=tmp_path / "poi", use_overpass=False)
+    assert [w["name"] for w in offline["workplaces"]] == ["Near Works"] and offline["stores"] == []
+    assert (offline["center_lat"], offline["center_lon"], offline["radius_km"]) == (42.35, -83.05, 10.0)
+
+    # What is written to the cache is read back: a city with offices but no stores repeated all 29 queries
+    queries: list[str] = []
+
+    def offices_only(q, bbox, tag, limit, timeout):
+        queries.append(q)
+        return [{"name": f"Office {q}", "lat": 45.0 + 0.01 * (len(queries) % 7), "lon": -93.0, "category": "office"}] if tag == "office" else []
+
+    monkeypatch.setattr(city_fleet_mod, "_photon_bbox_query", offices_only)
+    first = discover_city_pois(45.0, -93.0, radius_km=10.0, cache_dir=tmp_path / "poi2")
+    assert len(queries) == 29 and first["workplaces"] and not first["stores"]
+    assert discover_city_pois(45.0, -93.0, radius_km=10.0, cache_dir=tmp_path / "poi2") == first and len(queries) == 29
+
+    # A run where the search service mostly failed is used but not kept as the city's place list
+    def flaky(q, bbox, tag, limit, timeout):
+        return [{"name": "Lone Office", "lat": 45.0, "lon": -93.0, "category": "office"}] if q == "tech" else None
+
+    monkeypatch.setattr(city_fleet_mod, "_photon_bbox_query", flaky)
+    partial = discover_city_pois(44.0, -93.0, radius_km=10.0, cache_dir=tmp_path / "poi3")
+    assert [w["name"] for w in partial["workplaces"]] == ["Lone Office"]
+    assert not list((tmp_path / "poi3" / "city_pois").glob("*.json"))
+
+    # The same places whatever order the answers arrive in (results were appended as threads finished)
+    def slow(q, bbox, tag, limit, timeout):
+        time.sleep(random.random() * 0.01)
+        shift = sum(map(ord, q)) % 11
+        return [{"name": f"{q} {i}", "lat": 45.0 + 0.004 * i + 0.0001 * shift, "lon": -93.0 + 0.004 * shift, "category": tag} for i in range(6)]
+
+    monkeypatch.setattr(city_fleet_mod, "_photon_bbox_query", slow)
+    runs = {json.dumps(discover_city_pois(45.0, -93.0, radius_km=10.0, cache_dir=tmp_path / f"order{i}"), sort_keys=True) for i in range(5)}
+    assert len(runs) == 1
+
+    # Curated regions: excursions are the region's out-of-town destinations (the lookup matched no anchor
+    # type curated regions use, so every "excursion" was the first office)
+    def expand(region, n=8):
+        return expand_curated_fleet_region(region, n_drivers=n, rng=np.random.default_rng(3), cache_dir=tmp_path / "cf", use_overpass=False)
+
+    def km(reg, a_id, b_id):
+        return _haversine_km(reg.anchors[a_id].lat, reg.anchors[a_id].lon, reg.anchors[b_id].lat, reg.anchors[b_id].lon)
+
+    for region in (METRO_DETROIT_NORTH, COLORADO_I70_CORRIDOR):
+        reg, drivers, summary = expand(region)
+        excursions = {d["road_trip_legs"][0] for d in drivers}
+        assert excursions and all(reg.anchors[e].location_type == "highway_dest" for e in excursions), excursions
+        assert {e["id"] for e in summary["excursions"]} >= excursions
+    assert len({d["road_trip_legs"][0] for d in expand(COLORADO_I70_CORRIDOR)[1]}) >= 4
+
+    # The cross-country region's fleet lives around its Detroit homes, not at the middle of the map in
+    # Kansas with offices 1,800 km from home
+    reg, drivers, summary = expand(US_CROSS_COUNTRY, n=12)
+    assert abs(summary["center_lat"] - 42.46) < 0.2 and abs(summary["center_lon"] + 83.15) < 0.2
+    assert max(km(reg, d["home_id"], d["work_id"]) for d in drivers) < 60.0
+    assert max(km(reg, d["home_id"], d["road_trip_legs"][0]) for d in drivers) < 330.0
+    assert all(reg.anchors[d["road_trip_legs"][0]].location_type == "highway_dest" for d in drivers)
+
+
+def test_regression_map_viewer_custom_regions_without_unasked_downloads(tmp_path: Path) -> None:
+    """The viewer opens custom-route output and never downloads a street graph just to draw a background."""
+    import warnings
+
+    import pytest
+
+    from drivecycle_gen.map_view import build_map_viewer_html, extract_vector_basemap
+    from drivecycle_gen.routing import build_dynamic_bbox_region
+    from drivecycle_gen.vehicle import build_vehicle_spec
+
+    prov = OSMnxRouteProvider(graph=_build_synthetic_detroit_graph())
+    start = GeoPoint(id="p_a", name="Start", lat=42.49, lon=-83.14)
+    end = GeoPoint(id="p_b", name="End", lat=42.60, lon=-83.20)
+    region = build_dynamic_bbox_region([start, end])
+    assert region.name.startswith("custom_bbox_")
+    trip = generate_road_trip([start, end], region, prov, start_time=datetime(2026, 7, 11, 8, 30), vehicle=build_vehicle_spec("midsize_suv", "ice"), use_overpass=False, auto_vehicle_stops=False, dt_s=1.0, seed=3, cache_dir=str(tmp_path / "cache"))
+    out_dir = tmp_path / "out"
+    export_schedule(trip, out_dir, formats=("csv",))
+
+    class NoDownload(OSMnxRouteProvider):
+        def ensure_graph(self, region, force_download=False):
+            raise AssertionError("the viewer tried to download the street graph")
+
+    # Used to fail with KeyError: Unknown region 'custom_bbox_...'
+    with pytest.warns(UserWarning, match="No cached street map for custom_bbox_.*--download-streets"):
+        html_text = build_map_viewer_html(out_dir, cache_dir=tmp_path / "cache", provider=NoDownload(cache_dir=tmp_path / "cache"))
+    assert "Custom Map Route" in html_text and "rt_leg01" in html_text
+    assert not list((tmp_path / "cache").glob("*_basemap.json")), "the street-less stand-in is not cached"
+
+    # With the provider the trip was routed with, the streets are drawn and nothing is warned about
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        with_streets = build_map_viewer_html(out_dir, cache_dir=tmp_path / "cache", provider=prov)
+    assert len(with_streets) > len(html_text)
+
+    # A built-in region with an empty cache: no download unless asked for
+    with pytest.warns(UserWarning, match="No cached street map for metro_detroit_north"):
+        basemap = extract_vector_basemap(METRO_DETROIT_NORTH, cache_dir=tmp_path / "empty", provider=NoDownload(cache_dir=tmp_path / "empty"))
+    assert sum(len(v) for v in basemap["layers"].values()) == 0 and len(basemap["anchors"]) == len(METRO_DETROIT_NORTH.anchors)
+    # Asked for, the download is attempted (here it fails, which is reported as before)
+    with pytest.warns(UserWarning, match="Could not load the street map"):
+        extract_vector_basemap(METRO_DETROIT_NORTH, cache_dir=tmp_path / "empty", provider=NoDownload(cache_dir=tmp_path / "empty"), allow_download=True)

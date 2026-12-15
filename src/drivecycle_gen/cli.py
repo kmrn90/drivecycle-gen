@@ -653,6 +653,11 @@ def _build_parser() -> argparse.ArgumentParser:
     mv.add_argument("--cache-dir", default="cache", help="Local map cache directory.")
     mv.add_argument("--out", default=None, help="Output HTML path (defaults to <schedule_dir>/map_view.html).")
     mv.add_argument("--max-trips", type=int, default=None, help="Optional cap on number of trips embedded.")
+    mv.add_argument(
+        "--download-streets",
+        action="store_true",
+        help="Download the region's streets from OpenStreetMap for the background when they are not in the cache.",
+    )
 
     ui = sub.add_parser("ui", help="Launch the local interactive DriveCycle Studio web UI.")
     ui.add_argument("--host", default="127.0.0.1", help="Bind host (default: 127.0.0.1).")
@@ -1146,6 +1151,7 @@ def _dispatch(args: argparse.Namespace) -> int:
             out_html=out_html,
             cache_dir=args.cache_dir,
             max_trips=args.max_trips,
+            allow_download=args.download_streets,
         )
         print(f"Map viewer written to {path}")
         return 0

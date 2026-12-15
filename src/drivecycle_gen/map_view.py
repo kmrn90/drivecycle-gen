@@ -8,6 +8,7 @@ import warnings
 from pathlib import Path
 from typing import Any
 
+from drivecycle_gen.cachefile import read_json_cache, write_json_cache
 from drivecycle_gen.models import RegionSpec
 from drivecycle_gen.progress import SimulationCancelled
 from drivecycle_gen.regions import get_region
@@ -101,19 +102,25 @@ def extract_vector_basemap(
     cache_dir: Path | str = "cache",
     provider: OSMnxRouteProvider | None = None,
     force: bool = False,
+    allow_download: bool = False,
 ) -> dict[str, Any]:
     """Extract and cache a compact vector road basemap (motorway..secondary) from the OSMnx graph.
 
     Falls back to a lightweight corridor basemap (cities, highway shields, bounding box)
     for multi-state road-trip regions that do not have a local OSMnx `.graphml` cache.
+    The street graph is only read from the cache (or the provider's memory): drawing a background is no
+    reason to download a whole region from OpenStreetMap unless `allow_download` asks for it.
     """
     cache_path = Path(cache_dir) / f"{region.name}_basemap.json"
-    if cache_path.exists() and not force:
-        return json.loads(cache_path.read_text())
+    if not force:
+        cached = read_json_cache(cache_path)
+        if isinstance(cached, dict) and isinstance(cached.get("layers"), dict):
+            return cached
 
     prov = provider or OSMnxRouteProvider(cache_dir=cache_dir)
     labels = REGION_LABELS.get(region.name, {"cities": [], "shields": []})
-    graph_exists = (region.name in getattr(prov, "_graphs", {})) or prov.graph_path(region).exists()
+    loaded_graphs = getattr(prov, "_graphs", {})
+    graph_exists = (region.name in loaded_graphs) or prov.graph_path(region).exists()
     # Corridor basemap without street lines: cities, highway shields, anchors and the bounding box
     light_basemap: dict[str, Any] = {
         "region": region.name,
@@ -136,6 +143,15 @@ def extract_vector_basemap(
     }
     if not graph_exists and (region.north - region.south > 1.0 or region.east - region.west > 1.0):
         return light_basemap
+    if not (graph_exists or "__injected__" in loaded_graphs or allow_download):
+        warnings.warn(
+            f"No cached street map for {region.name} in {Path(cache_dir)}; the viewer is written without "
+            "background streets. Pass the --cache-dir the trips were generated with, or --download-streets "
+            "to fetch the streets from OpenStreetMap.",
+            UserWarning,
+            stacklevel=2,
+        )
+        return light_basemap  # not cached: a later run with the street graph gets the real one
 
     try:
         G = prov.ensure_graph(region)
@@ -196,9 +212,45 @@ def extract_vector_basemap(
         "cities": labels["cities"],
         "shields": labels["shields"],
     }
-    cache_path.parent.mkdir(parents=True, exist_ok=True)
-    cache_path.write_text(json.dumps(basemap, separators=(",", ":")))
+    write_json_cache(cache_path, basemap, separators=(",", ":"))
     return basemap
+
+
+def _region_for_viewer(name: str, trips: list[dict[str, Any]]) -> RegionSpec:
+    """The region a manifest names; for a custom map route or a city fleet, one framed around its trips.
+
+    Those regions are built on the fly (`custom_bbox_...`, `city_fleet_...`) and are not in the built-in
+    table, so they are rebuilt here from where the trips actually went.
+    """
+    try:
+        return get_region(name)
+    except KeyError:
+        pass
+    lats: list[float] = []
+    lons: list[float] = []
+    for trip in trips:
+        trace = trip.get("trace") or {}
+        lats.extend(float(v) for v in trace.get("lat") or [])
+        lons.extend(float(v) for v in trace.get("lon") or [])
+    if not lats or len(lats) != len(lons):
+        raise ValueError(
+            f"Region {name!r} is not a built-in region and its trips carry no GPS trace to frame the map with."
+        )
+    pad_lat = max(0.01, 0.05 * (max(lats) - min(lats)))
+    pad_lon = max(0.0125, 0.05 * (max(lons) - min(lons)))
+    if name.startswith("city_fleet_"):
+        display = f"City Fleet · {name.removeprefix('city_fleet_').replace('_', ' ').title()}"
+    else:
+        display = "Custom Map Route"
+    return RegionSpec(
+        name=name,
+        display_name=display,
+        north=max(lats) + pad_lat,
+        south=min(lats) - pad_lat,
+        east=max(lons) + pad_lon,
+        west=min(lons) - pad_lon,
+        anchors={},
+    )
 
 
 def build_map_viewer_html(
@@ -206,6 +258,7 @@ def build_map_viewer_html(
     cache_dir: Path | str = "cache",
     provider: OSMnxRouteProvider | None = None,
     max_trips: int | None = None,
+    allow_download: bool = False,
 ) -> str:
     """Build a self-contained Google/Apple Maps-style HTML viewer for a generated schedule or fleet."""
     root = Path(schedule_dir)
@@ -252,15 +305,13 @@ def build_map_viewer_html(
     trips_payload: list[dict[str, Any]] = []
     if sched_file.exists():
         manifest = json.loads(sched_file.read_text())
-        region = get_region(manifest["region"])
-        basemap = extract_vector_basemap(region, cache_dir=cache_dir, provider=provider)
+        region_name = str(manifest["region"])
         trips_payload.extend(_collect_schedule_trips(manifest, root))
         persona_label = manifest.get("ground_truth", {}).get("persona") or manifest.get("ground_truth", {}).get("mode", "")
         days_count = manifest["days"]
     elif fleet_file.exists():
         fleet_manifest = json.loads(fleet_file.read_text())
-        region = get_region(fleet_manifest["region"])
-        basemap = extract_vector_basemap(region, cache_dir=cache_dir, provider=provider)
+        region_name = str(fleet_manifest["region"])
         drivers = fleet_manifest.get("drivers") or []
         for d in drivers:
             if max_trips is not None and len(trips_payload) >= max_trips:
@@ -278,6 +329,8 @@ def build_map_viewer_html(
 
     if not trips_payload:
         raise ValueError(f"No geo trip traces found in {root}. Re-run generate/fleet to export *_geo.json files.")
+    region = _region_for_viewer(region_name, trips_payload)
+    basemap = extract_vector_basemap(region, cache_dir=cache_dir, provider=provider, allow_download=allow_download)
 
     bundle = {
         "meta": {
@@ -307,8 +360,11 @@ def write_map_viewer(
     cache_dir: Path | str = "cache",
     provider: OSMnxRouteProvider | None = None,
     max_trips: int | None = None,
+    allow_download: bool = False,
 ) -> Path:
-    html = build_map_viewer_html(schedule_dir, cache_dir=cache_dir, provider=provider, max_trips=max_trips)
+    html = build_map_viewer_html(
+        schedule_dir, cache_dir=cache_dir, provider=provider, max_trips=max_trips, allow_download=allow_download
+    )
     out_path = Path(out_html)
     out_path.parent.mkdir(parents=True, exist_ok=True)
     out_path.write_text(html)

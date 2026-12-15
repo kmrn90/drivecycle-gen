@@ -9,14 +9,15 @@ deterministic offline operation.
 
 from __future__ import annotations
 
-import json
 import math
 import re
+import time
 from pathlib import Path
 from typing import Literal
 
 import requests
 
+from drivecycle_gen.cachefile import read_json_cache, write_json_cache
 from drivecycle_gen.models import GeoPoint, Route, StationRecord
 
 StationKind = Literal["any", "fuel", "ev_dc_fast", "ev_l2", "both"]
@@ -38,19 +39,56 @@ def _haversine_km(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
     return 2.0 * r * math.asin(min(1.0, math.sqrt(a)))
 
 
+# Largest output a charging point is taken to have; anything above is a tagging mistake
+_MAX_CHARGER_KW = 400.0
+_POWER_RE = re.compile(r"(\d+(?:\.\d+)?)\s*(mw|kw|kva|w|va)?(?![a-z])")
+_POWER_UNIT_KW = {"mw": 1000.0, "kw": 1.0, "kva": 1.0, "w": 0.001, "va": 0.001}
+_COUNT_PREFIX_RE = re.compile(r"\d+\s*[x×*]\s*")
+_SOCKET_ABSENT = {"no", "0", "none", "false", ""}
+
+
+def _power_value_kw(raw: object) -> float:
+    """Largest charging power (kW) named in one OSM tag value, 0.0 when there is none.
+
+    Handles "150 kW", "2 x 150 kW" (two points of 150 kW, not 2 kW), "50 kW;150 kW", "11000 W" and bare
+    numbers, which OSM gives in watts when they are large ("22000") and in kW when small ("7.4").
+    """
+    best = 0.0
+    for part in re.split(r"[;,/|]", str(raw).lower()):
+        part = _COUNT_PREFIX_RE.sub("", part.strip())  # "2 x 150 kw" -> "150 kw"
+        for m in _POWER_RE.finditer(part):
+            val = float(m.group(1))
+            unit = m.group(2)
+            if unit:
+                kw = val * _POWER_UNIT_KW[unit]
+            else:
+                kw = val / 1000.0 if val > 1000.0 else val
+            if 0.0 < kw <= _MAX_CHARGER_KW:
+                best = max(best, kw)
+    return best
+
+
+def _present_sockets(tags: dict[str, str]) -> set[str]:
+    """Socket types the station is tagged as having: `socket:chademo=no` (or 0) means it has none."""
+    named: set[str] = set()
+    absent: set[str] = set()
+    for key, value in tags.items():
+        parts = str(key).lower().split(":")
+        if len(parts) < 2 or parts[0] != "socket" or not parts[1]:
+            continue
+        named.add(parts[1])  # "socket:nacs" and "socket:nacs:output" both name the type
+        if len(parts) == 2 and str(value).strip().lower() in _SOCKET_ABSENT:
+            absent.add(parts[1])
+    return named - absent
+
+
 def _parse_power_kw(tags: dict[str, str]) -> float:
     """Extract peak charger output power (kW) from OSM charging_station tags."""
     best = 0.0
     for k, v in tags.items():
         if "output" not in k and k != "maxpower":
             continue
-        m = re.search(r"(\d+(?:\.\d+)?)", str(v))
-        if m:
-            val = float(m.group(1))
-            if "w" in str(v).lower() and "kw" not in str(v).lower() and val > 1000.0:
-                val /= 1000.0
-            if val > best:
-                best = val
+        best = max(best, _power_value_kw(v))
     if best > 0.0:
         return round(best, 1)
     # Infer DC fast from well-known fast-charging networks when output tag is omitted
@@ -59,7 +97,7 @@ def _parse_power_kw(tags: dict[str, str]) -> float:
         return 250.0
     if any(k in text for k in ("electrify america", "evgo", "ionna", "francis energy", "fast charger", "dc fast")):
         return 150.0
-    if any(k in k2 for k2 in tags for k in ("chademo", "type1_combo", "ccs", "nacs", "tesla_supercharger")):
+    if any(k in sock for sock in _present_sockets(tags) for k in ("chademo", "type1_combo", "type2_combo", "ccs", "nacs", "tesla_supercharger")):
         return 150.0
     return 7.2
 
@@ -68,7 +106,9 @@ def _parse_plugs(tags: dict[str, str], is_fuel: bool) -> list[str]:
     if is_fuel:
         return ["Gasoline", "Diesel"]
     plugs: list[str] = []
-    joined = " ".join(tags.keys()).lower() + " " + " ".join(tags.values()).lower()
+    # Tags that say a socket type is absent do not count; names and brands still do ("Tesla Supercharger")
+    counted = {k: v for k, v in tags.items() if not str(k).lower().startswith("socket:")}
+    joined = " ".join(_present_sockets(tags)) + " " + " ".join(counted.keys()).lower() + " " + " ".join(str(v) for v in counted.values()).lower()
     if "supercharger" in joined or "nacs" in joined or "tesla" in joined:
         plugs.append("NACS")
     if "type1_combo" in joined or "ccs" in joined:
@@ -528,6 +568,14 @@ def _matches_kind(st: StationRecord, kind: StationKind) -> bool:
 # query comes back full (see StationFinder._query_overpass)
 _OVERPASS_WIDE_LIMIT = 250
 _OVERPASS_NEAR_RADIUS_M = 3000
+# Widest search the station lookup sends to Overpass. Callers ask for up to 35 km (the corridor planner's
+# last resort); a larger radius is searched at this size.
+_MAX_SEARCH_RADIUS_KM = 40.0
+# Lookups share one cached answer per 0.01-degree cell. The query is centred on the cell and widened by this
+# much, so the answer covers the asked radius around every point of the cell (its corners are ~0.75 km out).
+_CELL_MARGIN_M = 800
+# After no Overpass server answered, wait this long before asking again
+_OUTAGE_COOLDOWN_S = 60.0
 
 
 class StationFinder:
@@ -544,25 +592,33 @@ class StationFinder:
         self.use_overpass = use_overpass
         self.timeout_s = timeout_s
         self._mem_cache: dict[str, list[StationRecord]] = {}
+        self._outage_until = 0.0
 
     def _query_overpass(self, lat: float, lon: float, radius_m: int, kind: StationKind) -> list[StationRecord]:
-        # "ov2": lists cached under the older "ov_" key were cut to 30 elements in ID order and are not reused
-        cache_key = f"ov2_{lat:.2f}_{lon:.2f}_{kind}_{radius_m}"
+        """Stations of `kind` within `radius_m` of any point in the 0.01-degree cell that holds `(lat, lon)`.
+
+        The records' `detour_km` is measured from the cell centre; callers measure from their own point.
+        """
+        # "ov3": the list is fetched around the cell centre. "ov2" lists were fetched around whichever point
+        # asked first and then served to every other point of the cell; older "ov_" lists were cut to 30.
+        cache_key = f"ov3_{lat:.2f}_{lon:.2f}_{kind}_{radius_m}"
         if cache_key in self._mem_cache:
             return self._mem_cache[cache_key]
 
         cache_file = self.cache_dir / f"{cache_key}.json"
-        if cache_file.exists():
+        raw = read_json_cache(cache_file)
+        if isinstance(raw, list):
             try:
-                raw = json.loads(cache_file.read_text())
                 recs = [StationRecord(**item) for item in raw]
                 self._mem_cache[cache_key] = recs
                 return recs
             except Exception:
                 pass
 
-        if not self.use_overpass:
+        if not self.use_overpass or time.monotonic() < self._outage_until:
             return []
+        lat, lon = round(lat, 2), round(lon, 2)
+        radius_m = int(radius_m) + _CELL_MARGIN_M
 
         # Overpass returns elements in ID order, not by distance, so a result cut off at a limit can leave out
         # the station next door. Ask wide with a limit first (enough outside cities); when that comes back
@@ -572,7 +628,7 @@ class StationFinder:
         if elements is None:
             elements, complete = [], False
         elif len(elements) >= _OVERPASS_WIDE_LIMIT:
-            near_radius_m = min(radius_m, _OVERPASS_NEAR_RADIUS_M)
+            near_radius_m = min(radius_m, _OVERPASS_NEAR_RADIUS_M + _CELL_MARGIN_M)
             near = self._fetch_overpass(lat, lon, near_radius_m, kind, limit=None)
             near_has_match = near is not None and any(
                 _matches_kind(rec, kind) for rec in self._records_from_elements(near, lat, lon)
@@ -593,9 +649,14 @@ class StationFinder:
         # A list that may be missing the nearest station is used for this run but never written to disk
         if records and complete:
             try:
-                cache_file.write_text(json.dumps([r.model_dump() for r in records], indent=2))
+                write_json_cache(cache_file, [r.model_dump() for r in records], indent=2)
             except Exception:
                 pass
+        if not complete and not records:
+            # No server answered. Do not remember "no stations here" for the life of this finder: hold off
+            # for a moment (each failed lookup costs a timeout per mirror), then ask again.
+            self._outage_until = time.monotonic() + _OUTAGE_COOLDOWN_S
+            return records
         self._mem_cache[cache_key] = records
         return records
 
@@ -674,7 +735,7 @@ class StationFinder:
         max_radius_km: float = 12.0,
     ) -> StationRecord | None:
         """Find the nearest real refueling or EV fast-charging station around `(lat, lon)`."""
-        radius_m = int(min(max(max_radius_km, 1.0), 15.0) * 1000.0)
+        radius_m = int(min(max(max_radius_km, 1.0), _MAX_SEARCH_RADIUS_KM) * 1000.0)
         candidates: list[StationRecord] = []
 
         # 1. Try live/cached Overpass OSM stations first

@@ -9,6 +9,7 @@ import math
 import os
 import re
 import threading
+import warnings
 from abc import ABC, abstractmethod
 from pathlib import Path
 from typing import Any
@@ -23,8 +24,9 @@ from drivecycle_gen.elevation import (
     OpenTopoDataProvider,
     compute_smoothed_grades,
 )
+from drivecycle_gen.cachefile import read_json_cache, write_json_cache
 from drivecycle_gen.models import GeoPoint, RegionSpec, Route, RouteSegment, RoutingCostConfig
-from drivecycle_gen.progress import check_active_cancelled
+from drivecycle_gen.progress import check_active_cancelled, sleep_or_cancel
 from drivecycle_gen.weather import climate_reference_elevation_m
 
 _OSMNX_LOCK = threading.Lock()
@@ -51,20 +53,45 @@ DEFAULT_SPEED_MPH: dict[str, float] = {
 }
 
 
+class NoRouteError(ValueError):
+    """The two points cannot be joined by road in the street network that was searched."""
+
+
+# A posted limit outside this range is a tagging mistake ("0", "999") rather than a road rule
+_MAXSPEED_MIN_MPS = 5.0 * KPH_TO_MPS
+_MAXSPEED_MAX_MPS = 160.0 * KPH_TO_MPS
+_MAXSPEED_RE = re.compile(r"(\d+(?:\.\d+)?)\s*(mph|km/h|kmh|kph|knots)?")
+_MAXSPEED_UNIT_MPS = {"mph": MPH_TO_MPS, "knots": 0.514444}
+
+
+def _maxspeed_value_mps(raw: Any) -> float | None:
+    """One OSM maxspeed value in m/s, or None when it is not a usable number ("walk", "none", "0", True)."""
+    if isinstance(raw, bool):
+        return None
+    if isinstance(raw, (int, float)):
+        mps = float(raw) * KPH_TO_MPS
+    elif isinstance(raw, str):
+        m = _MAXSPEED_RE.fullmatch(raw.strip().lower())
+        if m is None:
+            return None
+        mps = float(m.group(1)) * _MAXSPEED_UNIT_MPS.get(m.group(2) or "", KPH_TO_MPS)
+    else:
+        return None
+    return mps if _MAXSPEED_MIN_MPS <= mps <= _MAXSPEED_MAX_MPS else None
+
+
 def parse_maxspeed_mps(raw: Any, highway_type: str) -> float:
-    """Parse OSM maxspeed tag into m/s, falling back to road-class defaults."""
-    if isinstance(raw, list) and raw:
-        raw = raw[0]
-    if isinstance(raw, (int, float)) and raw > 0:
-        return float(raw) * KPH_TO_MPS
-    if isinstance(raw, str):
-        s = raw.strip().lower()
-        m = re.search(r"(\d+(?:\.\d+)?)", s)
-        if m:
-            val = float(m.group(1))
-            if "mph" in s:
-                return val * MPH_TO_MPS
-            return val * KPH_TO_MPS
+    """Parse OSM maxspeed tag into m/s, falling back to road-class defaults.
+
+    Takes the first usable value of a list or of a "30;50" tag. Anything that is not a plain speed in a
+    sane range (words, country codes, zero, negative or absurd numbers) gets the road-class default.
+    """
+    values = raw if isinstance(raw, (list, tuple)) else [raw]
+    for value in values:
+        for part in re.split(r"[;,|]", value) if isinstance(value, str) else [value]:
+            mps = _maxspeed_value_mps(part)
+            if mps is not None:
+                return mps
     mph = DEFAULT_SPEED_MPH.get(highway_type, 35.0)
     return mph * MPH_TO_MPS
 
@@ -428,9 +455,19 @@ class OSMnxRouteProvider(RouteProvider):
         import osmnx as ox
 
         path = self.graph_path(region)
+        G = None
         if path.exists() and not force_download:
-            G = ox.load_graphml(path)
-        else:
+            try:
+                G = ox.load_graphml(path)
+            except Exception as exc:
+                # A street-graph file cut short by an interrupted download would fail on every later run
+                warnings.warn(
+                    f"The cached street graph {path} could not be read ({type(exc).__name__}); downloading it again.",
+                    UserWarning,
+                    stacklevel=2,
+                )
+                path.unlink(missing_ok=True)
+        if G is None:
             if self._is_corridor_region(region):
                 G = self._download_corridor_graph(region)
             else:
@@ -440,7 +477,10 @@ class OSMnxRouteProvider(RouteProvider):
                     lambda o: o.graph_from_bbox(bbox=bbox, network_type="drive", simplify=True)
                 )
             G = self._enrich_graph_speeds(G)
-            ox.save_graphml(G, path)
+            # Saved under a temporary name first: the file gets its real name only once it is complete
+            part_path = path.with_name(path.name + ".part")
+            ox.save_graphml(G, part_path)
+            os.replace(part_path, path)
 
         if not self._has_travel_times(G):
             G = self._enrich_graph_speeds(G)
@@ -629,9 +669,17 @@ class OSMnxRouteProvider(RouteProvider):
                     ).digest()
                     route_seed = int.from_bytes(h[:4], "little")
                 route_rng = np.random.default_rng(route_seed)
-            node_path, pen_cache = self._shortest_path_with_penalties(G, orig_node, dest_node, route_rng=route_rng)
-        else:
-            node_path = nx.shortest_path(G, orig_node, dest_node, weight=weight)
+        try:
+            if self.use_turn_and_signal_penalties and weight == "travel_time":
+                node_path, pen_cache = self._shortest_path_with_penalties(G, orig_node, dest_node, route_rng=route_rng)
+            else:
+                node_path = nx.shortest_path(G, orig_node, dest_node, weight=weight)
+        except (nx.NetworkXNoPath, nx.NodeNotFound):
+            raise NoRouteError(
+                f"No drivable route from {origin.name or origin.id!r} ({origin.lat:.4f}, {origin.lon:.4f}) to "
+                f"{destination.name or destination.id!r} ({destination.lat:.4f}, {destination.lon:.4f}) in the "
+                f"{region.display_name} street network: the roads nearest to the two points are not connected."
+            ) from None
         coords = [(float(G.nodes[n]["y"]), float(G.nodes[n]["x"])) for n in node_path]
 
         raw_edges: list[dict[str, Any]] = []
@@ -848,7 +896,9 @@ class OSRMRouteProvider(RouteProvider):
         base_url: str | None = None,
         timeout_s: float = 25.0,
         cost_config: RoutingCostConfig | None = None,
+        retry_delays_s: tuple[float, ...] = (1.5, 4.0),
     ) -> None:
+        self.retry_delays_s = tuple(float(d) for d in retry_delays_s)
         self.cache_dir = Path(cache_dir) / "osrm"
         self.cache_dir.mkdir(parents=True, exist_ok=True)
         self.elevation_provider = elevation_provider or MetroDetroitTerrainProvider()
@@ -863,8 +913,9 @@ class OSRMRouteProvider(RouteProvider):
         coord_str = ";".join(f"{p.lon:.5f},{p.lat:.5f}" for p in waypoints)
         key = hashlib.sha256(f"{self.base_url}|{coord_str}".encode()).hexdigest()[:20]
         cache_file = self.cache_dir / f"osrm_{key}.json"
-        if cache_file.exists():
-            return json.loads(cache_file.read_text())
+        cached = read_json_cache(cache_file)
+        if isinstance(cached, dict) and cached.get("routes"):
+            return cached
 
         url = f"{self.base_url}/route/v1/driving/{coord_str}"
         params = {
@@ -873,12 +924,49 @@ class OSRMRouteProvider(RouteProvider):
             "steps": "true",
             "annotations": "false",
         }
-        resp = requests.get(url, params=params, timeout=(6.0, self.timeout_s))
-        resp.raise_for_status()
-        payload = resp.json()
-        if payload.get("code") != "Ok" or not payload.get("routes"):
-            raise RuntimeError(f"OSRM routing failed ({payload.get('code')}): {payload.get('message', 'no route')}")
-        cache_file.write_text(json.dumps(payload))
+        attempt = 0
+        while True:
+            check_active_cancelled()
+            resp = requests.get(url, params=params, timeout=(6.0, self.timeout_s))
+            status = int(getattr(resp, "status_code", 200))
+            # A busy server (rate limit, gateway errors) is worth another try; an offline machine is not, and
+            # a connection error is left to the caller straight away.
+            if status not in (429, 502, 503, 504) or attempt >= len(self.retry_delays_s):
+                break
+            delay_s = self.retry_delays_s[attempt]
+            try:
+                delay_s = max(delay_s, min(float((getattr(resp, "headers", None) or {}).get("Retry-After", "")), 20.0))
+            except (TypeError, ValueError):
+                pass
+            sleep_or_cancel(delay_s)
+            attempt += 1
+
+        # OSRM reports "no route" as HTTP 400 with a JSON body, so read the body before judging the status
+        try:
+            payload = resp.json()
+        except ValueError:
+            payload = None
+        if not isinstance(payload, dict):
+            raise RuntimeError(
+                f"OSRM routing failed: {self.base_url} answered HTTP {status} without a route "
+                f"({'rate limited' if status == 429 else 'not a JSON response'}). Try again in a moment."
+            )
+        code = str(payload.get("code") or "")
+        if code in ("NoRoute", "NoSegment"):
+            first, last = waypoints[0], waypoints[-1]
+            raise NoRouteError(
+                f"No drivable route from {first.name or first.id!r} ({first.lat:.4f}, {first.lon:.4f}) to "
+                f"{last.name or last.id!r} ({last.lat:.4f}, {last.lon:.4f}): "
+                f"{payload.get('message') or 'the points are not joined by road'} (OSRM {code})."
+            )
+        if status >= 400 or code != "Ok" or not payload.get("routes"):
+            raise RuntimeError(
+                f"OSRM routing failed (HTTP {status}, {code or 'no code'}): {payload.get('message', 'no route')}"
+            )
+        try:
+            write_json_cache(cache_file, payload)
+        except OSError:
+            pass
         return payload
 
     def _build_route_from_osrm(
