@@ -426,9 +426,25 @@ def main() -> None:
     sample_fleet_payload = serialize_fleet_for_ui(
         co_fleet,
         co_region,
-        cli_command="drivecycle-gen fleet --region colorado_i70_corridor --drivers 6 --days 7 --start-date 2026-01-19 --segment midsize_suv --vehicle-type bev --towing-share 0.20 --condition auto",
+        cli_command="drivecycle-gen fleet --region colorado_i70_corridor --drivers 6 --days 7 --start-date 2026-01-19 --segment midsize_suv --vehicle-type bev --ev-range-mi 280 --towing-share 0.20 --condition auto",
         router_used="OSMnx · Colorado I-70 Corridor",
     )
+    # What the fleet was built with, so the page can set its controls to match what it shows
+    sample_fleet_payload["params"] = {
+        "mode": "fleet",
+        "location_mode": "region",
+        "region": "colorado_i70_corridor",
+        "drivers": 6,
+        "days": 7,
+        "start_date": "2026-01-19",
+        "vehicle_segment": "midsize_suv",
+        "vehicle_type": "bev",
+        "ev_range_mi": 280,
+        "towing_share": 0.2,
+        "weather": "climatology",
+        "condition": "auto",
+        "seed": 83,
+    }
 
     out = {
         "generated_at": datetime.now().isoformat(timespec="seconds"),

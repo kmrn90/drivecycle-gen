@@ -55,5 +55,11 @@ drivecycle-gen = "drivecycle_gen.cli:main"
 [tool.hatch.build.targets.wheel]
 packages = ["src/drivecycle_gen"]
 
+# The UI page and its precomputed results live in docs/ (GitHub Pages serves them from there). A wheel
+# carries a copy, so `drivecycle-gen ui` has a page to serve when it is not run from a checkout.
+[tool.hatch.build.targets.wheel.force-include]
+"docs/index.html" = "drivecycle_gen/ui/index.html"
+"docs/demo_data.json" = "drivecycle_gen/ui/demo_data.json"
+
 [tool.pytest.ini_options]
 testpaths = ["tests"]

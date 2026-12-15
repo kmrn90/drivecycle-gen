@@ -5219,3 +5219,258 @@ def test_regression_map_viewer_custom_regions_without_unasked_downloads(tmp_path
     # Asked for, the download is attempted (here it fails, which is reported as before)
     with pytest.warns(UserWarning, match="Could not load the street map"):
         extract_vector_basemap(METRO_DETROIT_NORTH, cache_dir=tmp_path / "empty", provider=NoDownload(cache_dir=tmp_path / "empty"), allow_download=True)
+
+
+def _ui_state_with_synthetic_roads(tmp_path: Path):
+    """A UI server state that routes on the synthetic Detroit grid (no network)."""
+    from drivecycle_gen.web import _StudioState
+
+    state = _StudioState(cache_dir=str(tmp_path / "cache"))
+    provider = OSMnxRouteProvider(graph=_build_synthetic_detroit_graph())
+    state._providers = {"analytic": provider, "dem": provider, "osrm": provider}
+    return state
+
+
+def test_regression_ui_api_refuses_bad_numbers_and_keeps_every_stop(tmp_path: Path) -> None:
+    """W23/W24: NaN and out-of-range inputs are named and refused, answers are strict JSON, anchor stops are kept."""
+    import http.client
+    import json
+    import threading
+    from http.server import ThreadingHTTPServer
+
+    import pytest
+
+    from drivecycle_gen.web import _json_safe, _make_handler
+
+    state = _ui_state_with_synthetic_roads(tmp_path)
+    base = {
+        "region": "metro_detroit_north",
+        "origin": {"anchor_id": "royal_oak_home"},
+        "destination": {"anchor_id": "troy_office"},
+        "datetime": "2026-04-06T07:45",
+        "seed": 5,
+    }
+    for field, value in (
+        ("load_factor", float("nan")),
+        ("load_factor", 99),
+        ("seed", -3),
+        ("seed", 2.5),
+        ("ev_range_mi", float("inf")),
+        ("aux_cold_scale", float("nan")),
+        ("trailer_weight_lbs", "abc"),
+        ("trailer_weight_lbs", 50000),
+    ):
+        with pytest.raises(ValueError, match=field):
+            state.run_trip({**base, field: value})
+    with pytest.raises(ValueError, match="from lat"):
+        state.run_trip({**base, "origin": {"lat": float("nan"), "lon": -83.1}})
+    with pytest.raises(ValueError, match="from lat"):
+        state.run_trip({**base, "origin": {"lat": 95, "lon": -83.1}})
+    for field, value in (("drivers", 0), ("days", float("nan")), ("towing_share", 1.5), ("dispersion", 99)):
+        with pytest.raises(ValueError, match=field):
+            state.run_fleet({"region": "metro_detroit_north", field: value})
+
+    # A stop given only by its anchor id is a stop (it used to vanish); one that says nothing is refused
+    out = state.run_trip({**base, "stops": [{"anchor_id": "birmingham_errands", "dwell_min": 10, "mode": "park"}]})
+    assert len(out["legs"]) == 2 and [s["duration_min"] for s in out["stops"]] == [10.0]
+    assert "birmingham_errands:10m:park" in out["cli_command"]
+    with pytest.raises(ValueError, match="stop1"):
+        state.run_trip({**base, "stops": [{"dwell_min": 10}]})
+    with pytest.raises(ValueError, match="Unknown mode"):
+        state.run_trip({**base, "stops": [{"anchor_id": "birmingham_errands", "mode": "nap"}]})
+    with pytest.raises(ValueError, match="Stop #1"):
+        state.run_trip({**base, "stops": [42]})
+
+    # Whatever a result holds, the server answers in JSON a browser can parse
+    assert _json_safe({"a": [1.0, float("nan"), {"b": float("-inf")}], "c": "x"}) == {"a": [1.0, None, {"b": None}], "c": "x"}
+    state.get_job = lambda job_id: {"id": job_id, "result": {"mean": float("nan"), "ok": 1.5}}  # type: ignore[method-assign]
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _make_handler(state, bind_host="127.0.0.1"))
+    port = server.server_address[1]
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+
+    def get(path: str) -> tuple[int, str, bytes]:
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+        conn.request("GET", path)
+        resp = conn.getresponse()
+        body = resp.read()
+        conn.close()
+        return resp.status, resp.getheader("Content-Type") or "", body
+
+    def strict(raw: bytes):
+        def refuse(token: str):
+            raise AssertionError(f"{token} is not JSON")
+
+        return json.loads(raw, parse_constant=refuse)
+
+    try:
+        status, _, body = get("/api/jobs/job1")
+        assert status == 200 and strict(body)["result"] == {"mean": None, "ok": 1.5}
+        status, _, body = get("/api/stations?lat=nan&lon=-83.1")
+        assert status == 400 and "lat" in strict(body)["error"]
+        status, _, body = get("/api/reverse?lat=42.3&lon=999")
+        assert status == 400 and "lon" in strict(body)["error"]
+
+        # W11: the full-rate drive cycle of a recent run, not the profile the page plots
+        status, ctype, body = get(f"/api/run/{out['run_id']}/cycle.csv")
+        rows = body.decode().splitlines()
+        assert status == 200 and ctype.startswith("text/csv")
+        assert rows[0].startswith("time_s,vel_mps,accel_mps2,grade_pct") and "refueling" in rows[0]
+        assert len(rows) - 1 > 4 * len(out["prof"]["dist_km"])
+        times = [float(r.split(",")[0]) for r in rows[1:]]
+        assert min(b - a for a, b in zip(times, times[1:])) == pytest.approx(0.2)
+        assert times[-1] > 600.0  # the 10-minute stop is part of the exported cycle
+        assert get("/api/run/nope/cycle.csv")[0] == 404
+    finally:
+        server.shutdown()
+        server.server_close()
+
+    # Only the last few runs are kept
+    ids = [state.run_trip(base)["run_id"] for _ in range(5)]
+    assert state.export_run_csv(ids[0]) is None and state.export_run_csv(ids[-1]) is not None
+    assert state.export_run_csv(out["run_id"]) is None
+
+
+def test_regression_ui_cli_equivalent_says_what_was_simulated(tmp_path: Path) -> None:
+    """W15: the command shown for a UI run carries the settings the CLI has, and says which it cannot reproduce."""
+    from drivecycle_gen.cli import _build_parser as build_parser
+
+    state = _ui_state_with_synthetic_roads(tmp_path)
+    base = {
+        "region": "metro_detroit_north",
+        "origin": {"anchor_id": "royal_oak_home"},
+        "destination": {"anchor_id": "troy_office"},
+        "datetime": "2026-04-06T07:45",
+        "seed": 5,
+    }
+    towing = state.run_trip(
+        {
+            **base,
+            "stops": [{"anchor_id": "birmingham_errands", "dwell_min": 10, "mode": "park"}],
+            "ev_range_mi": 210,
+            "traffic": "rush_hour",
+            "trailer_weight_lbs": 1700,
+            "trailer_type": "enclosed_camper",
+            "aux_cold_scale": 1.5,
+            "plug_in_cadence": "every_other_day",
+        }
+    )
+    cmd = towing["cli_command"]
+    command, _, note = cmd.partition("  # ")
+    assert "--ev-range-mi 210" in command and "--traffic rush_hour" in command and "--plug-in every_other_day" in command
+    # 1700 lb behind a 4750 lb vehicle is 1.358, which used to be printed as 1.4
+    assert "--load-factor 1.358" in command and "--load-factor 1.4" not in command
+    assert "not reproduced" in note and "trailer 1700 lb" in note and "cold aux scale" in note
+    # What is before the comment is a command the CLI accepts
+    import shlex
+
+    args = build_parser().parse_args(shlex.split(command)[1:])
+    assert args.ev_range_mi == 210.0 and args.traffic == "rush_hour" and args.load_factor == 1.358
+
+    plain = state.run_trip(base)["cli_command"]
+    assert "#" not in plain and "--plug-in" not in plain
+    build_parser().parse_args(shlex.split(plain)[1:])
+
+
+def test_regression_ui_page_presets_tabs_exports_and_copy() -> None:
+    """W9-W22 in the page: its own functions, lifted out of docs/index.html and run under Node."""
+    import json
+    import shutil
+    import subprocess
+
+    import pytest
+
+    root = Path(__file__).resolve().parents[1]
+    ui = (root / "docs" / "index.html").read_text()
+    # W19: a touch drag on a plot selects a range instead of being taken over by the browser half-way
+    assert "#profCanvas, #energyCanvas { touch-action: pan-y; }" in ui
+    assert "canvas.addEventListener('pointercancel'" in ui
+    # W10: one function switches tabs, and the tab buttons use it
+    assert "addEventListener('click', () => switchMode(btn.dataset.mode))" in ui
+    # W22: the old fallback read 0 degC as "no temperature"
+    assert "Number(tempC) || 20.0" not in ui
+
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("Node.js is needed to execute the page's functions")
+    proc = subprocess.run(
+        [node, str(root / "tests" / "ui_page_harness.js"), str(root / "docs")],
+        capture_output=True,
+        text=True,
+        timeout=120,
+    )
+    assert proc.returncode == 0, proc.stderr
+    res = json.loads(proc.stdout)
+
+    # W22: freezing is not room temperature
+    assert res["hvac_kw"]["at_0c"] > 2.0 > res["hvac_kw"]["at_20c"] == res["hvac_kw"]["no_value"]
+
+    # W9: the fleet preset sets the controls to the fleet it shows
+    fp = res["fleet_preset"]
+    assert fp["has_params"], "docs/demo_data.json: the sample fleet records what it was built with"
+    assert (fp["mode"], fp["region"], fp["segment"], fp["vehicle_type"]) == ("fleet", "colorado_i70_corridor", "midsize_suv", "bev")
+    assert (fp["ev_range"], fp["condition"], fp["towing_pct"]) == ("280", "auto", "20")
+    assert (fp["drivers"], fp["days"], fp["start_date"]) == ("6", "7", "2026-01-19")
+
+    # W13: MAT / NPZ cannot be made for a precomputed fleet, and the page says so instead of sending CSV
+    opts = res["sample_fleet_export_options"]
+    assert opts[0].startswith("Plot profiles CSV") and all(o.endswith("[disabled]") for o in opts[1:4])
+    assert res["sample_fleet_mat_export"]["downloads"] == 0 and "precomputed fleet" in res["sample_fleet_mat_export"]["status"]
+    assert not any("[disabled]" in o for o in res["held_fleet_export_options"])
+    assert res["held_fleet_export_options"][0] == "Drive cycles CSV (.zip)"
+
+    # W11: the browser's archive is named for what it holds and its entries carry a real date
+    bz = res["browser_zip"]
+    assert bz["file"].endswith("_plot_profiles.zip") and bz["names"][0] == "README.txt"
+    assert "drivers/driver_001/plot_profile.csv" in bz["names"] and not any("full_cycle" in n for n in bz["names"])
+    assert bz["year"] >= 2026 and "not full drive cycles" in bz["status"]
+    assert res["zip_stamp"] == {"date": ((2026 - 1980) << 9) | (12 << 5) | 15, "time": (10 << 11) | (30 << 5) | 4}
+
+    # W10: Fleet shows a fleet; leaving it brings back the route and its preset, not a driver's week
+    in_fleet, back = res["tabs"]["in_fleet"], res["tabs"]["back"]
+    assert in_fleet["mode"] == "fleet" and in_fleet["calls"] == ["renderFleet {}"]
+    assert (in_fleet["vehicle_type"], in_fleet["condition"]) == ("bev", "auto")
+    assert back["mode"] == "trip" and back["preset"] == "detroit_rush" and back["shown"].startswith("Metro Detroit")
+    # ... with the vehicle and surface the route was made with, not the fleet's
+    assert (back["vehicle_type"], back["condition"]) == ("ice", "rain")
+
+    # W20: a units change keeps the selected driver, zoom and cursor
+    assert res["units_change"] == ['renderFleet {"keepView":true}']
+
+    # W14: a fleet the simulator dropped is reported, for a driver and for an export
+    assert "no longer held by the simulator" in res["expired_driver"]["status"] and res["expired_driver"]["selected"] is None
+    assert "no longer held by the simulator" in res["expired_export"] and "HTTP 404" not in res["expired_export"]
+    assert "HTTP 500" in res["failed_driver"]
+
+    # W21: "Copied!" only when it was
+    cp = res["copy"]
+    assert (cp["ok"], cp["fallback"], cp["none"], cp["rejected"]) == ("Copied!", "Copied!", "Copy failed", "Copy failed")
+    assert cp["written"] == ["drivecycle-gen trip"] and "copy it by hand" in cp["status"]
+
+    # W16: in the viewer a moved pin changes the command, and the page says the result is still the preset
+    vp = res["viewer_pin"]
+    assert "still the precomputed one" in vp["status"] and vp["shown"] in vp["status"]
+    assert "Click Run Simulation" not in vp["status"] and "my_pin" in vp["command"]
+
+
+def test_regression_installed_package_carries_the_ui_page(tmp_path: Path, monkeypatch) -> None:
+    """W25: `drivecycle-gen ui` finds its page in an installed wheel, not only in a checkout."""
+    import tomllib
+
+    from drivecycle_gen import web
+
+    root = Path(__file__).resolve().parents[1]
+    wheel = tomllib.loads((root / "pyproject.toml").read_text())["tool"]["hatch"]["build"]["targets"]["wheel"]
+    assert wheel["force-include"] == {
+        "docs/index.html": "drivecycle_gen/ui/index.html",
+        "docs/demo_data.json": "drivecycle_gen/ui/demo_data.json",
+    }
+
+    # An installed copy: the module in site-packages, the page beside it, and no docs/ anywhere near
+    site = tmp_path / "site-packages" / "drivecycle_gen"
+    (site / "ui").mkdir(parents=True)
+    (site / "ui" / "index.html").write_text("<html></html>")
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    monkeypatch.chdir(elsewhere)
+    monkeypatch.setattr(web, "__file__", str(site / "web.py"))
+    assert web._locate_docs_dir() == site / "ui"

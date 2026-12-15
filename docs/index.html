@@ -759,6 +759,8 @@
       background: var(--canvas-bg);
     }
     canvas { display: block; width: 100%; }
+    /* Horizontal drags on the plots select a zoom range; vertical ones still scroll the page on touch screens */
+    #profCanvas, #energyCanvas { touch-action: pan-y; }
     #mapGl { width: 100%; height: 360px; }
     #mapGl.pick-cursor .maplibregl-canvas { cursor: crosshair !important; }
     .maplibregl-popup-content {
@@ -1509,6 +1511,8 @@ let activeMode = 'trip';
 let activePresetId = null;
 let preferredRegion = 'colorado_i70_corridor';
 let currentPayload = null;
+let lastRoutePayload = null; // the trip / road-trip result last shown, restored when leaving the Fleet tab
+let lastRoutePresetId = null; // the preset that result came from, if any
 let pinnedBaseline = null; // { payload, label, sourceRef }
 let currentFleet = null;
 let ptIdx = 0;
@@ -2122,6 +2126,13 @@ function markPinsChanged(msg, panToPt = null) {
     }
   }
   noteInputChangedWhileRunning();
+  if (!isLive) {
+    // Viewer: nothing can route the new pins, and the result on screen is still the precomputed one
+    refreshCliCommand();
+    const shown = currentPayload && currentPayload.title ? ` (${currentPayload.title})` : '';
+    setStatus(`Pins changed. This page cannot route them: the result shown is still the precomputed one${shown}. The command shown on this page runs your route with drivecycle-gen.`);
+    return;
+  }
   setStatus(msg || 'Pins updated. Click Run Simulation.');
 }
 
@@ -2923,11 +2934,7 @@ function buildPresetPills() {
     const pid = sel.value;
     if (!pid) return;
     if (pid === 'fleet_co') {
-      activeMode = 'fleet';
-      activePresetId = 'fleet_co';
-      syncModeUI();
-      highlightPills();
-      if (demoBundle && demoBundle.sample_fleet) renderFleet(demoBundle.sample_fleet);
+      loadFleetPreset();
     } else {
       loadPreset(pid);
     }
@@ -2963,6 +2970,107 @@ function ensureProfileRangeFields(payload) {
   if (!p.plugged_in || p.plugged_in.length !== n) p.plugged_in = new Array(n).fill(0);
   if (!p.charger_kw || p.charger_kw.length !== n) p.charger_kw = new Array(n).fill(0);
   if (!p.refueling || p.refueling.length !== n) p.refueling = new Array(n).fill(0);
+}
+
+// Controls the Fleet tab shares with the route tabs. The fleet preset sets them, so their route values are
+// remembered on the way into Fleet and put back on the way out, where the route shown was made with them.
+const ROUTE_SHARED_CONTROL_IDS = ['vehSegSel', 'vehTypeSel', 'evRangeInput', 'condSel', 'weatherSel'];
+let routeControlsSnapshot = null;
+
+function snapshotRouteControls() {
+  routeControlsSnapshot = {};
+  for (const id of ROUTE_SHARED_CONTROL_IDS) if ($(id)) routeControlsSnapshot[id] = $(id).value;
+}
+
+function restoreRouteControls() {
+  if (!routeControlsSnapshot) return;
+  for (const [id, value] of Object.entries(routeControlsSnapshot)) if ($(id)) $(id).value = value;
+  routeControlsSnapshot = null;
+  syncDefaultAuxSlidersForPowertrain(false);
+  updateVehicleSettingsReadouts();
+}
+
+// The precomputed sample fleet, with the fleet controls set to what it was built with: otherwise the
+// page shows one fleet while Region, Vehicle, Surface and Towing describe another (and Run simulates that).
+function loadFleetPreset() {
+  if (!demoBundle || !demoBundle.sample_fleet) return;
+  if (activeSimJob) cancelActiveSimulation(null);
+  const sf = demoBundle.sample_fleet;
+  // The fleet's own manifest says most of what it was built with; `params` adds what the manifest lacks
+  const fm = sf.fleet || {};
+  const fv = fm.vehicle || {};
+  const pa = Object.assign({
+    region: fm.region,
+    drivers: fm.n_drivers,
+    days: fm.days,
+    vehicle_segment: fv.segment,
+    vehicle_type: fv.vehicle_type,
+    ev_range_mi: fv.ev_range_mi,
+    towing_share: fm.towing_share,
+    weather: fm.weather_requested,
+    condition: fm.weather_condition,
+    seed: fm.seed,
+  }, sf.params || {});
+  if (activeMode !== 'fleet') snapshotRouteControls();
+  activeMode = 'fleet';
+  activePresetId = 'fleet_co';
+  if ($('fleetLocModeSel')) $('fleetLocModeSel').value = pa.location_mode || 'region';
+  if (pa.region && $('regionSel').querySelector(`option[value="${pa.region}"]`)) $('regionSel').value = pa.region;
+  if (pa.drivers) $('fleetDrivers').value = String(pa.drivers);
+  if (pa.days) $('fleetDays').value = String(pa.days);
+  if (pa.start_date) $('fleetStartDate').value = pa.start_date;
+  if (pa.vehicle_segment) $('vehSegSel').value = pa.vehicle_segment;
+  if (pa.vehicle_type) $('vehTypeSel').value = pa.vehicle_type;
+  $('evRangeInput').value = pa.ev_range_mi ? String(pa.ev_range_mi) : '';
+  if (pa.condition) $('condSel').value = pa.condition;
+  if (pa.weather) $('weatherSel').value = pa.weather;
+  if ($('fleetTowRange')) $('fleetTowRange').value = String(Math.round(100 * Number(pa.towing_share || 0)));
+  if ($('fleetSeedInput') && pa.seed !== undefined) $('fleetSeedInput').value = String(pa.seed);
+  syncDefaultAuxSlidersForPowertrain(true);
+  updateVehicleSettingsReadouts();
+  setPickingTarget(null);
+  syncModeUI();
+  highlightPills();
+  renderFleet(sf);
+  setStatus(isLive ? 'Sample fleet loaded.' : 'Showing a precomputed fleet. Settings on this page build the command to run it yourself.');
+}
+
+// Switch between the Single Trip, Road Trip and Fleet tabs. Each tab shows its own kind of result: leaving
+// Fleet restores the last route (not the fleet KPIs over a driver's week), and entering it shows a fleet.
+function switchMode(mode) {
+  if (activeSimJob) cancelActiveSimulation(null);
+  const prevMode = activeMode;
+  activeMode = mode;
+  setPickingTarget(null);
+  syncModeUI();
+  if (mode === 'fleet') {
+    if (prevMode !== 'fleet') snapshotRouteControls();
+    if (currentFleet) renderFleet(currentFleet);
+    else loadFleetPreset();
+    return;
+  }
+  if (prevMode === 'fleet') {
+    if (lastRoutePayload) {
+      restoreRouteControls();
+      currentPayload = lastRoutePayload;
+      activePresetId = lastRoutePresetId;
+      highlightPills();
+      ptIdx = 0;
+      hoverIdx = null;
+      resetZoom(false);
+      renderRoutePayload(currentPayload, true);
+      return;
+    }
+    const presets = (demoBundle && demoBundle.presets) || [];
+    const pr = presets.find(q => ((q.params && q.params.mode) || 'trip') === mode) || presets[0];
+    if (pr) {
+      routeControlsSnapshot = null;  // the preset sets every control itself
+      loadPreset(pr.preset_id);
+      if (activeMode !== mode) { activeMode = mode; syncModeUI(); }
+      return;
+    }
+  }
+  setCliText(buildCliCommand());
 }
 
 function loadPreset(pid) {
@@ -3225,7 +3333,9 @@ function updateVehicleSettingsReadouts() {
 }
 
 function clientHvacAuxPowerKw(tempC, vtype = 'bev', elapsedS = 300, soakColdFrac = 1.0, gradeLoad = 1.0, coldScale = 1.0, hotScale = 1.0) {
-  const tEff = Math.max(-30.0, Number(tempC) || 20.0);
+  // 0 degC is a temperature, not a missing value: only fall back to 20 degC when there is no number at all
+  const tNum = Number(tempC);
+  const tEff = Math.max(-30.0, (tempC === null || tempC === undefined || !Number.isFinite(tNum)) ? 20.0 : tNum);
   const el = Math.max(0.0, Number(elapsedS) || 0.0);
   const soakF = Math.max(0.0, Math.min(1.0, soakColdFrac));
   const baseKw = MIN_AUX_POWER_KW[vtype] ?? 0.3;
@@ -3362,6 +3472,7 @@ function applyViewerMode() {
     + (built ? `, built ${built}` : '') + '. Settings do not change them; they build the command below.';
   $('viewerNote').classList.remove('hidden');
   $('localRunBox').classList.remove('hidden');
+  $('csvBtn').title = 'Download the plotted profile as CSV (down-sampled). Run the command for the full drive cycle.';
 }
 
 
@@ -3596,6 +3707,8 @@ function formatDynamicsKpi(s) {
 }
 
 function renderRoutePayload(payload, fitMap = false) {
+  lastRoutePayload = payload;
+  lastRoutePresetId = activePresetId === 'fleet_co' ? null : activePresetId;
   const s = payload.summary;
   const driveHrs = s.drive_min >= 120 ? `${(s.drive_min / 60).toFixed(1)} hr` : `${s.drive_min.toFixed(1)} min`;
   const stopStr = s.stop_min > 0
@@ -3668,6 +3781,8 @@ function showFullFleetMapView() {
   updateFleetMapOverlay(true);
 }
 
+const FLEET_EXPIRED_MSG = 'This fleet is no longer held by the simulator (it keeps the last 3 fleets, and none after a restart). Run the fleet again to open its drivers or export it.';
+
 async function selectFleetDriver(driverId, fitMap = true) {
   if (!currentFleet) return;
   let dp = currentFleet.driver_payloads && currentFleet.driver_payloads[driverId];
@@ -3680,8 +3795,15 @@ async function selectFleetDriver(driverId, fitMap = true) {
         if (!currentFleet.driver_payloads) currentFleet.driver_payloads = {};
         currentFleet.driver_payloads[driverId] = dp;
         setStatus(`Loaded ${driverId}.`);
+      } else {
+        // The status line used to stay on "Loading…" for ever
+        setStatus(r.status === 404 ? FLEET_EXPIRED_MSG : `Could not load ${driverId}: the simulator answered HTTP ${r.status}.`);
+        return;
       }
-    } catch (_) {}
+    } catch (_) {
+      setStatus(`Could not load ${driverId}: the local simulator is not answering. Is drivecycle-gen ui still running?`);
+      return;
+    }
   }
   if (!dp) return;
   selectedFleetDriverId = driverId;
@@ -4133,8 +4255,9 @@ function drawFleetStats() {
   }
 }
 
-function renderFleet(data) {
+function renderFleet(data, opts = {}) {
   currentFleet = data;
+  syncFleetExportOptions();
   const fl = data.fleet;
   const sm = fl.summary;
   const tc = fl.tier_counts;
@@ -4187,6 +4310,12 @@ function renderFleet(data) {
 
   renderFleetTable();
   drawFleetStats();
+  if (opts.keepView) {
+    // Re-labelling only (a units change): keep the selected driver, the zoom window and the cursor
+    updateZoomStatus();
+    drawAll();
+    return;
+  }
 
   // For large fleets (> 15 drivers), default to Full Fleet Corridor Volume Map (load driver_001 plots below);
   // for small fleets, highlight driver_001 right away.
@@ -5279,8 +5408,11 @@ function crc32Bytes(bytes) {
   return (c ^ 0xffffffff) >>> 0;
 }
 
-function buildZipBlob(entries) {
+function buildZipBlob(entries, when = new Date()) {
   const enc = new TextEncoder();
+  // MS-DOS timestamp for every entry; left at zero, unzip tools show the files as dated 1980-00-00
+  const dosTime = (when.getHours() << 11) | (when.getMinutes() << 5) | (when.getSeconds() >> 1);
+  const dosDate = (Math.max(0, when.getFullYear() - 1980) << 9) | ((when.getMonth() + 1) << 5) | when.getDate();
   const localParts = [];
   const centralParts = [];
   let offset = 0;
@@ -5294,6 +5426,8 @@ function buildZipBlob(entries) {
     lv.setUint16(4, 20, true);
     lv.setUint16(6, 0x0800, true);
     lv.setUint16(8, 0, true);
+    lv.setUint16(10, dosTime, true);
+    lv.setUint16(12, dosDate, true);
     lv.setUint32(14, crc, true);
     lv.setUint32(18, dataBytes.length, true);
     lv.setUint32(22, dataBytes.length, true);
@@ -5308,6 +5442,8 @@ function buildZipBlob(entries) {
     cv.setUint16(6, 20, true);
     cv.setUint16(8, 0x0800, true);
     cv.setUint16(10, 0, true);
+    cv.setUint16(12, dosTime, true);
+    cv.setUint16(14, dosDate, true);
     cv.setUint32(16, crc, true);
     cv.setUint32(20, dataBytes.length, true);
     cv.setUint32(24, dataBytes.length, true);
@@ -5333,7 +5469,9 @@ function csvEscapeCell(val) {
   return /[",\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
 }
 
-function buildSingleCycleCsv(payload) {
+// The profile the page plots: a few hundred points picked for drawing, with uneven time steps. It is not
+// the drive cycle (no acceleration channel, speed in km/h), and files made from it say so in their name.
+function buildPlotProfileCsv(payload) {
   const p = payload.prof;
   const rows = ['time_s,dist_km,speed_kph,elev_m,grade_pct,ambient_temp_c,battery_temp_c,headwind_mps,wheel_power_kw,aux_power_kw,ev_range_mi,fuel_range_mi,energy_pct,plugged_in,charger_kw,lat,lon'];
   for (let i = 0; i < p.dist_km.length; i++) {
@@ -5352,6 +5490,27 @@ function buildSingleCycleCsv(payload) {
     ].join(','));
   }
   return rows.join('\n');
+}
+
+// CSV for the route on screen. With the local simulator and a run it still holds, that is the real drive
+// cycle at full rate. Otherwise (static page, preset, expired run) it is the plotted profile, named as such.
+async function exportRouteCsv(payload) {
+  const slug = String(payload.region || 'route').replace(/[^a-z0-9_-]+/gi, '_').toLowerCase();
+  if (isLive && payload.run_id) {
+    try {
+      const resp = await fetch(`/api/run/${encodeURIComponent(payload.run_id)}/cycle.csv`, { cache: 'no-store' });
+      if (resp.ok) {
+        const blob = await resp.blob();
+        downloadBlob(blob, `drivecycle_${slug}.csv`, 'text/csv');
+        setStatus(`Exported the full drive cycle (${(blob.size / (1024 * 1024)).toFixed(2)} MB CSV).`);
+        return;
+      }
+    } catch (_) { /* fall through to the plotted profile */ }
+  }
+  const n = (payload.prof && payload.prof.dist_km) ? payload.prof.dist_km.length : 0;
+  downloadBlob(buildPlotProfileCsv(payload), `drivecycle_${slug}_plot_profile.csv`, 'text/csv');
+  setStatus(`Exported the plotted profile (${n} down-sampled points), not the full drive cycle. `
+    + (isLive ? 'Run the simulation to export the full cycle.' : 'Run the command below with drivecycle-gen for the full cycle.'));
 }
 
 function buildFleetDriversSummaryCsv(fleetData) {
@@ -5385,13 +5544,20 @@ function syncFleetExportOptions() {
     npz_csv_zip: 'NumPy .npz + CSV (.zip)',
     all_zip: 'All Formats: CSV+MAT+NPZ (.zip)',
   };
+  // MAT and NPZ are written by the simulator from a fleet it holds: not on the static page, and not for
+  // the precomputed sample fleet either (it has no fleet id), where the choice used to be silently ignored
+  const canServerExport = Boolean(isLive && currentFleet && currentFleet.fleet_id);
   for (const opt of sel.options) {
     if (serverOnly.includes(opt.value)) {
-      opt.disabled = !isLive;
-      opt.textContent = isLive ? baseLabels[opt.value] : `${baseLabels[opt.value]} (Local Python)`;
+      opt.disabled = !canServerExport;
+      opt.textContent = canServerExport
+        ? baseLabels[opt.value]
+        : `${baseLabels[opt.value]} (${isLive ? 'run a fleet first' : 'Local Python'})`;
+    } else if (opt.value === 'csv_zip') {
+      opt.textContent = canServerExport ? 'Drive cycles CSV (.zip)' : 'Plot profiles CSV (.zip, down-sampled)';
     }
   }
-  if (!isLive && serverOnly.includes(sel.value)) sel.value = 'csv_zip';
+  if (!canServerExport && serverOnly.includes(sel.value)) sel.value = 'csv_zip';
 }
 
 async function exportFleetBundle() {
@@ -5417,11 +5583,17 @@ async function exportFleetBundle() {
   const fmtMap = { csv_zip: 'csv', mat_csv_zip: 'csv,mat', npz_csv_zip: 'csv,npz', all_zip: 'csv,mat,npz' };
   const apiFormats = fmtMap[fmt] || 'csv';
 
+  if (apiFormats !== 'csv' && !(isLive && currentFleet.fleet_id)) {
+    setStatus('MAT and NPZ files are written by the simulator from a fleet it has just run. This is a precomputed fleet: run a fleet first, or pick a CSV export.');
+    return;
+  }
+
   if (btn) { btn.disabled = true; btn.textContent = 'Packaging…'; }
   try {
     if (isLive && currentFleet.fleet_id) {
       setStatus(`Packaging ${fl.n_drivers}-driver fleet archive (${apiFormats.toUpperCase()})…`);
       const resp = await fetch(`/api/fleet/${encodeURIComponent(currentFleet.fleet_id)}/export.zip?formats=${encodeURIComponent(apiFormats)}`, { cache: 'no-store' });
+      if (resp.status === 404) throw new Error(FLEET_EXPIRED_MSG);
       if (!resp.ok) throw new Error(`Server returned HTTP ${resp.status}`);
       const blob = await resp.blob();
       const mb = (blob.size / (1024 * 1024)).toFixed(2);
@@ -5431,6 +5603,16 @@ async function exportFleetBundle() {
       // Static page: package the precomputed driver cycles in the browser (no backend to ask)
       setStatus(`Packaging CSV bundle for ${fl.n_drivers} drivers…`);
       const entries = [
+        { name: 'README.txt', data: [
+          'This archive was packaged in the browser from a precomputed fleet.',
+          '',
+          'drivers/<id>/plot_profile.csv is the down-sampled profile the page plots for that driver (a few',
+          'hundred points over the whole period, uneven time steps, speed in km/h). It is NOT a drive cycle.',
+          '',
+          'For full-rate drive cycles (CSV, MAT, NPZ) run the simulator:',
+          `  ${currentFleet.cli_command || 'drivecycle-gen fleet --help'}`,
+          '',
+        ].join('\n') },
         { name: 'fleet_manifest.json', data: JSON.stringify(fl, null, 2) },
         { name: 'drivers_summary.csv', data: buildFleetDriversSummaryCsv(currentFleet) },
       ];
@@ -5439,14 +5621,14 @@ async function exportFleetBundle() {
         let dp = currentFleet.driver_payloads && currentFleet.driver_payloads[drv.driver_id];
         if (dp && dp.prof) {
           ensureProfileRangeFields(dp);
-          entries.push({ name: `drivers/${drv.driver_id}/full_cycle.csv`, data: buildSingleCycleCsv(dp) });
+          entries.push({ name: `drivers/${drv.driver_id}/plot_profile.csv`, data: buildPlotProfileCsv(dp) });
           nCycles++;
         }
       }
       const blob = buildZipBlob(entries);
       const kb = (blob.size / 1024).toFixed(0);
-      downloadBlob(blob, `${baseName}_csv.zip`, 'application/zip');
-      setStatus(`Exported ${baseName}_csv.zip (${kb} KB, ${nCycles} driver cycles + manifest & summary).`);
+      downloadBlob(blob, `${baseName}_plot_profiles.zip`, 'application/zip');
+      setStatus(`Exported ${baseName}_plot_profiles.zip (${kb} KB): ${nCycles} down-sampled plot profiles, manifest and summary. These are not full drive cycles; the README inside has the command for those.`);
     }
   } catch (err) {
     setStatus(`Fleet export failed: ${err.message}`);
@@ -5459,7 +5641,7 @@ function rerenderActiveForUnits() {
   updateLoadLabel();
   updateConfigSummaryCards();
   if (activeMode === 'fleet' && currentFleet) {
-    renderFleet(currentFleet);
+    renderFleet(currentFleet, { keepView: true });
   } else if (currentPayload) {
     updateZoomStatus();
     renderRoutePayload(currentPayload, false);
@@ -5541,6 +5723,14 @@ function bindPlotInteractions(canvas) {
       dragCanvas = null; dragMoved = false;
       scrubPlotAtClientX(canvas, ev.clientX);
     }
+  });
+  // A gesture the browser takes over (a touch scroll) ends in pointercancel, not pointerup: drop the
+  // half-drawn selection band instead of leaving it on the plot
+  canvas.addEventListener('pointercancel', () => {
+    if (dragCanvas !== canvas) return;
+    dragCanvas = null;
+    dragMoved = false;
+    drawAll();
   });
   canvas.addEventListener('dblclick', () => resetZoom(true));
   canvas.addEventListener('wheel', (ev) => {
@@ -5748,14 +5938,7 @@ if ($('vehTypeSel')) $('vehTypeSel').addEventListener('change', () => {
 });
 
 // ---------- Standard Event Bindings ----------
-document.querySelectorAll('.tab').forEach(btn => btn.addEventListener('click', () => {
-  if (activeSimJob) cancelActiveSimulation(null);
-  activeMode = btn.dataset.mode;
-  setPickingTarget(null);
-  syncModeUI();
-  setCliText(buildCliCommand());
-  if (activeMode === 'fleet' && !currentFleet && demoBundle && demoBundle.sample_fleet) renderFleet(demoBundle.sample_fleet);
-}));
+document.querySelectorAll('.tab').forEach(btn => btn.addEventListener('click', () => switchMode(btn.dataset.mode)));
 $('regionSel').addEventListener('change', () => { setCliText(buildCliCommand()); noteInputChangedWhileRunning(); });
 $('loadRange').addEventListener('input', () => { updateLoadLabel(); updateConfigSummaryCards(); setCliText(buildCliCommand()); noteInputChangedWhileRunning(); });
 ['dtInput', 'styleSel', 'trafficSel', 'condSel', 'weatherSel', 'stopModeSel', 'autoKmInput', 'dwellInput', 'maxDriveHrsInput', 'vehSegSel', 'vehTypeSel', 'trailerTypeSel', 'evRangeInput', 'cadenceSel', 'coldIdleCheck', 'coldIdleMaxInput', 'coldRlRange', 'auxColdRange', 'auxHotRange', 'fleetDrivers', 'fleetDays', 'fleetStartDate', 'seedInput', 'fleetSeedInput', 'snapCheck', 'highDetailOsmnx']
@@ -5818,10 +6001,39 @@ $('playBtn').addEventListener('click', () => {
   else if (rafId) cancelAnimationFrame(rafId);
 });
 $('scrub').addEventListener('input', () => { ptIdx = Number($('scrub').value); drawAll(); });
-function copyCliWithFeedback(btn, defaultLabel) {
-  navigator.clipboard.writeText($('cliCode').textContent);
-  btn.textContent = 'Copied!';
-  setTimeout(() => { btn.textContent = defaultLabel; }, 1200);
+// Copy without the async clipboard API (absent on plain http from another machine): a selected textarea
+function legacyCopyText(text) {
+  try {
+    const ta = document.createElement('textarea');
+    ta.value = text;
+    ta.setAttribute('readonly', '');
+    ta.style.position = 'fixed';
+    ta.style.opacity = '0';
+    document.body.appendChild(ta);
+    ta.select();
+    const ok = document.execCommand('copy');
+    document.body.removeChild(ta);
+    return Boolean(ok);
+  } catch (_) {
+    return false;
+  }
+}
+
+async function copyCliWithFeedback(btn, defaultLabel) {
+  const text = $('cliCode').textContent;
+  let ok = false;
+  try {
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      await navigator.clipboard.writeText(text);
+      ok = true;
+    }
+  } catch (_) {
+    ok = false;
+  }
+  if (!ok) ok = legacyCopyText(text);
+  btn.textContent = ok ? 'Copied!' : 'Copy failed';
+  if (!ok) setStatus('Could not copy to the clipboard (browsers only allow it on https or localhost). Select the command text and copy it by hand.');
+  setTimeout(() => { btn.textContent = defaultLabel; }, ok ? 1200 : 2200);
 }
 if ($('copyCliBtn')) $('copyCliBtn').addEventListener('click', () => copyCliWithFeedback($('copyCliBtn'), 'Copy'));
 if ($('copyLocalRunBtn')) $('copyLocalRunBtn').addEventListener('click', () => copyCliWithFeedback($('copyLocalRunBtn'), 'Copy'));
@@ -5845,7 +6057,7 @@ $('csvBtn').addEventListener('click', () => {
     return;
   }
   if (!currentPayload) return;
-  downloadBlob(buildSingleCycleCsv(currentPayload), `drivecycle_${currentPayload.region}.csv`, 'text/csv');
+  exportRouteCsv(currentPayload);
 });
 $('jsonBtn').addEventListener('click', () => {
   if (activeMode === 'fleet' && currentFleet && currentFleet.fleet) {
