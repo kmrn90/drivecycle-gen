@@ -4812,8 +4812,11 @@ def test_regression_fleet_towing_template_zip_paths_and_worker_failures() -> Non
         procs = list(pool._processes.values())
         assert procs and all(p.is_alive() for p in procs)
         _stop_fleet_workers(pool)
-        for p in procs:
-            p.join(timeout=10)
+        # Asked repeatedly: the pool's own thread waits on the same processes, and while it collects one that
+        # has exited, is_alive() briefly answers True (and join() returns early)
+        deadline = time.monotonic() + 10.0
+        while any(p.is_alive() for p in procs) and time.monotonic() < deadline:
+            time.sleep(0.01)
         assert not any(p.is_alive() for p in procs)
     finally:
         pool.shutdown(wait=False, cancel_futures=True)
@@ -6020,7 +6023,9 @@ def test_app_mode_stops_with_its_last_browser_window(tmp_path: Path, monkeypatch
         with pytest.raises(ValueError, match="--port"):
             web.serve_ui(port=taken, cache_dir=str(tmp_path / "cache"))
 
-        # With it the next free port is used
+        # With it the next free port is used. Starting asks for no name lookup, which can take half a minute
+        lookups: list[str] = []
+        monkeypatch.setattr(socket, "getfqdn", lambda name="": lookups.append(name) or name)
         app = threading.Thread(
             target=web.serve_ui, kwargs={"port": taken, "cache_dir": str(tmp_path / "cache"), "app": True}, daemon=True
         )
@@ -6032,6 +6037,7 @@ def test_app_mode_stops_with_its_last_browser_window(tmp_path: Path, monkeypatch
         port = int(opened[0].rsplit(":", 1)[1])
         assert taken < port < taken + 20
         assert health(port)["app_window"] is True
+        assert not lookups
         monkeypatch.undo()
         monkeypatch.setattr(web.webbrowser, "open", lambda url: opened.append(url) or True)
 

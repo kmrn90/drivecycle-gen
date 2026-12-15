@@ -23,6 +23,7 @@ from datetime import datetime, timedelta
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from socketserver import TCPServer
 from typing import Any
 from urllib.parse import parse_qs, urlparse
 
@@ -1778,6 +1779,12 @@ class _StudioServer(ThreadingHTTPServer):
     # On Windows this option lets two programs listen on one port, and either may get the requests
     allow_reuse_address = os.name != "nt"
     window: AppWindowWatch | None = None
+
+    def server_bind(self) -> None:
+        # HTTPServer also looks up the machine's full network name here, which nothing uses. Where name
+        # lookups are slow, that held up every start by more than half a minute.
+        TCPServer.server_bind(self)
+        self.server_name, self.server_port = self.server_address[:2]
 
     def service_actions(self) -> None:  # called about twice a second by serve_forever()
         if self.window is not None and self.window.should_stop():
