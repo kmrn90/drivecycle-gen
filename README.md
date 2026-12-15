@@ -49,7 +49,7 @@ pytest
 
 Running `drivecycle-gen ui` locally attaches the simulator to the page: arbitrary free-map routing anywhere on Earth (OSMnx/OSRM + DEM), custom trips, road trips and fleet runs.
 
-The GitHub Pages build (`docs/index.html`, deployed via `.github/workflows/pages.yml` when public) is a **viewer, not a simulator**. GitHub Pages can only serve files, so the page shows results that the Python simulator produced ahead of time (`docs/demo_data.json`: seven trips and a six-driver fleet), with the interactive map, plots and CSV/JSON export. Changing a setting there does not change a result; the button under the settings gives the `drivecycle-gen` command that runs those settings on your machine.
+The GitHub Pages build (`docs/index.html`, deployed via `.github/workflows/pages.yml` when public) is a **viewer, not a simulator**. GitHub Pages can only serve files, so the page shows results that the Python simulator produced ahead of time (`docs/demo_data.json`: seven trips and a six-driver fleet), with the interactive map, plots and CSV/JSON export. Changing a setting there does not change a result; there is no Run button, and the box under the settings shows the `drivecycle-gen` command that runs those settings on your machine.
 
 ### Keeping the published results in step with the simulator
 

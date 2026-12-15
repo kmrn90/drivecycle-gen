@@ -1,10 +1,11 @@
-// Presses Run on the static (GitHub Pages) build of docs/index.html outside a browser and prints what
+// Exercises the static (GitHub Pages) build of docs/index.html outside a browser and prints what
 // happened as JSON. Used by tests/test_drivecycle_gen.py.
 //
-// The static page is a viewer of results the Python simulator produced ahead of time, so Run must never
-// alter a result there. This lifts the page's real functions out of the HTML (no copies), gives them a
-// stand-in for the form controls, loads each preset from docs/demo_data.json the way the page does,
-// changes several settings, presses Run and reports whether the displayed result is still the preset.
+// The static page is a viewer of results the Python simulator produced ahead of time: it has no Run
+// button, and nothing a visitor does may alter a result. This lifts the page's real functions out of
+// the HTML (no copies), gives them a stand-in for the form controls, puts the page into viewer mode,
+// loads each preset from docs/demo_data.json the way the page does, changes several settings, calls
+// the Run handler anyway and reports whether the displayed result is still the preset.
 // Usage: node static_demo_harness.js <docs dir>
 'use strict';
 const fs = require('fs');
@@ -26,9 +27,9 @@ function extract(name) {
 }
 
 const NAMES = [
-  'SEGMENT_DEFAULT_ETW_LBS', 'STATIC_RUN_LABEL', 'STATIC_RUN_HINT',
-  'getSelectedVehicleEtwLbs', 'ensureProfileRangeFields', 'setStatus', 'runButtonLabel',
-  'loadPreset', 'showLocalRunCommand', 'runSimulation',
+  'SEGMENT_DEFAULT_ETW_LBS', 'STATIC_RUN_HINT',
+  'getSelectedVehicleEtwLbs', 'ensureProfileRangeFields', 'setStatus', 'setCliText', 'refreshCliCommand',
+  'applyViewerMode', 'loadPreset', 'runSimulation',
 ];
 const parts = NAMES.map((name) => {
   const src = extract(name);
@@ -44,7 +45,7 @@ var originPt = null, destPt = null, customStops = [], pinsDirty = false, ptIdx =
 var __controls = { seedInput: { value: '83' } };
 function $(id) {
   if (!__controls[id]) {
-    const el = { value: '', checked: false, textContent: '', hidden: true, querySelector: () => null };
+    const el = { value: '', checked: false, textContent: '', title: '', hidden: false, querySelector: () => null };
     el.classList = { add: () => { el.hidden = true; }, remove: () => { el.hidden = false; }, contains: () => el.hidden };
     __controls[id] = el;
   }
@@ -70,24 +71,27 @@ function buildCliCommand() {
 const scenario = `
 (async function () {
   const shown = () => JSON.stringify([currentPayload.summary, currentPayload.prof, currentPayload.segs, currentPayload.stops]);
-  const out = { presets: {}, run_label: runButtonLabel() };
+  const out = { presets: {} };
+  $('localRunBox').hidden = true;  // as in the page markup
+  applyViewerMode();
+  out.run_button_hidden = $('runRow').hidden;
+  out.command_box_hidden = $('localRunBox').hidden;
+  out.badge = $('modeBadge').textContent;
   for (const pr of demoBundle.presets) {
     loadPreset(pr.preset_id);
     const original = JSON.stringify([pr.summary, pr.prof, pr.segs, pr.stops]);
-    const box_hidden_before = $('localRunBox').hidden;
     $('styleSel').value = 'aggressive';
     $('trafficSel').value = 'free_flow';
     $('weatherSel').value = 'detroit_extreme_cold';
     $('vehTypeSel').value = 'ice';
     $('seedInput').value = '99';
+    refreshCliCommand();  // what the settings panel's change listener calls
     await runSimulation();
     await runSimulation();
     out.presets[pr.preset_id] = {
       shown_is_the_preset: shown() === original,
-      box_hidden_before,
-      box_hidden_after: $('localRunBox').hidden,
       command: $('localRunCmd').textContent,
-      status: $('statusMsg').textContent,
+      command_matches_advanced_panel: $('localRunCmd').textContent === $('cliCode').textContent,
     };
   }
   setStatus('Pin placed (42.1, -83.2). Click Run Simulation to route.');

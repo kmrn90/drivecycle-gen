@@ -1305,14 +1305,14 @@
 
         <!-- Sticky Run & Export Bar -->
         <div class="sticky-actions">
-          <div style="display:flex;gap:8px;">
+          <div id="runRow" style="display:flex;gap:8px;">
             <button id="runBtn" class="primary" type="button" style="flex:1;">Run Simulation</button>
             <button id="cancelBtn" class="danger hidden" type="button" title="Cancel in-progress simulation">Cancel</button>
           </div>
           <div id="viewerNote" class="viewer-note hidden"></div>
           <div id="localRunBox" class="local-run-box hidden">
             <div class="acc-subhead" style="margin-bottom:4px;">
-              <span>Run these settings locally</span>
+              <span>Run these settings on your machine</span>
               <button id="copyLocalRunBtn" type="button" class="mini">Copy</button>
             </div>
             <code id="localRunCmd"></code>
@@ -1616,8 +1616,7 @@ function fmtTimeVal(sec, totalSec) {
   return totalSec < 100 ? `${s.toFixed(1)} s` : `${Math.round(s)} s`;
 }
 
-const STATIC_RUN_LABEL = 'Get Command to Run Locally';
-const STATIC_RUN_HINT = `This page cannot simulate it: press "${STATIC_RUN_LABEL}".`;
+const STATIC_RUN_HINT = 'This page cannot simulate it: the command above runs it on your machine.';
 function setStatus(msg) {
   // Many prompts end with "Click Run Simulation…". On the static page there is nothing to run.
   const text = isLive ? msg : String(msg ?? '').replace(/Click Run Simulation(?: to route| to compare)?\./, STATIC_RUN_HINT);
@@ -2105,7 +2104,7 @@ function syncWaypointInputs() {
   $('originInput').value = originPt ? originPt.name : '';
   $('destInput').value = destPt ? destPt.name : '';
   renderStopRows();
-  $('cliCode').textContent = buildCliCommand();
+  setCliText(buildCliCommand());
 }
 
 function markPinsChanged(msg, panToPt = null) {
@@ -2869,7 +2868,7 @@ function renderStopRows() {
     const dwIn = document.createElement('input');
     dwIn.type = 'number'; dwIn.min = '0'; dwIn.max = '960'; dwIn.step = '5';
     dwIn.value = String(st.dwell_min ?? 10); dwIn.title = 'Dwell minutes (0 = pass-through via)';
-    dwIn.addEventListener('input', () => { st.dwell_min = parseFloat(dwIn.value || '0'); $('cliCode').textContent = buildCliCommand(); });
+    dwIn.addEventListener('input', () => { st.dwell_min = parseFloat(dwIn.value || '0'); setCliText(buildCliCommand()); });
 
     const mSel = document.createElement('select');
     for (const [mv, ml] of [['auto', 'Auto'], ['pass_through', 'Via (0m)'], ['park', 'Park'], ['charge', 'Charge'], ['refuel', 'Refuel'], ['hotel', 'Hotel']]) {
@@ -2880,7 +2879,7 @@ function renderStopRows() {
       st.mode = mSel.value;
       if (st.mode === 'pass_through') { st.dwell_min = 0; dwIn.value = '0'; }
       else if (st.mode === 'hotel' && (!st.dwell_min || st.dwell_min < 120)) { st.dwell_min = 600; dwIn.value = '600'; }
-      $('cliCode').textContent = buildCliCommand();
+      setCliText(buildCliCommand());
     });
 
     bot.append(dwIn, mSel);
@@ -3036,7 +3035,6 @@ function loadPreset(pid) {
   hoverIdx = null;
   resetZoom(false);
   renderRoutePayload(currentPayload, true);
-  if ($('localRunBox')) $('localRunBox').classList.add('hidden');
   setStatus(isLive ? 'Preset loaded.' : 'Showing a precomputed result. Settings on this page build the command to run it yourself.');
 }
 
@@ -3281,7 +3279,7 @@ function finishSimJobUI(keepBarMs = 0) {
   activeSimJob = null;
   const btn = $('runBtn');
   btn.disabled = false;
-  btn.textContent = runButtonLabel();
+  btn.textContent = 'Run Simulation';
   $('cancelBtn').classList.add('hidden');
   if (keepBarMs > 0) {
     if (simHideTimer) clearTimeout(simHideTimer);
@@ -3311,7 +3309,7 @@ function cancelActiveSimulation(statusText = 'Simulation cancelled.') {
   activeSimJob = null;
   const btn = $('runBtn');
   btn.disabled = false;
-  btn.textContent = runButtonLabel();
+  btn.textContent = 'Run Simulation';
   $('cancelBtn').classList.add('hidden');
   setSimProgressUI(false);
   if (statusText) setStatus(statusText);
@@ -3340,25 +3338,36 @@ function _haversineKm(lat1, lon1, lat2, lon2) {
   return 2 * R * Math.asin(Math.min(1, Math.sqrt(a)));
 }
 
-// The published page has no simulator behind it: it displays results the Python simulator produced
-// ahead of time (docs/demo_data.json). Run therefore never alters a result here. It hands over the
-// command that produces one with the current settings.
-function runButtonLabel() { return isLive ? 'Run Simulation' : STATIC_RUN_LABEL; }
-
-function showLocalRunCommand() {
-  const cmd = buildCliCommand();
-  $('cliCode').textContent = cmd;
-  $('localRunCmd').textContent = cmd;
-  $('localRunBox').classList.remove('hidden');
-  setStatus('Nothing was simulated: the results on this page are precomputed. Run the command above on your machine, or start `drivecycle-gen ui` for this interface with the simulator attached.');
+// The command that reproduces the current settings: shown in the Advanced panel and, on the static
+// page, in the box that takes the place of the Run button.
+function setCliText(text) {
+  $('cliCode').textContent = text;
+  if ($('localRunCmd')) $('localRunCmd').textContent = text;
 }
+function refreshCliCommand() { setCliText(buildCliCommand()); }
+
+// The published page has no simulator behind it: it displays results the Python simulator produced
+// ahead of time (docs/demo_data.json). There is nothing to run, so the Run button is not shown at all.
+// Its place is taken by the command that runs the current settings on a machine that has the
+// simulator, kept up to date as settings change.
+function applyViewerMode() {
+  const built = demoBundle && demoBundle.generated_at ? String(demoBundle.generated_at).slice(0, 10) : null;
+  const src = demoBundle && demoBundle.backend_fingerprint ? String(demoBundle.backend_fingerprint).slice(0, 12) : null;
+  const badge = $('modeBadge');
+  badge.textContent = 'Precomputed Results Viewer';
+  badge.title = 'This page has no simulator. Every result shown was produced ahead of time by the Python simulator'
+    + (built ? ` (built ${built}${src ? `, source ${src}` : ''})` : '') + '. Run drivecycle-gen ui locally to simulate your own trips and fleets.';
+  $('runRow').classList.add('hidden');
+  $('viewerNote').textContent = 'Viewer only: this page cannot run simulations. Results are precomputed by the Python simulator'
+    + (built ? `, built ${built}` : '') + '. Settings do not change them; they build the command below.';
+  $('viewerNote').classList.remove('hidden');
+  $('localRunBox').classList.remove('hidden');
+}
+
 
 async function runSimulation() {
   const btn = $('runBtn');
-  if (!isLive) {
-    showLocalRunCommand();
-    return;
-  }
+  if (!isLive) return; // viewer: no simulator to call (the Run button is not shown)
 
   // If user typed a new city or shared workplace without clicking autocomplete, geocode first
   if (activeMode === 'fleet' && ($('fleetLocModeSel') && $('fleetLocModeSel').value === 'city') && $('fleetCityInput')) {
@@ -3607,7 +3616,7 @@ function renderRoutePayload(payload, fitMap = false) {
     formatDynamicsKpi(s),
   ]);
 
-  $('cliCode').textContent = payload.cli_command || buildCliCommand();
+  setCliText(payload.cli_command || buildCliCommand());
   const rTag = payload.router_used ? ` · ${payload.router_used.split('·')[0].trim()}` : '';
   $('mapBadge').textContent = `${payload.title} · ${s.driving_style} · ${s.weather_condition}${rTag}`;
 
@@ -4156,7 +4165,7 @@ function renderFleet(data) {
     chgKpi,
     ['POIs', `${fmap ? (fmap.workplaces || []).length + (fmap.stores || []).length : 0} places`, poiCounts],
   ]);
-  $('cliCode').textContent = data.cli_command || buildCliCommand();
+  setCliText(data.cli_command || buildCliCommand());
   if ($('fleetPoiBadge')) {
     $('fleetPoiBadge').textContent = `${poiCounts} · Click a row to inspect driver or use Full Fleet view`;
   }
@@ -5717,7 +5726,7 @@ if ($('resetThermalDefaultsBtn')) $('resetThermalDefaultsBtn').addEventListener(
   if ($('coldRlRange')) $('coldRlRange').value = '10';
   syncDefaultAuxSlidersForPowertrain(true);
   updateVehicleSettingsReadouts();
-  $('cliCode').textContent = buildCliCommand();
+  setCliText(buildCliCommand());
   noteInputChangedWhileRunning();
 });
 if ($('auxColdRange')) $('auxColdRange').addEventListener('input', () => { auxColdCustom = true; updateVehicleSettingsReadouts(); noteInputChangedWhileRunning(); });
@@ -5744,18 +5753,24 @@ document.querySelectorAll('.tab').forEach(btn => btn.addEventListener('click', (
   activeMode = btn.dataset.mode;
   setPickingTarget(null);
   syncModeUI();
-  $('cliCode').textContent = buildCliCommand();
+  setCliText(buildCliCommand());
   if (activeMode === 'fleet' && !currentFleet && demoBundle && demoBundle.sample_fleet) renderFleet(demoBundle.sample_fleet);
 }));
-$('regionSel').addEventListener('change', () => { $('cliCode').textContent = buildCliCommand(); noteInputChangedWhileRunning(); });
-$('loadRange').addEventListener('input', () => { updateLoadLabel(); updateConfigSummaryCards(); $('cliCode').textContent = buildCliCommand(); noteInputChangedWhileRunning(); });
+$('regionSel').addEventListener('change', () => { setCliText(buildCliCommand()); noteInputChangedWhileRunning(); });
+$('loadRange').addEventListener('input', () => { updateLoadLabel(); updateConfigSummaryCards(); setCliText(buildCliCommand()); noteInputChangedWhileRunning(); });
 ['dtInput', 'styleSel', 'trafficSel', 'condSel', 'weatherSel', 'stopModeSel', 'autoKmInput', 'dwellInput', 'maxDriveHrsInput', 'vehSegSel', 'vehTypeSel', 'trailerTypeSel', 'evRangeInput', 'cadenceSel', 'coldIdleCheck', 'coldIdleMaxInput', 'coldRlRange', 'auxColdRange', 'auxHotRange', 'fleetDrivers', 'fleetDays', 'fleetStartDate', 'seedInput', 'fleetSeedInput', 'snapCheck', 'highDetailOsmnx']
   .forEach(id => {
     const el = $(id);
     if (!el) return;
-    el.addEventListener('change', () => { updateVehicleSettingsReadouts(); $('cliCode').textContent = buildCliCommand(); noteInputChangedWhileRunning(); });
+    el.addEventListener('change', () => { updateVehicleSettingsReadouts(); setCliText(buildCliCommand()); noteInputChangedWhileRunning(); });
     el.addEventListener('input', () => { updateVehicleSettingsReadouts(); noteInputChangedWhileRunning(); });
   });
+// Any other setting (seed, fleet mix, checkboxes…): events bubble here after the control's own handler.
+['input', 'change'].forEach(evt => {
+  const panel = $('runBtn').closest('aside');
+  // Choosing a preset shows that preset's own recorded command; leave it until a setting changes.
+  if (panel) panel.addEventListener(evt, (e) => { if (!e.target || e.target.id !== 'presetSel') refreshCliCommand(); });
+});
 $('runBtn').addEventListener('click', runSimulation);
 $('cancelBtn').addEventListener('click', () => cancelActiveSimulation('Simulation cancelled by user.'));
 
@@ -5877,16 +5892,7 @@ async function boot() {
     badge.title = 'Hybrid Routing: cached OSMnx graphs locally and OSRM + DEM globally.';
     badge.classList.add('live');
   } else {
-    const built = demoBundle && demoBundle.generated_at ? String(demoBundle.generated_at).slice(0, 10) : null;
-    const src = demoBundle && demoBundle.backend_fingerprint ? String(demoBundle.backend_fingerprint).slice(0, 12) : null;
-    badge.textContent = 'Precomputed Results Viewer';
-    badge.title = 'This page has no simulator. Every result shown was produced ahead of time by the Python simulator'
-      + (built ? ` (built ${built}${src ? `, source ${src}` : ''})` : '') + '. Run drivecycle-gen ui locally to simulate your own trips and fleets.';
-    $('runBtn').textContent = runButtonLabel();
-    $('runBtn').title = 'This page cannot simulate. Shows the command that runs these settings on your machine.';
-    $('viewerNote').textContent = 'Viewer only: results are precomputed by the Python simulator'
-      + (built ? `, built ${built}` : '') + '. Settings here do not change them; they build the command to run locally.';
-    $('viewerNote').classList.remove('hidden');
+    applyViewerMode();
   }
 
   if (appConfig) populateRegions();

@@ -4053,7 +4053,7 @@ def test_demo_data_was_built_from_the_current_simulator(tmp_path: Path) -> None:
 
 
 def test_regression_static_page_is_a_viewer_that_never_alters_results() -> None:
-    """Static page (W5/W6): Run cannot simulate there, so it must leave the precomputed result alone."""
+    """Static page (W5/W6): it cannot simulate, so it has no Run button and nothing alters a precomputed result."""
     import json
     import shutil
     import subprocess
@@ -4065,7 +4065,7 @@ def test_regression_static_page_is_a_viewer_that_never_alters_results() -> None:
     # No browser-side stand-ins for the simulator are left in the page
     for gone in ("resynthesizeClientDemo", "runClientFleetDemo", "buildClientDriverPayload", "_clientSpec", "COND_PARAMS"):
         assert gone not in ui, gone
-    assert "showLocalRunCommand();" in ui and "Precomputed Results Viewer" in ui
+    assert "applyViewerMode();" in ui and "Precomputed Results Viewer" in ui
 
     node = shutil.which("node")
     if node is None:
@@ -4079,12 +4079,13 @@ def test_regression_static_page_is_a_viewer_that_never_alters_results() -> None:
     assert proc.returncode == 0, proc.stderr
     res = json.loads(proc.stdout)
 
-    assert res["run_label"] != "Run Simulation"
+    # No Run button without a simulator: the command for the current settings is shown in its place
+    assert res["run_button_hidden"] is True and res["command_box_hidden"] is False
+    assert res["badge"] == "Precomputed Results Viewer"
     assert len(res["presets"]) >= 7
     for preset_id, r in res["presets"].items():
-        # Style, traffic, weather, powertrain and seed were all changed before pressing Run twice
+        # Style, traffic, weather, powertrain and seed were all changed, then the Run handler called twice
         assert r["shown_is_the_preset"], preset_id
-        assert r["box_hidden_before"] and not r["box_hidden_after"], preset_id
         assert "--style aggressive" in r["command"] and "--vehicle-type ice" in r["command"] and "--seed 99" in r["command"]
-        assert r["status"].startswith("Nothing was simulated"), preset_id
+        assert r["command_matches_advanced_panel"], preset_id
     assert "Click Run Simulation" not in res["pin_prompt"] and "cannot simulate" in res["pin_prompt"]
