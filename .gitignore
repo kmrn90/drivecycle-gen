@@ -2,6 +2,14 @@
 .DS_Store
 ._*
 
+# Local secrets & editor/agent state
+.env
+.env.*
+*.pem
+*.key
+*.p12
+.claude/
+
 # Python
 __pycache__/
 *.py[cod]
