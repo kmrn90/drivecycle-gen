@@ -6055,11 +6055,29 @@ def test_app_mode_stops_with_its_last_browser_window(tmp_path: Path, monkeypatch
         assert answer.startswith(b"HTTP/1.1 101 ") and b"s3pPLMBiTxaQ9kYGzzhZRbK+xOo=" in answer
         second, _ = open_page(port)
         first.close()
+
+        # Firefox pings when the network changes, and drops a connection whose ping gets no answer. Neither a
+        # ping nor a message is the page closing, however the bytes are split up
+        def frame(opcode: int, payload: bytes, mask: bytes = b"\x11\x22\x33\x44") -> bytes:
+            n = len(payload)
+            size = bytes([0x80 | n]) if n < 126 else bytes([0xFE]) + n.to_bytes(2, "big")
+            return bytes([0x80 | opcode]) + size + mask + bytes(b ^ mask[i % 4] for i, b in enumerate(payload))
+
+        second.sendall(frame(0x9, b""))
+        assert second.recv(100) == b"\x8a\x00"
+        for piece in (frame(0x1, b"x" * 3000) + frame(0xA, b"") + frame(0x9, b"hello")[:4], frame(0x9, b"hello")[4:]):
+            second.sendall(piece)
+            time.sleep(0.05)
+        assert second.recv(100) == b"\x8a\x05hello"
         app.join(timeout=1.5)
         assert app.is_alive()
-        second.close()
+
+        # A closing frame is answered, and ends it even while the connection itself is still open
+        second.sendall(frame(0x8, b"\x03\xe9"))
+        assert second.recv(100) == b"\x88\x00"
         app.join(timeout=10.0)
         assert not app.is_alive()
+        second.close()
     finally:
         other_program.close()
 
