@@ -4475,3 +4475,97 @@ def test_regression_cli_says_when_it_drops_or_replaces_something(tmp_path: Path,
         basemap = extract_vector_basemap(METRO_DETROIT_NORTH, cache_dir=cache, provider=OfflineProvider(cache_dir=cache))
     assert basemap["layers"] == {"0": [], "1": [], "2": [], "3": []} and len(basemap["anchors"]) == len(METRO_DETROIT_NORTH.anchors)
     assert not (cache / "metro_detroit_north_basemap.json").exists(), "the stand-in basemap is not cached"
+
+
+def test_regression_historical_weather_is_continuous_over_new_year(tmp_path: Path, monkeypatch) -> None:
+    """A run over New Year reads two consecutive archive years, with no step at midnight on 1 January."""
+    import math
+    from datetime import timedelta
+
+    import drivecycle_gen.weather as weather_mod
+
+    requested: list[tuple[str, str]] = []
+
+    class Response:
+        def __init__(self, payload):
+            self.payload = payload
+
+        def raise_for_status(self):
+            pass
+
+        def json(self):
+            return self.payload
+
+    def fake_nasa(url, params=None, timeout=None):
+        requested.append((params["start"], params["end"]))
+        hour = datetime.strptime(params["start"], "%Y%m%d")
+        last = datetime.strptime(params["end"], "%Y%m%d") + timedelta(hours=23)
+        t2m, flat = {}, {}
+        while hour <= last:
+            key = hour.strftime("%Y%m%d%H")
+            # Smooth within a year and 10 degC apart between years, so reading the wrong year shows
+            t2m[key] = (hour.year - 2024) * 10.0 + 3.0 * math.sin(2.0 * math.pi * (hour.hour - 9) / 24.0)
+            flat[key] = 2.0
+            hour += timedelta(hours=1)
+        params_out = {"T2M": t2m, "PRECTOTCORR": dict.fromkeys(t2m, 0.0), "ALLSKY_SFC_SW_DWN": flat, "WS10M": flat, "WD10M": flat}
+        return Response({"geometry": {"coordinates": [0, 0, 200.0]}, "properties": {"parameter": params_out}})
+
+    monkeypatch.setattr(weather_mod.requests, "get", fake_nasa)
+
+    def series(start: datetime, hours: int, prefetch: bool, cache: str):
+        weather_mod._NASA_MEM_CACHE.clear()
+        requested.clear()
+        provider = weather_mod.NasaPowerWeatherProvider(42.5, -83.1, cache_dir=tmp_path / cache)
+        if prefetch:
+            provider.prefetch_window(start, start + timedelta(hours=hours))
+        times = [start + timedelta(minutes=10 * i) for i in range(hours * 6)]
+        temps = np.array([provider.temperature_at(t) for t in times])
+        assert not provider.used_fallback
+        return temps, list(requested)
+
+    # A week over New Year 2026/27 (beyond the archive): Dec reads 2023 and Jan reads 2024, in one request
+    temps, calls = series(datetime(2026, 12, 29, 8), 7 * 24, prefetch=True, cache="a")
+    assert calls == [("20231229", "20240106")], calls
+    assert float(np.max(np.abs(np.diff(temps)))) < 2.0, "temperature steps at New Year midnight"
+    assert temps[0] < -5.0 < 5.0 > temps[-1] > -5.0, "December is the year before January"
+
+    # The same dates inside the archive are read as themselves
+    _, calls = series(datetime(2023, 12, 29, 8), 7 * 24, prefetch=True, cache="b")
+    assert calls == [("20231229", "20240106")], calls
+
+    # Without a prefetch both sides reuse one archive year: no request past the archive, and a ramp, not a step
+    temps, calls = series(datetime(2026, 12, 31, 20), 8, prefetch=False, cache="c")
+    assert all(start[:4] == "2024" and end[:4] == "2024" for start, end in calls), calls
+    assert float(np.max(np.abs(np.diff(temps)))) < 1.0
+
+    # A run within one year is unchanged: it reads `historical_year`
+    _, calls = series(datetime(2026, 3, 1, 8), 3 * 24, prefetch=True, cache="d")
+    assert calls == [("20240301", "20240305")], calls
+
+
+def test_regression_validate_tolerance_follows_the_time_step() -> None:
+    """The vel/accel consistency check accepts a valid 2 s cycle and still catches a wrong accel channel at 20 Hz."""
+    from drivecycle_gen.models import DriveCycle
+
+    def cycle(dt: float, accel_scale: float = 1.0, accel_offset: float = 0.0) -> DriveCycle:
+        t_fine = np.arange(0.0, 600.0 + 1e-9, 0.01)
+        # Stop-and-go speed profile with ~1.9 m/s2 peaks, sampled exactly: accel is the true derivative
+        v_fine = 12.0 * (1.0 - np.cos(2.0 * np.pi * t_fine / 40.0)) * 0.5
+        a_fine = 12.0 * 0.5 * (2.0 * np.pi / 40.0) * np.sin(2.0 * np.pi * t_fine / 40.0)
+        t = np.arange(0.0, 600.0 + 1e-9, dt)
+        v = np.interp(t, t_fine, v_fine)
+        a = np.interp(t, t_fine, a_fine) * accel_scale + accel_offset
+        return DriveCycle(trip_id="v", time_s=t, vel_mps=v, accel_mps2=a, grade_pct=np.zeros(len(t)), ambient_temp_c=np.full(len(t), 20.0), dt_s=dt)
+
+    for dt in (0.05, 0.5, 1.0, 2.0):
+        assert cycle(dt).validate() == [], dt
+
+    # A valid cycle whose sampled accel drifts 1.6 m/s from velocity at a 2 s step (as real trips do) is accepted
+    drifting = cycle(2.0, accel_offset=0.0027)
+    drift = float(np.max(np.abs(drifting.vel_mps[0] + np.cumsum(0.5 * (drifting.accel_mps2[:-1] + drifting.accel_mps2[1:]) * 2.0) - drifting.vel_mps[1:])))
+    assert 1.5 < drift < 2.4 and drifting.validate() == []
+
+    # At 20 Hz the same 1.6 m/s drift, or an accel channel 5% off, is an error (both passed the old 1.5 m/s limit)
+    assert any("kinematic mismatch" in e for e in cycle(0.05, accel_offset=0.0027).validate())
+    assert any("kinematic mismatch" in e for e in cycle(0.05, accel_scale=1.05).validate())
+    assert cycle(0.05, accel_scale=1.05).validate(max_kinematic_err_mps=1.5) == []

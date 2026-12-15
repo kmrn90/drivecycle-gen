@@ -412,13 +412,8 @@ class OpenMeteoTemperatureProvider(TemperatureModel):
         return round(max(MIN_AMBIENT_TEMP_C, base_c + lapse + lat_shift), 2)
 
 
-def _map_to_historical_date(d: date, historical_year: int = 2024) -> date:
-    """Map future or recent dates onto a guaranteed-complete historical year (<= 2024 for NASA POWER)."""
-    if 2001 <= d.year <= 2024:
-        return d
-    target_year = min(int(historical_year), 2024)
-    day = 28 if (d.month == 2 and d.day == 29) else d.day
-    return date(target_year, d.month, day)
+_NASA_ARCHIVE_FIRST_YEAR = 2001
+_NASA_ARCHIVE_LAST_YEAR = 2024  # last year treated as complete in NASA POWER
 
 
 class NasaPowerWeatherProvider(TemperatureModel):
@@ -467,6 +462,8 @@ class NasaPowerWeatherProvider(TemperatureModel):
         # Monotonic deadlines: per request key after any failure, and provider-wide after a connection failure
         self._retry_after: dict[str, float] = {}
         self._offline_until = 0.0
+        # Calendar year that maps onto `historical_year` (None: no mapping needed so far)
+        self._anchor_year: int | None = None
 
     @property
     def used_fallback(self) -> bool:
@@ -478,9 +475,37 @@ class NasaPowerWeatherProvider(TemperatureModel):
             return self.fallback.effective_source
         return self.name
 
+    def _hist_date(self, d: date) -> date:
+        """The archive day that stands in for calendar day `d`.
+
+        Days inside the archive are themselves. Later ones are shifted back by whole years so that the
+        latest year of the run lands on `historical_year` and the years before it on the years before
+        that: a run over New Year reads two consecutive archive years rather than both ends of one.
+        """
+        anchor = self._anchor_year  # set by prefetch_window, which knows the run's span
+        if _NASA_ARCHIVE_FIRST_YEAR <= d.year <= _NASA_ARCHIVE_LAST_YEAR and (
+            anchor is None or anchor <= _NASA_ARCHIVE_LAST_YEAR
+        ):
+            return d
+        # Without a prefetched span, and for a year after it, every year reuses `historical_year`
+        year = self.historical_year - (max(0, anchor - d.year) if anchor is not None else 0)
+        year = max(_NASA_ARCHIVE_FIRST_YEAR, year)
+        try:
+            return date(year, d.month, d.day)
+        except ValueError:  # 29 February mapped onto a year without one
+            return date(year, 2, 28)
+
     def _hist_dt(self, dt: datetime) -> datetime:
-        hd = _map_to_historical_date(dt.date(), historical_year=self.historical_year)
+        hd = self._hist_date(dt.date())
         return datetime(hd.year, hd.month, hd.day, dt.hour, dt.minute, dt.second)
+
+    def _hour_key(self, dt: datetime, offset_h: int = 0) -> str:
+        """Archive key of the hour `offset_h` hours from `dt`, in calendar time.
+
+        The offset is applied before mapping onto the archive, so the hour after 23:00 on a mapped
+        31 December is the same archive hour the next lookup will read, not one a year further on.
+        """
+        return self._hist_dt(dt + timedelta(hours=offset_h)).strftime("%Y%m%d%H")
 
     def _load_range(self, start_d: date, end_d: date) -> None:
         s_str = start_d.strftime("%Y%m%d")
@@ -597,36 +622,32 @@ class NasaPowerWeatherProvider(TemperatureModel):
         # Include +1 trailing day so 23:00..23:59 on the last day interpolates smoothly into next-day 00:00
         raw_start = start_dt.date()
         raw_end = max(raw_start, end_dt.date()) + timedelta(days=1)
-        # If the entire requested window is already inside the real historical NASA archive (2001..2024),
-        # fetch the exact contiguous dates (including real cross-year spans like 2023-12-29 -> 2024-01-04).
-        if 2001 <= raw_start.year <= 2024 and 2001 <= raw_end.year <= 2024:
-            self._load_chunked(raw_start, raw_end)
-            return
-
-        # Otherwise map onto `self.historical_year`, splitting across Dec 31 -> Jan 1 if needed
-        h_start = _map_to_historical_date(raw_start, historical_year=self.historical_year)
-        span_days = max(1, min(365, (raw_end - raw_start).days))
-        h_end = h_start + timedelta(days=span_days)
-        if h_end.year > h_start.year:
-            year_end = date(h_start.year, 12, 31)
-            self._load_chunked(h_start, year_end)
-            overflow_days = (h_end - year_end).days
-            self._load_chunked(
-                date(h_start.year, 1, 1),
-                min(year_end, date(h_start.year, 1, 1) + timedelta(days=max(0, overflow_days - 1))),
-            )
-        else:
+        in_archive = (
+            _NASA_ARCHIVE_FIRST_YEAR <= raw_start.year <= _NASA_ARCHIVE_LAST_YEAR
+            and _NASA_ARCHIVE_FIRST_YEAR <= raw_end.year <= _NASA_ARCHIVE_LAST_YEAR
+        )
+        # A window inside the archive is read as it is; otherwise its last year maps onto `historical_year`
+        self._anchor_year = None if in_archive else raw_end.year
+        h_start = self._hist_date(raw_start)
+        h_end = self._hist_date(raw_end)
+        if h_start <= h_end:
             self._load_chunked(h_start, h_end)
+        else:  # longer than the archive reaches back: the clamped years overlap
+            self._load_chunked(h_start, date(h_start.year, 12, 31))
+            self._load_chunked(date(h_end.year, 1, 1), h_end)
 
-    def _ensure_day(self, hdt: datetime) -> None:
+    def _ensure_day(self, dt: datetime) -> datetime:
+        """Load the archive day standing in for `dt` (and the next one near midnight); return the archive time."""
+        hdt = self._hist_dt(dt)
         d_str = hdt.strftime("%Y%m%d")
         if d_str not in self._fetched_days:
             # Fetch a compact 3-day block around un-prefetched single trips so nearby days & midnight 00:00 are cached
-            self._load_range(hdt.date(), hdt.date() + timedelta(days=2))
+            self._load_range(hdt.date(), min(hdt.date() + timedelta(days=2), date(hdt.year, 12, 31)))
         if hdt.hour == 23 and (hdt.minute > 0 or hdt.second > 0):
-            next_hdt = hdt + timedelta(hours=1)
-            if next_hdt.strftime("%Y%m%d") not in self._fetched_days:
-                self._load_range(next_hdt.date(), next_hdt.date() + timedelta(days=1))
+            next_hd = self._hist_date((dt + timedelta(hours=1)).date())
+            if next_hd.strftime("%Y%m%d") not in self._fetched_days:
+                self._load_range(next_hd, next_hd + timedelta(days=1))
+        return hdt
 
     def temperature_at(
         self,
@@ -635,11 +656,9 @@ class NasaPowerWeatherProvider(TemperatureModel):
         lat: float | None = None,
         lon: float | None = None,
     ) -> float:
-        hdt = self._hist_dt(dt)
-        self._ensure_day(hdt)
+        hdt = self._ensure_day(dt)
         k0 = hdt.strftime("%Y%m%d%H")
-        hdt1 = hdt + timedelta(hours=1)
-        k1 = hdt1.strftime("%Y%m%d%H")
+        k1 = self._hour_key(dt, 1)
         t0 = self._t2m.get(k0)
         if t0 is None:
             self._used_fallback = True
@@ -668,10 +687,9 @@ class NasaPowerWeatherProvider(TemperatureModel):
         is_highway: bool = True,
     ) -> tuple[float, float]:
         """Return road-height (z=1.8 m) wind speed (m/s) & direction FROM (deg) using Hellman power law."""
-        hdt = self._hist_dt(dt)
-        self._ensure_day(hdt)
+        hdt = self._ensure_day(dt)
         k0 = hdt.strftime("%Y%m%d%H")
-        k1 = (hdt + timedelta(hours=1)).strftime("%Y%m%d%H")
+        k1 = self._hour_key(dt, 1)
         ws0 = self._ws10m.get(k0)
         wd0 = self._wd10m.get(k0)
         if ws0 is None or wd0 is None:
@@ -694,8 +712,7 @@ class NasaPowerWeatherProvider(TemperatureModel):
         lat: float | None = None,
         lon: float | None = None,
     ) -> float:
-        hdt = self._hist_dt(dt)
-        self._ensure_day(hdt)
+        hdt = self._ensure_day(dt)
         k0 = hdt.strftime("%Y%m%d%H")
         val = self._solar.get(k0)
         if val is None:
@@ -709,16 +726,15 @@ class NasaPowerWeatherProvider(TemperatureModel):
         lat: float | None = None,
         lon: float | None = None,
     ) -> str | None:
-        hdt = self._hist_dt(dt)
-        self._ensure_day(hdt)
+        hdt = self._ensure_day(dt)
         k0 = hdt.strftime("%Y%m%d%H")
         if k0 not in self._t2m:
             return None
         temp_c = self.temperature_at(dt, elevation_m=elevation_m, lat=lat)
         p_now = float(self._precip.get(k0, 0.0))
         # Carryover wetness/snowpack from the prior 2 hours so roads remain slick after a storm passes
-        p_prev1 = float(self._precip.get((hdt - timedelta(hours=1)).strftime("%Y%m%d%H"), 0.0))
-        p_prev2 = float(self._precip.get((hdt - timedelta(hours=2)).strftime("%Y%m%d%H"), 0.0))
+        p_prev1 = float(self._precip.get(self._hour_key(dt, -1), 0.0))
+        p_prev2 = float(self._precip.get(self._hour_key(dt, -2), 0.0))
         eff_precip = max(p_now, 0.65 * p_prev1, 0.35 * p_prev2)
 
         if temp_c <= 0.8:
@@ -728,13 +744,13 @@ class NasaPowerWeatherProvider(TemperatureModel):
                     return "ice"
                 return "snow"
             # Refreeze check: was it wet and warmer earlier?
-            t_prev2 = self._t2m.get((hdt - timedelta(hours=2)).strftime("%Y%m%d%H"))
+            t_prev2 = self._t2m.get(self._hour_key(dt, -2))
             if t_prev2 is not None and t_prev2 > 1.0 and max(p_prev1, p_prev2) >= 0.5:
                 return "ice"
             # 6-hour snowpack persistence: accumulated recent snow stays slick below freezing
             if temp_c <= 0.5:
                 snow_6h = sum(
-                    float(self._precip.get((hdt - timedelta(hours=h)).strftime("%Y%m%d%H"), 0.0))
+                    float(self._precip.get(self._hour_key(dt, -h), 0.0))
                     for h in range(1, 7)
                 )
                 if snow_6h >= 1.5:

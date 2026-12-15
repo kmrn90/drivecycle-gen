@@ -441,8 +441,14 @@ class DriveCycle:
         max_grade_pct: float = 18.0,
         max_jerk_p99_mps3: float = 8.0,
         max_jerk_peak_mps3: float = 25.0,
+        max_kinematic_err_mps: float | None = None,
     ) -> list[str]:
-        """Return a list of physical validity violations (empty means valid)."""
+        """Return a list of physical validity violations (empty means valid).
+
+        `max_kinematic_err_mps` bounds how far the integral of `accel_mps2` may drift from `vel_mps`.
+        Left as None it scales with the sampling step (0.15 m/s at 20 Hz up to 2.4 m/s at a 2 s step),
+        because a sampled acceleration reproduces velocity only to within the step.
+        """
         errors: list[str] = []
         if not math.isfinite(self.dt_s) or self.dt_s <= 0.0:
             errors.append(f"dt_s must be finite and > 0, got {self.dt_s!r}")
@@ -535,8 +541,15 @@ class DriveCycle:
         # Kinematic consistency check: compare integral of accel to velocity delta
         v_from_a = self.vel_mps[0] + np.cumsum(0.5 * (self.accel_mps2[:-1] + self.accel_mps2[1:]) * dt_diffs)
         max_v_err = float(np.max(np.abs(v_from_a - self.vel_mps[1:])))
-        if max_v_err > 1.5:
-            errors.append(f"kinematic mismatch between vel and accel: max error {max_v_err:.2f} m/s")
+        if max_kinematic_err_mps is None:
+            # Generated cycles measure up to ~0.8 m/s of drift per second of step (0.008 m/s at 0.05 s).
+            # A fixed 1.5 m/s was 190x too loose at 20 Hz and rejected valid cycles at a 2 s step.
+            max_kinematic_err_mps = min(2.5, max(0.15, 1.2 * float(np.median(dt_diffs))))
+        if max_v_err > max_kinematic_err_mps:
+            errors.append(
+                f"kinematic mismatch between vel and accel: max error {max_v_err:.2f} m/s "
+                f"(limit {max_kinematic_err_mps:.2f} m/s at this time step)"
+            )
         return errors
 
 
