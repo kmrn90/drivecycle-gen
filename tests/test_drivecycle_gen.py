@@ -4089,3 +4089,148 @@ def test_regression_static_page_is_a_viewer_that_never_alters_results() -> None:
         assert "--style aggressive" in r["command"] and "--vehicle-type ice" in r["command"] and "--seed 99" in r["command"]
         assert r["command_matches_advanced_panel"], preset_id
     assert "Click Run Simulation" not in res["pin_prompt"] and "cannot simulate" in res["pin_prompt"]
+
+
+def test_regression_plug_in_cadence_counts_home_plug_ins_and_respects_no_home_charger():
+    """A workplace top-up must not reset the home cadence, and a persona without a home charger never charges there."""
+    from datetime import datetime
+
+    from drivecycle_gen.models import SoakEventRecord
+    from drivecycle_gen.personas import get_persona
+    from drivecycle_gen.regions import METRO_DETROIT_NORTH
+    from drivecycle_gen.routing import OSMnxRouteProvider
+    from drivecycle_gen.scheduler import _decide_cadence_charging, generate_schedule
+    from drivecycle_gen.vehicle import build_vehicle_spec
+
+    provider = OSMnxRouteProvider(graph=_build_synthetic_detroit_graph())
+
+    def soaks(persona_name: str, vehicle_type: str, cadence: str, days: int = 8):
+        persona = get_persona(persona_name)
+        vehicle = build_vehicle_spec(segment="midsize_suv", vehicle_type=vehicle_type, plug_in_cadence=cadence)
+        sched = generate_schedule(
+            METRO_DETROIT_NORTH, provider, persona=persona_name, days=days, dt_s=1.0, seed=7,
+            vehicle=vehicle, start_date=datetime(2026, 4, 6),
+        )
+        home, work = [], []
+        for ev in sched.manifest.events:
+            if not isinstance(ev, SoakEventRecord):
+                continue
+            loc = (ev.ground_truth or {}).get("location_id")
+            if loc == persona.home_id and ev.duration_s >= 6 * 3600:
+                home.append(ev)
+            elif loc == persona.work_id and ev.duration_s >= 5400:
+                work.append(ev)
+        return home, work
+
+    # A PHEV that tops up at work every day still plugs in at home on its home cadence
+    home, work = soaks("nightly_commuter", "phev", "every_day")
+    assert sum(ev.plugged_in for ev in work) >= 4, "the scenario needs workplace charging to mean anything"
+    later_nights = [ev for ev in home if ev.ground_truth["plug_reason"] != "already_full"]
+    assert len(later_nights) >= 6
+    assert all(ev.plugged_in for ev in later_nights), [ev.ground_truth["plug_reason"] for ev in later_nights]
+
+    home, work = soaks("nightly_commuter", "phev", "every_3_days")
+    plug_days = [ev.start_time.date() for ev in home if ev.plugged_in]
+    assert len(plug_days) >= 2, "an every-3-days driver still plugs in at home"
+    assert all((b - a).days == 3 for a, b in zip(plug_days, plug_days[1:])), plug_days
+
+    # No home charger means no home charging, whatever the vehicle's cadence says
+    for persona_name in ("non_plugger", "workplace_plugger"):
+        assert get_persona(persona_name).home_charger_kw == 0.0
+        home, work = soaks(persona_name, "bev", "every_day", days=6)
+        assert home and not any(ev.plugged_in for ev in home), persona_name
+        assert all(ev.charger_kw == 0.0 for ev in home)
+        if persona_name == "non_plugger":
+            assert not any(ev.plugged_in for ev in work), "non_plugger has no workplace charging either"
+        else:
+            assert sum(ev.plugged_in for ev in work) >= 3, "with no home charger the daily habit moves to work"
+
+    # The decision itself: a home charger of 0 kW on either the persona or the vehicle is 'none'
+    persona = get_persona("nightly_commuter")
+    no_charger_vehicle = build_vehicle_spec(segment="midsize_suv", vehicle_type="bev", plug_in_cadence="every_day", home_charger_kw=0.0)
+    plugged, kw, reason = _decide_cadence_charging(
+        loc_id=persona.home_id, soak_start=datetime(2026, 4, 7, 18, 0), soak_dur_s=12 * 3600.0, persona=persona,
+        vehicle=no_charger_vehicle, cur_ev_frac=0.5, last_cadence_plug_date=datetime(2026, 4, 1), anchor_charger_kw=0.0, trip_num=3,
+    )
+    assert (plugged, kw, reason) == (False, 0.0, "no_home_charger")
+
+
+def test_regression_weather_and_traffic_follow_the_trip_not_the_departure():
+    """With 'auto' weather history, snow met mid-trip slows that stretch; fixed-condition trips are unaffected."""
+    import math
+    from datetime import datetime
+
+    from drivecycle_gen.kinematics import synthesize_drive_cycle
+    from drivecycle_gen.models import BottleneckZone, Route, RouteSegment
+    from drivecycle_gen.weather import get_temperature_model
+
+    lat0 = 42.0
+
+    def lon_at(km: float) -> float:
+        return -85.0 + km / (111.32 * math.cos(math.radians(lat0)))
+
+    def straight_motorway(total_km: int) -> Route:
+        segs = [
+            RouteSegment(
+                length_m=5000.0, speed_limit_mps=31.3, highway_type="motorway",
+                start_lat=lat0, start_lon=lon_at(5 * i), end_lat=lat0, end_lon=lon_at(5 * (i + 1)),
+            )
+            for i in range(total_km // 5)
+        ]
+        return Route(
+            origin_id="a", destination_id="b", region="test", provider="test",
+            total_distance_m=total_km * 1000.0, estimated_duration_s=total_km * 1000.0 / 30.0, segments=segs,
+        )
+
+    climatology = get_temperature_model("climatology")
+
+    class SnowBelt(type(climatology)):
+        """Weather history with snow on the road east of km 100 and dry pavement before it."""
+
+        def condition_at(self, dt, elevation_m=None, lat=None, lon=None):
+            return "snow" if lon is not None and lon >= lon_at(100) else "dry"
+
+    snow_belt = SnowBelt.__new__(SnowBelt)
+    snow_belt.__dict__.update(climatology.__dict__)
+
+    def drive(temp_model, condition: str, depart: str = "2026-01-13T08:00", bottlenecks=None, traffic="free_flow", km: int = 200):
+        cyc = synthesize_drive_cycle(
+            route=straight_motorway(km), trip_id="t", start_time=datetime.fromisoformat(depart), dt_out_s=1.0,
+            rng=np.random.default_rng(5), temp_model=temp_model, weather_condition=condition,
+            bottlenecks=bottlenecks or [], traffic=traffic,
+        )
+        v = np.asarray(cyc.vel_mps)
+        d_km = np.concatenate([[0.0], np.cumsum(0.5 * (v[1:] + v[:-1]) * np.diff(np.asarray(cyc.time_s)))]) / 1000.0
+
+        def mph(lo: float, hi: float) -> float:
+            return float(v[(d_km >= lo) & (d_km < hi)].mean()) * 2.23694
+
+        return cyc, mph
+
+    dry, dry_mph = drive(climatology, "dry")
+    snow, snow_mph = drive(climatology, "snow")
+    mixed, mixed_mph = drive(snow_belt, "auto")
+
+    assert abs(mixed_mph(10, 90) - dry_mph(10, 90)) < 1.0, "the dry start drives like a dry trip"
+    assert abs(mixed_mph(110, 190) - snow_mph(110, 190)) < 1.5, "the snowy half drives like a snow trip"
+    assert mixed_mph(110, 190) < mixed_mph(10, 90) - 15.0
+    assert float(dry.time_s[-1]) + 600.0 < float(mixed.time_s[-1]) < float(snow.time_s[-1]) - 600.0
+    assert not mixed.metadata["truncated"]
+    assert mixed.metadata["weather_conditions_en_route"] == ["dry", "snow"]
+
+    # A named condition holds for the whole trip even when the model has history that disagrees
+    fixed, fixed_mph = drive(snow_belt, "dry")
+    assert fixed.metadata["weather_conditions_en_route"] == ["dry"]
+    assert np.array_equal(np.asarray(fixed.vel_mps), np.asarray(dry.vel_mps))
+
+    # Congestion at a bottleneck depends on when the vehicle gets there, and the trip's traffic label on where
+    # its time went: leaving at 05:30 the pinch at km 220 is met in the morning peak, leaving at 12:00 it is not.
+    pinch = [BottleneckZone(
+        id="bn", name="AM pinch", lat=lat0, lon=lon_at(220), radius_m=4000.0,
+        am_severity=0.9, pm_severity=0.1, midday_severity=0.05, am_peak_bearing_deg=90.0,
+    )]
+    early, early_mph = drive(climatology, "dry", depart="2026-04-07T05:30", bottlenecks=pinch, traffic=None, km=250)
+    noon, noon_mph = drive(climatology, "dry", depart="2026-04-07T12:00", bottlenecks=pinch, traffic=None, km=250)
+    assert early_mph(216, 224) < noon_mph(216, 224) - 15.0
+    assert len(early.metadata["traffic_profiles_en_route"]) >= 2, early.metadata["traffic_profiles_en_route"]
+    assert early.metadata["traffic_profile"] in early.metadata["traffic_profiles_en_route"]

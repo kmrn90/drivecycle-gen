@@ -227,6 +227,27 @@ def _apply_charge_soak(
     }
 
 
+_CADENCE_DAYS = {"every_day": 1, "every_other_day": 2, "every_3_days": 3}
+
+
+def _home_charger_kw(persona: PersonaSpec, vehicle: VehicleSpec) -> float:
+    """Home charging power for this driver in kW, 0.0 when there is nowhere to plug in at home.
+
+    `home_charger_kw=0` on the persona (the household has no charger) or on the vehicle (it is given
+    none) both mean no home charging. Otherwise the vehicle's own charger rating applies.
+    """
+    if persona.home_charger_kw <= 0.0 or vehicle.home_charger_kw <= 0.0:
+        return 0.0
+    return vehicle.home_charger_kw
+
+
+def _work_charger_kw(persona: PersonaSpec, anchor_charger_kw: float) -> float:
+    """Workplace charging power in kW: the workplace's own chargers, unless the persona has no access to them."""
+    if persona.work_charger_kw <= 0.0:
+        return 0.0
+    return anchor_charger_kw if anchor_charger_kw > 0.0 else 0.0
+
+
 def _decide_cadence_charging(
     loc_id: str,
     soak_start: datetime,
@@ -234,11 +255,17 @@ def _decide_cadence_charging(
     persona: PersonaSpec,
     vehicle: VehicleSpec,
     cur_ev_frac: float,
-    last_plug_date: datetime,
+    last_cadence_plug_date: datetime,
     anchor_charger_kw: float,
     trip_num: int,
 ) -> tuple[bool, float, str]:
-    """Cadence- and range-driven plug-in decision for BEV/PHEV vehicles."""
+    """Cadence- and range-driven plug-in decision for BEV/PHEV vehicles.
+
+    The cadence (`every_day`, `every_other_day`, `every_3_days`) is the driver's habit of plugging in at
+    their regular charger: at home, or at work for a driver with no home charger. It counts days since
+    the last plug-in *there* (`last_cadence_plug_date`); charging anywhere else (an opportunistic
+    workplace top-up, a DC fast stop) does not reset it.
+    """
     if vehicle.vehicle_type not in ("bev", "phev") or vehicle.usable_ev_kwh <= 0.0:
         return False, 0.0, "not_plug_in"
     if soak_dur_s < 1800.0:
@@ -249,9 +276,9 @@ def _decide_cadence_charging(
 
     ev_rem_mi = cur_ev_frac * vehicle.ev_range_mi
     cadence = vehicle.plug_in_cadence
-    home_kw = vehicle.home_charger_kw if vehicle.home_charger_kw > 0.0 else max(persona.home_charger_kw, 7.2)
+    home_kw = _home_charger_kw(persona, vehicle)
     # Workplace charging is only possible if the workplace location actually has chargers
-    work_kw = anchor_charger_kw if anchor_charger_kw > 0.0 else 0.0
+    work_kw = _work_charger_kw(persona, anchor_charger_kw)
 
     # BEV safety floor: only pure EVs trigger low-range safety charging; PHEVs simply run on gasoline
     bev_low_safety = (vehicle.vehicle_type == "bev" and ev_rem_mi < 45.0)
@@ -263,8 +290,8 @@ def _decide_cadence_charging(
             return False, 0.0, "cadence_never"
         if cadence == "workplace":
             return (True, home_kw, "bev_low_range_safety") if bev_low_safety else (False, 0.0, "workplace_only")
-        cadence_days = {"every_day": 1, "every_other_day": 2, "every_3_days": 3}[cadence]
-        days_since = (soak_start.date() - last_plug_date.date()).days
+        cadence_days = _CADENCE_DAYS[cadence]
+        days_since = (soak_start.date() - last_cadence_plug_date.date()).days
         if days_since >= cadence_days and cur_ev_frac < 0.98:
             return True, home_kw, f"cadence_{cadence}"
         return False, 0.0, f"cadence_skip_{cadence}"
@@ -274,6 +301,11 @@ def _decide_cadence_charging(
             return False, 0.0, "no_workplace_charger"
         if cadence == "workplace" and cur_ev_frac < 0.92:
             return True, work_kw, "cadence_workplace"
+        if home_kw <= 0.0 and cadence in _CADENCE_DAYS:
+            # No home charger: work is where this driver keeps their plug-in habit
+            days_since = (soak_start.date() - last_cadence_plug_date.date()).days
+            if days_since >= _CADENCE_DAYS[cadence] and cur_ev_frac < 0.92:
+                return True, work_kw, f"cadence_{cadence}_at_work"
         if vehicle.vehicle_type == "phev" and cadence != "never" and cur_ev_frac < 0.75:
             return True, work_kw, "phev_workplace_charger"
         if bev_low_safety:
@@ -283,6 +315,8 @@ def _decide_cadence_charging(
     if vehicle.vehicle_type == "bev" and bev_low_safety and anchor_charger_kw >= 50.0:
         return True, anchor_charger_kw, "bev_public_safety"
 
+    if loc_id == persona.home_id and home_kw <= 0.0:
+        return False, 0.0, "no_home_charger"
     return False, 0.0, "no_plug"
 
 
@@ -374,7 +408,9 @@ def generate_schedule(
     cur_fuel_frac = float(rng.uniform(0.68, 0.98)) if vspec.usable_fuel_gal > 0.0 else 0.0
     cur_pack_temp_c: float | None = None
     last_soak_plugged_in: bool = False
-    last_plug_date = start_date - timedelta(days=1)
+    # The plug-in cadence counts plug-ins at the driver's regular charger only (see _decide_cadence_charging)
+    last_cadence_plug_date = start_date - timedelta(days=1)
+    cadence_loc_id = persona.home_id if _home_charger_kw(persona, vspec) > 0.0 else persona.work_id
     last_elev_m = float(region.reference_elevation_m)
 
     # Fuel stop interval: 200-300 miles (stochastic) for ICE / Hybrid / PHEV fuel usage
@@ -407,7 +443,7 @@ def generate_schedule(
                         persona=persona,
                         vehicle=vspec,
                         cur_ev_frac=cur_ev_frac,
-                        last_plug_date=last_plug_date,
+                        last_cadence_plug_date=last_cadence_plug_date,
                         anchor_charger_kw=loc.charger_kw,
                         trip_num=trip_num,
                     )
@@ -434,8 +470,8 @@ def generate_schedule(
                     charger_kw=charger_kw,
                     target_soc=target_soc,
                 )
-                if plugged:
-                    last_plug_date = cur_time
+                if plugged and cur_loc_id == cadence_loc_id:
+                    last_cadence_plug_date = cur_time
 
                 amb_start_c = temp_model.temperature_at(cur_time, elevation_m=last_elev_m, lat=loc.lat, lon=loc.lon)
                 amb_end_c = temp_model.temperature_at(depart_time, elevation_m=last_elev_m, lat=loc.lat, lon=loc.lon)
@@ -645,9 +681,12 @@ def generate_schedule(
                 fuel_miles_since_refuel = 0.0
                 next_refuel_mi = float(rng.uniform(vspec.long_trip_fuel_min_mi, vspec.long_trip_fuel_max_mi))
 
-            # 2) BEV public DC fast-charge stop if remaining range hits 20-50 mi buffer away from home (or cadence='never')
+            # 2) BEV public DC fast-charge stop if remaining range hits 20-50 mi buffer away from home, or at home
+            #    when the driver cannot or does not charge there (no home charger, or cadence 'never'/'workplace')
             elif vspec.vehicle_type == "bev" and (cur_ev_frac * vspec.ev_range_mi) <= next_bev_dc_buffer_mi and (
-                cur_loc_id != persona.home_id or vspec.plug_in_cadence == "never"
+                cur_loc_id != persona.home_id
+                or vspec.plug_in_cadence == "never"
+                or _home_charger_kw(persona, vspec) <= 0.0
             ):
                 dest_loc = region.anchors[cur_loc_id]
                 snapped_dc = (
@@ -669,7 +708,6 @@ def generate_schedule(
                     charger_kw=dc_kw,
                     target_soc=target_soc,
                 )
-                last_plug_date = cur_time
                 stop_gt = {
                     "location_id": cur_loc_id,
                     "location_type": "dc_fast_station",
@@ -738,7 +776,7 @@ def generate_schedule(
                 persona=persona,
                 vehicle=vspec,
                 cur_ev_frac=cur_ev_frac,
-                last_plug_date=last_plug_date,
+                last_cadence_plug_date=last_cadence_plug_date,
                 anchor_charger_kw=loc.charger_kw,
                 trip_num=trip_num,
             )
@@ -844,8 +882,8 @@ def _decide_charging(
         if rng.random() < home_plug_prob:
             return True, persona.home_charger_kw
         return False, 0.0
-    # Workplace charging only when the workplace location actually has chargers
-    if loc_id == persona.work_id and anchor_charger_kw > 0.0:
+    # Workplace charging only when the workplace location actually has chargers the persona can use
+    if loc_id == persona.work_id and _work_charger_kw(persona, anchor_charger_kw) > 0.0:
         if rng.random() < work_plug_prob:
             return True, anchor_charger_kw
         return False, 0.0

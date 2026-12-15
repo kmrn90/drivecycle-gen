@@ -204,8 +204,12 @@ def compute_route_congestion(
     weather: WeatherCondition | None = None,
     region_name: str = "",
     eta_s_grid: np.ndarray | None = None,
+    weather_boost_grid: np.ndarray | None = None,
 ) -> np.ndarray:
     """Compute local congestion severity c(s) in [0, 1] along the spatial grid.
+
+    `weather` is the road surface for the whole route. When the surface changes along the way, pass
+    `weather_boost_grid` instead: each grid point's `WeatherCondition.congestion_boost`.
 
     When `eta_s_grid` is provided (estimated elapsed seconds along `s_grid`), time-of-day
     and seasonal corridor congestion weights are evaluated at each point's arrival time
@@ -226,6 +230,11 @@ def compute_route_congestion(
 
     use_dynamic_eta = eta_s_grid is not None and len(eta_s_grid) == n and float(eta_s_grid[-1]) >= 300.0
     weather_boost = weather.congestion_boost if weather is not None else 0.0
+    if weather_boost_grid is not None and len(weather_boost_grid) == n:
+        wb_grid = np.asarray(weather_boost_grid, dtype=float)
+        weather_boost = float(np.max(wb_grid))  # the worst stretch sets how likely stray slowdowns are
+    else:
+        wb_grid = None
 
     # Day-to-day traffic variability (+/- 15% multiplier across the trip)
     day_factor = float(np.clip(rng.normal(1.0, 0.12), 0.72, 1.28))
@@ -263,7 +272,7 @@ def compute_route_congestion(
         for j, idx in enumerate(sample_idx):
             base_samples[j] = road_class_congestion_baseline(
                 hw_grid[idx], float(am_s[j]), float(pm_s[j]), float(mid_s[j]),
-                float(surge_s[j]), weather_boost, bool(wknd_s[j]),
+                float(surge_s[j]), weather_boost if wb_grid is None else float(wb_grid[idx]), bool(wknd_s[j]),
             ) * day_factor
         cong = np.interp(np.arange(n), sample_idx, base_samples)
         peak_intensity = float(max(
@@ -274,14 +283,15 @@ def compute_route_congestion(
         am_w, pm_w, mid_w = time_of_day_weights(dt, traffic=traffic)
         surge_w, surge_brg = seasonal_corridor_surge(dt, region_name=region_name) if traffic is None else (0.0, None)
         is_weekend = dt.weekday() >= 5
-        hw_base_cache: dict[str, float] = {}
+        hw_base_cache: dict[tuple[str, float], float] = {}
         cong = np.empty(n, dtype=float)
         for k in range(n):
             hw_k = hw_grid[k]
-            b = hw_base_cache.get(hw_k)
+            wb_k = weather_boost if wb_grid is None else float(wb_grid[k])
+            b = hw_base_cache.get((hw_k, wb_k))
             if b is None:
-                b = road_class_congestion_baseline(hw_k, am_w, pm_w, mid_w, surge_w, weather_boost, is_weekend)
-                hw_base_cache[hw_k] = b
+                b = road_class_congestion_baseline(hw_k, am_w, pm_w, mid_w, surge_w, wb_k, is_weekend)
+                hw_base_cache[(hw_k, wb_k)] = b
             cong[k] = b * day_factor
         peak_intensity = max(am_w, pm_w, 0.45 * mid_w, surge_w, 0.75 * weather_boost)
 
@@ -291,6 +301,7 @@ def compute_route_congestion(
             lat_k, lon_k = float(lat_grid[idx]), float(lon_grid[idx])
             hw_k = hw_grid[idx]
             brg_k = float(bearings[idx])
+            wb_j = weather_boost if wb_grid is None else float(wb_grid[idx])
             if use_dynamic_eta:
                 am_j, pm_j, mid_j, surge_j, sbrg_j = float(am_s[j]), float(pm_s[j]), float(mid_s[j]), float(surge_s[j]), surge_brgs[j]
             else:
@@ -313,8 +324,8 @@ def compute_route_congestion(
                     mid_j * bn.midday_severity,
                     surge_j * max(bn.am_severity, bn.pm_severity) * surge_dir,
                 )
-                if weather_boost > 0.0 and c_here > 0.05:
-                    c_here = min(1.0, c_here + spatial * weather_boost * 0.85)
+                if wb_j > 0.0 and c_here > 0.05:
+                    c_here = min(1.0, c_here + spatial * wb_j * 0.85)
                 if c_here > best_c:
                     best_c = c_here
             bn_vals[j] = best_c * day_factor

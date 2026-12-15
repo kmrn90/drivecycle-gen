@@ -58,7 +58,7 @@ def _add_vehicle_args(sp: argparse.ArgumentParser, default_vtype: str | None = N
     sp.add_argument("--vehicle-type", default=default_vtype, choices=VEHICLE_TYPE_CHOICES, help="Vehicle propulsion class (bev, phev, hybrid, ice).")
     sp.add_argument("--ev-range-mi", type=float, default=None, help="Target rated EV range in miles (BEV/PHEV).")
     sp.add_argument("--fuel-range-mi", type=float, default=None, help="Target rated fuel tank range in miles (ICE/Hybrid/PHEV).")
-    sp.add_argument("--plug-in", default=None, choices=CADENCE_CHOICES, help="Driver plug-in cadence (every_day, every_other_day, every_3_days, workplace, never).")
+    sp.add_argument("--plug-in", default=None, choices=CADENCE_CHOICES, help="How often the driver plugs in at home, or at work when the persona has no home charger (every_day, every_other_day, every_3_days, workplace, never).")
     sp.add_argument("--regen-eff", type=float, default=None, help="Override braking regen capture efficiency (0.0-0.95).")
     sp.add_argument("--soak-dt", type=float, default=60.0, help="Coarse soak time step (s) for stitched continuous full_cycle export (default: 60.0).")
     sp.add_argument("--no-stitched", action="store_true", help="Skip exporting variable-step stitched full_cycle.npz/.mat.")

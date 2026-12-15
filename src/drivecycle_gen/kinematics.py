@@ -37,6 +37,7 @@ from drivecycle_gen.traffic import (
     time_of_day_weights,
 )
 from drivecycle_gen.weather import (
+    WEATHER_CONDITIONS,
     TemperatureModel,
     cold_soak_accel_factor,
     get_temperature_model,
@@ -449,15 +450,6 @@ def synthesize_drive_cycle(
             lo_dur = min(hi_dur, max(12.0, 0.28 * hi_dur))
             pre_drive_idle_s = round(float(rng.uniform(lo_dur, hi_dur)), 1)
 
-    # Drivers behave calmer overall in rain/snow/ice: compress speed-over-limit offsets as well as accel/headway
-    weather_calm_offset_scale = {
-        "dry": 1.00,
-        "rain": 0.70,
-        "heavy_rain": 0.42,
-        "snow": 0.18,
-        "ice": 0.00,
-    }.get(w_cond.name, 1.0)
-
     # Derive effective grade_load_factor and total mass consistently before computing style limits
     veh_etw_lbs = float(vehicle.etw_lbs) if vehicle is not None else 4750.0
     if trailer_weight_lbs is not None and float(trailer_weight_lbs) > 0.0:
@@ -487,29 +479,49 @@ def synthesize_drive_cycle(
     }
     veh_peak_power_kw = seg_peak_kw_map.get(vehicle.segment, 240.0) if vehicle is not None else 240.0
 
-    # Effective friction- and mass-bounded driving style parameters (mu * g physical tire grip limit)
-    mu_g = w_cond.road_friction_mu * 9.81
-    eff_max_acc = max(0.45, min(style.max_accel_mps2 * w_cond.accel_scale * tow_acc_scale, mu_g * 0.85))
-    eff_nom_acc = max(0.35, min(style.nominal_accel_mps2 * w_cond.accel_scale * tow_acc_scale, eff_max_acc * 0.88))
-    eff_max_dec = max(0.80, min(style.max_decel_mps2 * w_cond.decel_scale * tow_dec_scale, mu_g * 0.90))
-    eff_nom_dec = max(0.60, min(style.nominal_decel_mps2 * w_cond.decel_scale * tow_dec_scale, eff_max_dec * 0.86))
-    eff_max_jerk = max(0.75, style.max_jerk_mps3 * min(w_cond.accel_scale, w_cond.decel_scale) * (0.65 + 0.35 * tow_acc_scale))
-    eff_lat_acc = max(0.65, min(style.max_lat_accel_mps2 * w_cond.lat_accel_scale, mu_g * 0.65))
-    eff_style = style.model_copy(
-        update={
-            "freeway_offset_mps": round(style.freeway_offset_mps * weather_calm_offset_scale, 3),
-            "arterial_offset_mps": round(style.arterial_offset_mps * weather_calm_offset_scale, 3),
-            "local_offset_mps": round(style.local_offset_mps * weather_calm_offset_scale, 3),
-            "max_accel_mps2": round(eff_max_acc, 3),
-            "nominal_accel_mps2": round(eff_nom_acc, 3),
-            "max_decel_mps2": round(eff_max_dec, 3),
-            "nominal_decel_mps2": round(eff_nom_dec, 3),
-            "max_jerk_mps3": round(eff_max_jerk, 3),
-            "max_lat_accel_mps2": round(eff_lat_acc, 3),
-            "idm_headway_s": round(style.idm_headway_s * w_cond.headway_mult, 3),
-            "idm_min_gap_m": round(style.idm_min_gap_m * (0.65 + 0.35 * w_cond.headway_mult), 2),
-        }
-    )
+    def _style_for(w: WeatherCondition) -> DrivingStyle:
+        """`style` as driven on road surface `w`: bounded by tire grip (mu * g) and the load being towed."""
+        # Drivers behave calmer overall in rain/snow/ice: compress speed-over-limit offsets as well as accel/headway
+        calm_offset_scale = {
+            "dry": 1.00,
+            "rain": 0.70,
+            "heavy_rain": 0.42,
+            "snow": 0.18,
+            "ice": 0.00,
+        }.get(w.name, 1.0)
+        mu_g = w.road_friction_mu * 9.81
+        eff_max_acc = max(0.45, min(style.max_accel_mps2 * w.accel_scale * tow_acc_scale, mu_g * 0.85))
+        eff_nom_acc = max(0.35, min(style.nominal_accel_mps2 * w.accel_scale * tow_acc_scale, eff_max_acc * 0.88))
+        eff_max_dec = max(0.80, min(style.max_decel_mps2 * w.decel_scale * tow_dec_scale, mu_g * 0.90))
+        eff_nom_dec = max(0.60, min(style.nominal_decel_mps2 * w.decel_scale * tow_dec_scale, eff_max_dec * 0.86))
+        eff_max_jerk = max(0.75, style.max_jerk_mps3 * min(w.accel_scale, w.decel_scale) * (0.65 + 0.35 * tow_acc_scale))
+        eff_lat_acc = max(0.65, min(style.max_lat_accel_mps2 * w.lat_accel_scale, mu_g * 0.65))
+        return style.model_copy(
+            update={
+                "freeway_offset_mps": round(style.freeway_offset_mps * calm_offset_scale, 3),
+                "arterial_offset_mps": round(style.arterial_offset_mps * calm_offset_scale, 3),
+                "local_offset_mps": round(style.local_offset_mps * calm_offset_scale, 3),
+                "max_accel_mps2": round(eff_max_acc, 3),
+                "nominal_accel_mps2": round(eff_nom_acc, 3),
+                "max_decel_mps2": round(eff_max_dec, 3),
+                "nominal_decel_mps2": round(eff_nom_dec, 3),
+                "max_jerk_mps3": round(eff_max_jerk, 3),
+                "max_lat_accel_mps2": round(eff_lat_acc, 3),
+                "idm_headway_s": round(style.idm_headway_s * w.headway_mult, 3),
+                "idm_min_gap_m": round(style.idm_min_gap_m * (0.65 + 0.35 * w.headway_mult), 2),
+            }
+        )
+
+    eff_style = _style_for(w_cond)
+
+    # Road surface along the route. A named condition, or 'auto' without weather history, holds for the whole
+    # trip. With 'auto' and a history-backed weather model, each segment takes the surface recorded where and
+    # when the vehicle gets there, so a storm met two hours in slows that stretch and not the dry start.
+    # `conds[i]` / `cond_styles[i]` are the distinct surfaces met, the departure one first.
+    follow_weather_history = isinstance(weather_condition, str) and weather_condition == "auto"
+    conds: list[WeatherCondition] = [w_cond]
+    cond_styles: list[DrivingStyle] = [eff_style]
+    seg_cond_idx: list[int] = []
 
     # Per-trip stochastic towing thermal & climb variability (ensures fleets of towing
     # cycles have realistic vehicle/trailer/cooling-margin spread rather than identical curves)
@@ -539,6 +551,8 @@ def synthesize_drive_cycle(
     s_cursor = 0.0
     eta_cursor_s = 0.0
     eta_s_grid = np.zeros(n_grid, dtype=float)
+    cond_idx_grid = np.zeros(n_grid, dtype=np.intp)
+    regime_time_s: dict[str, float] = {}
     for seg_idx, seg in enumerate(route.segments):
         s_next = s_cursor + seg.length_m
         seg_s_bounds.append((s_cursor, s_next))
@@ -556,12 +570,28 @@ def synthesize_drive_cycle(
         seg_dt = start_time + timedelta(seconds=eta_cursor_s + 0.5 * seg.length_m / max(v_ff, 2.0))
         seg_traffic_obj = forced_traffic if forced_traffic is not None else traffic_for_time_of_day(seg_dt)
         tfac = seg_traffic_obj.highway_speed_factor if is_hwy else seg_traffic_obj.arterial_speed_factor
-        wfac = w_cond.highway_speed_factor if is_hwy else w_cond.arterial_speed_factor
 
         # Local ambient temperature at estimated segment arrival time + altitude air-density loss
         seg_elev_m = 0.5 * (seg.start_elevation_m + seg.end_elevation_m)
         seg_lat = 0.5 * (seg.start_lat + seg.end_lat)
         seg_lon = 0.5 * (seg.start_lon + seg.end_lon)
+
+        # Road surface on this segment (see `follow_weather_history` above)
+        seg_ci = 0
+        if follow_weather_history:
+            hist_cond = temp_model.condition_at(seg_dt, elevation_m=seg_elev_m, lat=seg_lat, lon=seg_lon)
+            if hist_cond in WEATHER_CONDITIONS and hist_cond != w_cond.name:
+                seg_ci = next((ci for ci, c in enumerate(conds) if c.name == hist_cond), -1)
+                if seg_ci < 0:
+                    conds.append(WEATHER_CONDITIONS[hist_cond])
+                    cond_styles.append(_style_for(WEATHER_CONDITIONS[hist_cond]))
+                    seg_ci = len(conds) - 1
+        seg_cond_idx.append(seg_ci)
+        cond_idx_grid[i0:i1] = seg_ci
+        seg_w = conds[seg_ci]
+        if seg_ci != 0:
+            v_ff = _segment_freeflow_speed_mps(seg.highway_type, seg.speed_limit_mps, cond_styles[seg_ci])
+        wfac = seg_w.highway_speed_factor if is_hwy else seg_w.arterial_speed_factor
         seg_amb_c = temp_model.temperature_at(seg_dt, elevation_m=seg_elev_m, lat=seg_lat, lon=seg_lon)
         # Cooling-pack heat-rejection margin shrinks nonlinearly above 10 C (SAE J2807 Davis Dam physics)
         thermal_factor = max(0.0, (seg_amb_c - 10.0) / 30.0) ** 1.25
@@ -595,8 +625,8 @@ def synthesize_drive_cycle(
             desc_var = tow_climb_var if tow_frac > 0.02 else 1.0
             grade_speed_trim = (abs(g_pct) - 4.5) * (0.75 * max(1.0, grade_load_factor) ** 1.1) * (0.7 + 0.3 * desc_var)
 
-        if abs(g_pct) > 2.5 and w_cond.grade_traction_penalty_mps_per_pct > 0.0:
-            grade_speed_trim += (abs(g_pct) - 2.5) * w_cond.grade_traction_penalty_mps_per_pct
+        if abs(g_pct) > 2.5 and seg_w.grade_traction_penalty_mps_per_pct > 0.0:
+            grade_speed_trim += (abs(g_pct) - 2.5) * seg_w.grade_traction_penalty_mps_per_pct
 
         v_base = max(0.5, v_ff * tfac * wfac)
         min_grade_speed = min(v_base, 9.0 if (is_hwy and g_pct > 3.0) else 4.0)
@@ -605,6 +635,7 @@ def synthesize_drive_cycle(
         grade_grid[i0:i1] = seg.grade_pct
 
         seg_dur_est = seg.length_m / max(seg_v_cap, 1.0)
+        regime_time_s[seg_traffic_obj.name] = regime_time_s.get(seg_traffic_obj.name, 0.0) + seg_dur_est
         if i1 > i0:
             local_frac = np.clip((s_grid[i0:i1] - s_cursor) / max(seg.length_m, 1.0), 0.0, 1.0)
             eta_s_grid[i0:i1] = eta_cursor_s + local_frac * seg_dur_est
@@ -626,6 +657,16 @@ def synthesize_drive_cycle(
         s_cursor = s_next
         eta_cursor_s += seg_dur_est
 
+    weather_varies = len(conds) > 1
+    # The trip as a whole is labelled with the surface it covered the most distance on
+    cond_len_m = [0.0] * len(conds)
+    for seg, seg_ci in zip(route.segments, seg_cond_idx):
+        cond_len_m[seg_ci] += seg.length_m
+    trip_cond = conds[int(np.argmax(cond_len_m))]
+    if forced_traffic is None and regime_time_s:
+        # Label the trip by the traffic regime it spent the most time in, not the one at departure
+        traffic_obj = TRAFFIC_PROFILES[max(regime_time_s, key=lambda name: regime_time_s[name])]
+
     # 2. Compute ETA-aware directional bottleneck congestion field c(s) in [0, 1] along the route
     cong_grid = compute_route_congestion(
         s_grid=s_grid,
@@ -639,6 +680,7 @@ def synthesize_drive_cycle(
         weather=w_cond,
         region_name=route.region,
         eta_s_grid=eta_s_grid,
+        weather_boost_grid=np.array([c.congestion_boost for c in conds], dtype=float)[cond_idx_grid] if weather_varies else None,
     )
 
     # 3. Apply freeway passing bursts (where traffic is open) and junction corners/stops
@@ -652,10 +694,11 @@ def synthesize_drive_cycle(
 
     for seg_idx, (seg, (s_start, s_end)) in enumerate(zip(route.segments, seg_s_bounds)):
         is_hwy = seg.highway_type in HIGHWAY_CLASSES
+        seg_style, seg_w = cond_styles[seg_cond_idx[seg_idx]], conds[seg_cond_idx[seg_idx]]
         mid_c = float(np.interp(0.5 * (s_start + s_end), s_grid, cong_grid))
 
         # Freeway passing / overtaking bursts only when local traffic is relatively open, grade is mild, and road is not icy
-        eff_burst_prob = eff_style.passing_burst_prob_per_km * w_cond.passing_burst_scale
+        eff_burst_prob = seg_style.passing_burst_prob_per_km * seg_w.passing_burst_scale
         if is_hwy and seg.length_m >= 400.0 and eff_burst_prob > 0.0 and mid_c < 0.35 and abs(seg.grade_pct) <= 4.0:
             flow_opp = max(0.0, 1.0 - mid_c / 0.35)
             expected_bursts = eff_burst_prob * (seg.length_m / 1000.0) * flow_opp
@@ -668,7 +711,7 @@ def synthesize_drive_cycle(
                 b1 = int(np.searchsorted(s_grid, b_end))
                 if b1 > b0 + 2:
                     phase = np.linspace(0.0, math.pi, b1 - b0)
-                    boost = eff_style.passing_burst_delta_mps * w_cond.highway_speed_factor * np.sin(phase)
+                    boost = seg_style.passing_burst_delta_mps * seg_w.highway_speed_factor * np.sin(phase)
                     v_cap[b0:b1] = np.minimum(43.5, v_cap[b0:b1] + boost)
 
         is_last = seg_idx == len(route.segments) - 1
@@ -682,8 +725,8 @@ def synthesize_drive_cycle(
                 # Per-turn stochastic lateral-comfort jitter strictly bounded by tire friction cap
                 turn_jitter = float(np.clip(rng.normal(1.0, 0.09), 0.78, 1.15))
                 lat_comfort = min(
-                    eff_style.max_lat_accel_mps2,
-                    eff_style.max_lat_accel_mps2 * (0.90 if is_left else 1.0) * turn_jitter,
+                    seg_style.max_lat_accel_mps2,
+                    seg_style.max_lat_accel_mps2 * (0.90 if is_left else 1.0) * turn_jitter,
                 )
                 v_turn = _corner_speed_mps(seg.turn_angle_deg, lat_comfort)
                 c0 = max(0, j_idx - 2)
@@ -695,7 +738,7 @@ def synthesize_drive_cycle(
                 # Signal stop likelihood & right-skewed queue dwell increase in congested corridors & bad weather
                 profile_sig_mult = forced_traffic.signal_stop_prob_mult if forced_traffic is not None else 1.0
                 sig_mult = (0.75 + 0.90 * j_cong) * max(0.0, float(profile_sig_mult))
-                dw_mult = w_cond.signal_dwell_mult
+                dw_mult = seg_w.signal_dwell_mult
                 if seg.has_stop_sign:
                     dwell = _sample_dwell_lognormal(3.8 * dw_mult, 0.35, 2.0, 12.0, rng)
                     if is_left:
@@ -710,16 +753,16 @@ def synthesize_drive_cycle(
                     queue_lag = _sample_dwell_lognormal(3.8 * j_cong * dw_mult, 0.45, 0.0, 18.0, rng) if j_cong > 0.08 else 0.0
                     if is_left:
                         # Protected left-turn phases have shorter green share -> higher stop prob & longer right-skewed wait
-                        p_stop = min(0.95, eff_style.signal_stop_prob * sig_mult + 0.22)
+                        p_stop = min(0.95, seg_style.signal_stop_prob * sig_mult + 0.22)
                         if rng.random() < p_stop:
-                            dwell = _sample_dwell_lognormal((eff_style.stop_dwell_mean_s + 11.0) * dw_mult, 0.42, 7.0, 95.0, rng) + queue_lag
+                            dwell = _sample_dwell_lognormal((seg_style.stop_dwell_mean_s + 11.0) * dw_mult, 0.42, 7.0, 95.0, rng) + queue_lag
                             stops.append((s_end, dwell))
                             last_stop_s = s_end
                             signal_stops += 1
                             signal_delay_s += dwell
                     elif is_right:
                         # Right-turn-on-red (RTOR): right-skewed gap-acceptance yield instead of full red cycle
-                        p_stop = min(0.90, eff_style.signal_stop_prob * sig_mult)
+                        p_stop = min(0.90, seg_style.signal_stop_prob * sig_mult)
                         if rng.random() < p_stop:
                             dwell = _sample_dwell_lognormal((7.5 + 3.5 * j_cong) * dw_mult, 0.45, 3.0, 26.0, rng) + queue_lag * 0.5
                             stops.append((s_end, dwell))
@@ -727,10 +770,10 @@ def synthesize_drive_cycle(
                             signal_stops += 1
                             signal_delay_s += dwell
                     else:
-                        p_stop = min(0.95, eff_style.signal_stop_prob * sig_mult)
+                        p_stop = min(0.95, seg_style.signal_stop_prob * sig_mult)
                         if rng.random() < p_stop:
-                            cv_sig = max(0.25, eff_style.stop_dwell_std_s / max(eff_style.stop_dwell_mean_s, 1.0))
-                            dwell = _sample_dwell_lognormal(eff_style.stop_dwell_mean_s * dw_mult, cv_sig, 5.0, 85.0, rng) + queue_lag
+                            cv_sig = max(0.25, seg_style.stop_dwell_std_s / max(seg_style.stop_dwell_mean_s, 1.0))
+                            dwell = _sample_dwell_lognormal(seg_style.stop_dwell_mean_s * dw_mult, cv_sig, 5.0, 85.0, rng) + queue_lag
                             stops.append((s_end, dwell))
                             last_stop_s = s_end
                             signal_stops += 1
@@ -814,13 +857,27 @@ def synthesize_drive_cycle(
         grade_load_factor=grade_load_factor,
         weather_mu=w_cond.road_friction_mu,
     )
+    for ci in range(1, len(conds)):
+        cap_ci, _ = compute_curvature_speed_cap(
+            s_grid=s_grid,
+            lat_grid=lat_grid,
+            lon_grid=lon_grid,
+            hw_grid=hw_grid,
+            eff_lat_acc_mps2=cond_styles[ci].max_lat_accel_mps2,
+            grade_load_factor=grade_load_factor,
+            weather_mu=conds[ci].road_friction_mu,
+        )
+        v_curve_cap = np.where(cond_idx_grid == ci, cap_ci, v_curve_cap)
     curve_limited_pct = round(float(np.mean(v_curve_cap < (v_cap - 0.5)) * 100.0), 2)
     v_cap = np.minimum(v_cap, v_curve_cap)
 
     # 4. Backward corner & speed-drop braking envelope (stops are handled cleanly by exact stop-line kinematics)
     v_env = v_cap.copy()
-    a_brake_plan = eff_style.nominal_decel_mps2 * 0.85
+    a_brake_by_cond = [st.nominal_decel_mps2 * 0.85 for st in cond_styles]
+    a_brake_plan = a_brake_by_cond[0]
     for k in range(n_grid - 2, -1, -1):
+        if weather_varies:
+            a_brake_plan = a_brake_by_cond[cond_idx_grid[k]]
         v_max_here = math.sqrt(v_env[k + 1] ** 2 + 2.0 * a_brake_plan * ds)
         if v_env[k] > v_max_here:
             v_env[k] = v_max_here
@@ -856,7 +913,12 @@ def synthesize_drive_cycle(
     calm_w = float(np.clip((0.85 - eff_style.aggressiveness_z) / 2.0, 0.0, 1.0))
     calm_deep = float(np.clip((calm_w - 0.55) / 0.45, 0.0, 1.0))
     ou_decay = math.exp(-dt_sim / max(eff_style.cruise_noise_tau_s, 1.0))
-    ou_scale = eff_style.cruise_noise_std_mps * w_cond.highway_speed_factor * math.sqrt(max(0.0, 1.0 - ou_decay * ou_decay))
+    ou_scale_by_cond = [
+        eff_style.cruise_noise_std_mps * c.highway_speed_factor * math.sqrt(max(0.0, 1.0 - ou_decay * ou_decay)) for c in conds
+    ]
+    # `w_cond`, `eff_style`, `a_brake_plan` and `ou_scale` follow the surface under the vehicle from here on
+    cur_ci = int(cond_idx_grid[0])
+    w_cond, eff_style, a_brake_plan, ou_scale = conds[cur_ci], cond_styles[cur_ci], a_brake_by_cond[cur_ci], ou_scale_by_cond[cur_ci]
 
     prog = get_active_progress()
     if prog is not None:
@@ -898,6 +960,13 @@ def synthesize_drive_cycle(
             dwell_rem = next_dwell
             stop_ptr += 1
             continue
+
+        if weather_varies:
+            here_ci = int(cond_idx_grid[min(n_grid - 1, max(0, int(round(s / ds))))])
+            if here_ci != cur_ci:
+                cur_ci = here_ci
+                w_cond, eff_style = conds[cur_ci], cond_styles[cur_ci]
+                a_brake_plan, ou_scale = a_brake_by_cond[cur_ci], ou_scale_by_cond[cur_ci]
 
         eta = ou_decay * eta + ou_scale * float(rng.standard_normal())
 
@@ -1199,6 +1268,7 @@ def synthesize_drive_cycle(
             "driving_tier": style.tier,
             "aggressiveness_z": style.aggressiveness_z,
             "traffic_profile": traffic_obj.name,
+            "traffic_profiles_en_route": list(regime_time_s) if forced_traffic is None else [traffic_obj.name],
             "congestion_mean": round(float(np.mean(cong_grid)), 3),
             "congestion_max": round(float(np.max(cong_grid)), 3),
             "idm_active_share": round(idm_steps / max(len(t_arr), 1), 3),
@@ -1214,9 +1284,10 @@ def synthesize_drive_cycle(
             "tow_climb_variability": round(float(tow_climb_var), 3),
             "tow_thermal_variability": round(float(tow_thermal_var), 3),
             "tow_thermal_trim_mean_kph": round(float(np.mean(thermal_trims_mps) * 3.6), 2) if thermal_trims_mps else 0.0,
-            "weather_condition": w_cond.name,
-            "road_friction_mu": round(float(w_cond.road_friction_mu), 2),
-            "weather_speed_factor": round(float(w_cond.highway_speed_factor), 2),
+            "weather_condition": trip_cond.name,
+            "weather_conditions_en_route": [conds[ci].name for ci in dict.fromkeys(seg_cond_idx)],
+            "road_friction_mu": round(float(trip_cond.road_friction_mu), 2),
+            "weather_speed_factor": round(float(trip_cond.highway_speed_factor), 2),
             "cold_soak_active": cold_soak_active,
             "pre_drive_idle_s": pre_drive_idle_s,
             "elev_min_m": round(float(np.min(elev_arr)), 1),
