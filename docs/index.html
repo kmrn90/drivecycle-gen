@@ -400,6 +400,23 @@
       letter-spacing: 0.03em;
       color: var(--muted);
     }
+    .viewer-note {
+      font-size: 11px;
+      color: var(--muted);
+      line-height: 1.38;
+    }
+    .local-run-box {
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 8px;
+    }
+    .local-run-box code {
+      display: block;
+      font-size: 11px;
+      line-height: 1.4;
+      white-space: pre-wrap;
+      word-break: break-word;
+    }
     .acc-note {
       font-size: 11px;
       color: var(--muted);
@@ -1292,6 +1309,14 @@
             <button id="runBtn" class="primary" type="button" style="flex:1;">Run Simulation</button>
             <button id="cancelBtn" class="danger hidden" type="button" title="Cancel in-progress simulation">Cancel</button>
           </div>
+          <div id="viewerNote" class="viewer-note hidden"></div>
+          <div id="localRunBox" class="local-run-box hidden">
+            <div class="acc-subhead" style="margin-bottom:4px;">
+              <span>Run these settings locally</span>
+              <button id="copyLocalRunBtn" type="button" class="mini">Copy</button>
+            </div>
+            <code id="localRunCmd"></code>
+          </div>
           <div class="util-btn-row">
             <button id="csvBtn" type="button" title="Download drive cycle CSV">CSV</button>
             <button id="jsonBtn" type="button" title="Download JSON payload">JSON</button>
@@ -1468,16 +1493,6 @@
 
 <script>
 const TRAFFIC_COLORS = ['#16a34a', '#d97706', '#ea580c', '#dc2626'];
-const COND_PARAMS = {
-  dry:        { mu: 0.85, spd: 1.00, acc: 1.00, gradePen: 0.00, congBoost: 0.00 },
-  rain:       { mu: 0.62, spd: 0.93, acc: 0.86, gradePen: 0.15, congBoost: 0.10 },
-  heavy_rain: { mu: 0.48, spd: 0.85, acc: 0.74, gradePen: 0.35, congBoost: 0.18 },
-  snow:       { mu: 0.32, spd: 0.75, acc: 0.56, gradePen: 0.90, congBoost: 0.26 },
-  ice:        { mu: 0.18, spd: 0.60, acc: 0.38, gradePen: 1.45, congBoost: 0.36 },
-  auto:       { mu: 0.62, spd: 0.93, acc: 0.86, gradePen: 0.15, congBoost: 0.10 },
-};
-const STYLE_MULT = { calm: 0.93, moderate: 1.00, aggressive: 1.08, sample: 1.00 };
-const TRAFFIC_MULT = { auto: 1.00, free_flow: 1.05, moderate: 0.96, rush_hour: 0.82 };
 const KM_TO_MI = 0.621371;
 const KPH_TO_MPH = KM_TO_MI;
 const MI_TO_KM = 1.609344;
@@ -1493,8 +1508,6 @@ let demoBundle = null;
 let activeMode = 'trip';
 let activePresetId = null;
 let preferredRegion = 'colorado_i70_corridor';
-let basePayload = null;
-let clientBaseInputs = null; // controls as they were when basePayload was loaded from a preset (static demo)
 let currentPayload = null;
 let pinnedBaseline = null; // { payload, label, sourceRef }
 let currentFleet = null;
@@ -1603,7 +1616,13 @@ function fmtTimeVal(sec, totalSec) {
   return totalSec < 100 ? `${s.toFixed(1)} s` : `${Math.round(s)} s`;
 }
 
-function setStatus(msg) { $('statusMsg').textContent = msg; }
+const STATIC_RUN_LABEL = 'Get Command to Run Locally';
+const STATIC_RUN_HINT = `This page cannot simulate it: press "${STATIC_RUN_LABEL}".`;
+function setStatus(msg) {
+  // Many prompts end with "Click Run Simulation…". On the static page there is nothing to run.
+  const text = isLive ? msg : String(msg ?? '').replace(/Click Run Simulation(?: to route| to compare)?\./, STATIC_RUN_HINT);
+  $('statusMsg').textContent = text;
+}
 // Escape text that is placed into HTML markup. Place, road, station and driver names come from map and
 // geocoding services (or from a manifest), so they are data, never markup.
 function escHtml(v) {
@@ -3011,15 +3030,14 @@ function loadPreset(pid) {
   $('snapCheck').checked = pa.snap_stops !== false;
   updateVehicleSettingsReadouts();
 
-  basePayload = structuredClone(pr);
-  clientBaseInputs = readClientDemoInputs();
   currentPayload = structuredClone(pr);
   ensureProfileRangeFields(currentPayload);
   ptIdx = 0;
   hoverIdx = null;
   resetZoom(false);
   renderRoutePayload(currentPayload, true);
-  setStatus(isLive ? 'Preset loaded.' : 'Preset loaded (static demo). Run `drivecycle-gen ui` locally for custom routes.');
+  if ($('localRunBox')) $('localRunBox').classList.add('hidden');
+  setStatus(isLive ? 'Preset loaded.' : 'Showing a precomputed result. Settings on this page build the command to run it yourself.');
 }
 
 const SEGMENT_DEFAULT_ETW_LBS = {
@@ -3169,11 +3187,6 @@ function buildCliCommand() {
     + (traffic !== 'auto' ? ` --traffic ${traffic}` : '') + ` --seed ${seed}`;
 }
 
-const WEATHER_BASE_TEMP = {
-  nasa_power: null, climatology: null, denver_winter: -1, denver_summer: 24, denver_heatwave: 32,
-  desert_summer: 41, detroit_winter: -4, detroit_summer: 25, detroit_extreme_cold: -14,
-};
-
 function getVehicleThermalSettings() {
   const rlPct = Math.max(0, Math.min(20, parseFloat(($('coldRlRange') && $('coldRlRange').value) || '10')));
   const minKw = getMinAuxPowerKw();
@@ -3213,12 +3226,6 @@ function updateVehicleSettingsReadouts() {
   updateConfigSummaryCards();
 }
 
-function clientColdRoadLoadMult(tempC, scale = 1.0) {
-  const tEff = Math.max(-30.0, Number(tempC) || 20.0);
-  const dT = Math.max(0.0, Math.min(50.0, 20.0 - tEff));
-  return 1.0 + (0.00222 * dT + 0.0000556 * dT * dT) * Math.max(0, scale);
-}
-
 function clientHvacAuxPowerKw(tempC, vtype = 'bev', elapsedS = 300, soakColdFrac = 1.0, gradeLoad = 1.0, coldScale = 1.0, hotScale = 1.0) {
   const tEff = Math.max(-30.0, Number(tempC) || 20.0);
   const el = Math.max(0.0, Number(elapsedS) || 0.0);
@@ -3244,332 +3251,6 @@ function clientHvacAuxPowerKw(tempC, vtype = 'bev', elapsedS = 300, soakColdFrac
   const ptHot = (vtype === 'bev' || vtype === 'phev') ? 1.0 : (vtype === 'hybrid' ? 0.90 : 0.80);
   const acKw = (steadyH + Math.max(0, peakH - steadyH) * Math.exp(-el / tauH) * soakF + towFan) * ptHot * Math.max(0, hotScale);
   return Math.round(Math.max(baseKw, baseKw + heatKw + acKw) * 100) / 100;
-}
-
-function _towGradeTrimKph(gPct, elevM, ambC, loadFactor) {
-  const towFrac = Math.max(0, loadFactor - 1.0);
-  if (gPct <= 2.0 || towFrac <= 0.02) return 0;
-  const thermal = Math.pow(Math.max(0, (ambC - 10.0) / 30.0), 1.25);
-  const altLoss = Math.max(0, 1.0 - Math.exp(-Math.max(0, elevM) / 8500.0));
-  const altAdd = altLoss * (0.25 + 0.55 * Math.min(1.3, thermal));
-  const mech = (gPct - 2.0) * 1.15 * Math.pow(towFrac, 1.15);
-  const therm = (gPct - 2.0) * 1.65 * Math.pow(towFrac, 1.10) * (thermal + altAdd);
-  return (mech + therm) * 3.6;
-}
-
-// Client-side physics re-synthesis for static GitHub Pages mode.
-//
-// A preset is a finished simulation: its speeds, times, temperatures and range already include the
-// style, traffic, weather, load and vehicle it was generated with. So every control is applied as a
-// change RELATIVE to the settings the preset was loaded with (clientBaseInputs), and every output is
-// the preset's own value plus the modelled change. Pressing Run with nothing changed therefore gives
-// the preset back exactly, and each changed control moves the result once.
-const CLIENT_DEFAULT_SEG_CFG = { etw_lbs: 4750, a_lbf: 37.2, b_lbf_mph: 0.21, c_lbf_mph2: 0.0242, default_bev_range_mi: 290, default_phev_ev_range_mi: 40, default_fuel_range_mi: 430 };
-
-function readClientDemoInputs() {
-  const vSeg = $('vehSegSel').value;
-  const vType = $('vehTypeSel').value;
-  const segCfg = (appConfig && appConfig.vehicle_segments && appConfig.vehicle_segments[vSeg]) || CLIENT_DEFAULT_SEG_CFG;
-  const customEv = $('evRangeInput').value.trim() ? parseFloat($('evRangeInput').value) : null;
-  const towLbs = getTrailerWeightLbs();
-  const tType = ($('trailerTypeSel') && $('trailerTypeSel').value) || 'auto';
-  const seed = parseInt($('seedInput').value || '83', 10);
-  return {
-    cond: $('condSel').value,
-    style: $('styleSel').value,
-    traffic: $('trafficSel').value,
-    weather: $('weatherSel').value,
-    load: getLoadFactorFromUi(),
-    seed: Number.isFinite(seed) ? seed : 83,
-    vSeg, vType, segCfg, towLbs, tType,
-    initEvR: vType === 'bev' ? (customEv || segCfg.default_bev_range_mi || 290) : (vType === 'phev' ? (customEv || segCfg.default_phev_ev_range_mi || 40) : 0),
-    initFlR: vType === 'bev' ? 0 : (segCfg.default_fuel_range_mi || 430),
-    therm: getVehicleThermalSettings(),
-    towRlMult: towLbs > 0 ? clientTowingRoadLoadMult70(towLbs, tType) : 1.0,
-  };
-}
-
-// Baseline settings for a payload that was not loaded from a preset: what the payload records about
-// itself, and the current controls for everything it does not record (so those count as unchanged).
-function deriveClientBaseInputs(payload, tgt) {
-  const s = payload.summary || {};
-  const pa = payload.params || {};
-  return {
-    ...tgt,
-    cond: s.weather_condition || pa.condition || tgt.cond,
-    style: pa.style || s.driving_style || tgt.style,
-    traffic: pa.traffic || tgt.traffic,
-    weather: pa.weather || tgt.weather,
-    load: Number(s.grade_load_factor) || tgt.load,
-  };
-}
-
-// Steady-state wheel power (road load + grade) for one sample, kW. Used only as a difference between
-// two settings, so the preset's own acceleration and wind terms carry through unchanged.
-function clientSteadyWheelPowerKw(speedKph, gradePct, tempC, inp) {
-  const vMph = speedKph * KPH_TO_MPH;
-  const cfg = inp.segCfg;
-  const rlLbf = ((cfg.a_lbf || 37.2) + (cfg.b_lbf_mph || 0.21) * vMph + (cfg.c_lbf_mph2 || 0.0242) * vMph * vMph)
-    * inp.towRlMult * clientColdRoadLoadMult(tempC, inp.therm.cold_road_load_scale);
-  const massKg = (cfg.etw_lbs || 4750) * 0.45359237 * Math.max(1.0, inp.load);
-  const slope = (gradePct || 0) / 100.0;
-  const gradeN = massKg * 9.80665 * slope / Math.sqrt(1.0 + slope * slope);
-  return (rlLbf * 4.4482216 + gradeN) * (speedKph / 3.6) / 1000.0;
-}
-
-// Range used by one profile step, in miles of rated range (road load at the step's speed, grade and
-// cabin/aux draw). Rated range is taken as steady 70 mph, so road load is relative to that speed.
-function clientStepBurnMi(stepMi, stepHr, gradePct, auxKw, tempC, inp) {
-  const grd = gradePct || 0;
-  const cfg = inp.segCfg;
-  const a = cfg.a_lbf || 37.2, b = cfg.b_lbf_mph || 0.21, c = cfg.c_lbf_mph2 || 0.0242;
-  const vMph = stepHr > 1e-9 ? Math.min(100.0, stepMi / stepHr) : 0;
-  const speedFactor = (a + b * vMph + c * vMph * vMph) / (a + b * 70 + c * 4900);
-  const towEx = Math.max(0, inp.load - 1.0);
-  const gradeFactor = grd > 0.3
-    ? (1.0 + (0.16 + 0.10 * towEx) * grd)
-    : (grd < -1.5 ? Math.max(0.22, 1.0 + 0.14 * grd) : 1.0);
-  const auxEqMi = (inp.vType === 'bev' || inp.vType === 'phev') ? (auxKw * stepHr * 3.1) : (auxKw * stepHr * 1.1);
-  return stepMi * speedFactor * inp.towRlMult * clientColdRoadLoadMult(tempC, inp.therm.cold_road_load_scale) * gradeFactor + auxEqMi;
-}
-
-// A different seed means a different run of the same trip: a gentle, repeatable speed variation along
-// the route. The seed the preset was loaded with is the preset itself (no variation).
-function clientSeedSpeedVariation(seed, baseSeed, totalKm) {
-  if (seed === baseSeed) return () => 1.0;
-  const rng = _mulberry32((seed * 2654435761) >>> 0);
-  const span = Math.max(1.0, totalKm);
-  const offset = (rng() - 0.5) * 0.03;
-  const waves = [3, 7, 17].map(k => ({ w: (2 * Math.PI * (k + rng())) / span, ph: rng() * 2 * Math.PI, amp: 0.008 + 0.008 * rng() }));
-  return (distKm) => 1.0 + offset + waves.reduce((acc, wv) => acc + wv.amp * Math.sin(wv.w * distKm + wv.ph), 0);
-}
-
-function resynthesizeClientDemo() {
-  if (!basePayload) return;
-  const out = structuredClone(basePayload);
-  ensureProfileRangeFields(out);
-  const tgt = readClientDemoInputs();
-  const base = clientBaseInputs || deriveClientBaseInputs(basePayload, tgt);
-  const bSum = basePayload.summary || {};
-  const r1 = (x) => Math.round(x * 10) / 10;
-  const r2 = (x) => Math.round(x * 100) / 100;
-
-  const bc = COND_PARAMS[base.cond] || COND_PARAMS.dry;
-  const tc = COND_PARAMS[tgt.cond] || COND_PARAMS.dry;
-  const styleRatio = (STYLE_MULT[tgt.style] || 1.0) / (STYLE_MULT[base.style] || 1.0);
-  const weatherRatio = tc.spd / bc.spd;
-  const trafficRatio = (TRAFFIC_MULT[tgt.traffic] || 1.0) / (TRAFFIC_MULT[base.traffic] || 1.0);
-  const segFactor = styleRatio * weatherRatio * trafficRatio;
-
-  const n = out.prof.dist_km.length;
-  const dist = out.prof.dist_km;
-  const baseSpds = out.prof.speed_kph;
-  const baseTimes = out.prof.time_s;
-  const grades = out.prof.grade_pct;
-  const elevs = out.prof.elev_m;
-  const limits = out.prof.speed_limit_kph || [];
-  const baseTemps = out.prof.temp_c;
-
-  // Ambient temperature: a named weather scenario shifts the whole trace. Between two named scenarios
-  // the shift is the difference of their reference temperatures, so altitude and time-of-day stay in.
-  let tempShift = 0;
-  if (tgt.weather !== base.weather) {
-    const tgtT = WEATHER_BASE_TEMP[tgt.weather];
-    const baseT = WEATHER_BASE_TEMP[base.weather];
-    if (tgtT !== null && tgtT !== undefined) {
-      const meanBaseTemp = baseTemps.reduce((a, b) => a + b, 0) / Math.max(1, baseTemps.length);
-      tempShift = (baseT !== null && baseT !== undefined) ? (tgtT - baseT) : (tgtT - meanBaseTemp);
-    }
-  }
-  const newTemps = tempShift === 0 ? baseTemps.slice() : baseTemps.map(t => Math.max(-30.0, r1(t + tempShift)));
-  out.prof.temp_c = newTemps;
-
-  // Speed: scale by the change in style / surface / traffic, then the change in towing and traction
-  // grade penalties. Slow samples (pulling away, stop-and-go) are scaled, never lifted to a floor.
-  const seedVar = clientSeedSpeedVariation(tgt.seed, base.seed, dist[n - 1] - dist[0]);
-  const sRand = ((Math.sin(tgt.seed * 9301 + 49297) % 1) + 1) % 1;
-  const towVar = (tgt.seed !== base.seed && tgt.load > 1.02) ? (0.82 + 0.36 * sRand) : 1.0;
-  const newSpds = new Array(n);
-  for (let i = 0; i < n; i++) {
-    const v0 = baseSpds[i];
-    if (v0 < 3.0) { newSpds[i] = v0; continue; }
-    const g = grades[i];
-    const vScaled = v0 * segFactor * seedVar(dist[i]);
-    const baseTowTrim = _towGradeTrimKph(g, elevs[i], baseTemps[i], base.load);
-    const tgtTowTrim = _towGradeTrimKph(g, elevs[i], newTemps[i], tgt.load) * towVar;
-    const tractionDelta = (Math.abs(g) > 2.5) ? (Math.abs(g) - 2.5) * 3.6 * (tc.gradePen - bc.gradePen) : 0;
-    const lim = Number(limits[i]) || 0;
-    // Lighter traffic or a brisker style cannot push a sample past what that style does on this road.
-    const ceil = Math.max(v0, lim > 0 ? Math.min(148.0, lim * 1.04 * (STYLE_MULT[tgt.style] || 1.0)) : 148.0);
-    const floor = Math.min(vScaled, 18.0);
-    newSpds[i] = r1(Math.max(floor, Math.min(ceil, vScaled - (tgtTowTrim - baseTowTrim) - tractionDelta)));
-  }
-  out.prof.speed_kph = newSpds;
-
-  // Time: the route positions are fixed, so each step takes longer or shorter by the speed change.
-  // Dwell at stops (no distance covered) is kept.
-  const newTimes = new Array(n);
-  let shiftS = 0;
-  newTimes[0] = baseTimes[0];
-  for (let i = 1; i < n; i++) {
-    const vb = 0.5 * (baseSpds[i - 1] + baseSpds[i]);
-    const vt = 0.5 * (newSpds[i - 1] + newSpds[i]);
-    if (vb !== vt && vb > 1.0 && vt > 1.0 && dist[i] - dist[i - 1] > 1e-6) {
-      shiftS += (baseTimes[i] - baseTimes[i - 1]) * (Math.max(0.25, Math.min(4.0, vb / vt)) - 1.0);
-    }
-    newTimes[i] = shiftS === 0 ? baseTimes[i] : r1(baseTimes[i] + shiftS);
-  }
-  out.prof.time_s = newTimes;
-
-  out.segs = out.segs.map(([coords, cIdx]) => {
-    let nc = cIdx;
-    if (segFactor < 0.72) nc = Math.min(3, cIdx + 2);
-    else if (segFactor < 0.88) nc = Math.min(3, cIdx + 1);
-    else if (segFactor > 1.08 && cIdx > 0) nc = Math.max(0, cIdx - 1);
-    return [coords, nc];
-  });
-
-  if (shiftS !== 0) {
-    out.summary.drive_min = r1(Math.max(0.1, Number(bSum.drive_min) + shiftS / 60));
-    out.summary.mean_speed_kph = r1(out.summary.distance_km / (out.summary.drive_min / 60));
-  }
-  const baseProfMax = Math.max(0, ...baseSpds);
-  const newProfMax = Math.max(0, ...newSpds);
-  if (newProfMax !== baseProfMax && baseProfMax > 0) out.summary.max_speed_kph = r1(Number(bSum.max_speed_kph) * newProfMax / baseProfMax);
-  out.summary.weather_condition = tgt.cond;
-  out.summary.road_friction_mu = tgt.cond === base.cond ? bSum.road_friction_mu : tc.mu;
-  if (tempShift !== 0) out.summary.amb_temp_mean_c = r1(newTemps.reduce((a, b) => a + b, 0) / Math.max(1, n));
-  out.summary.driving_style = tgt.style;
-  out.summary.grade_load_factor = tgt.load === base.load ? bSum.grade_load_factor : tgt.load;
-  const accRatio = (tc.acc / bc.acc) * styleRatio;
-  if (accRatio !== 1) out.summary.a_rms_mps2 = Math.round(out.summary.a_rms_mps2 * accRatio * 1000) / 1000;
-  out.summary.vehicle_segment = tgt.vSeg;
-  out.summary.vehicle_type = tgt.vType;
-
-  // Wheel power, aux load and range: the preset's own trace plus the modelled change between the
-  // baseline settings and the current ones.
-  const baseEv = out.prof.ev_range_mi.slice();
-  const baseFl = out.prof.fuel_range_mi.slice();
-  const basePct = out.prof.energy_pct.slice();
-  const baseAux = (out.prof.aux_power_kw && out.prof.aux_power_kw.length === n) ? out.prof.aux_power_kw : null;
-  const baseWp = (out.prof.wheel_power_kw && out.prof.wheel_power_kw.length === n) ? out.prof.wheel_power_kw : null;
-  const sameVeh = tgt.vType === base.vType && tgt.initEvR === base.initEvR && tgt.initFlR === base.initFlR;
-  const evCap = sameVeh ? Math.max(base.initEvR, ...baseEv) : tgt.initEvR;
-  const flCap = sameVeh ? Math.max(base.initFlR, ...baseFl) : tgt.initFlR;
-  const pctOf = (ev, fl, inp) => inp.vType === 'bev' ? (ev / Math.max(1, inp.initEvR)) * 100
-    : (inp.vType === 'phev' ? 50 * (ev / Math.max(1, inp.initEvR) + fl / Math.max(1, inp.initFlR)) : (fl / Math.max(1, inp.initFlR)) * 100);
-
-  const evArr = [], flArr = [], totArr = [], pctArr = [], auxArr = [], wpArr = [];
-  let evL = sameVeh ? baseEv[0] : tgt.initEvR;
-  let flL = sameVeh ? baseFl[0] : tgt.initFlR;
-  let burnBaseEv = 0, burnTgtEv = 0, burnBaseFl = 0, burnTgtFl = 0;
-  for (let i = 0; i < n; i++) {
-    const isPlugged = out.prof.plugged_in && out.prof.plugged_in[i] === 1;
-    const isRefuel = out.prof.refueling && out.prof.refueling[i] === 1;
-    const auxModelB = isPlugged ? 0 : clientHvacAuxPowerKw(baseTemps[i], base.vType, Math.max(0, baseTimes[i] - baseTimes[0]), 1.0, base.load, base.therm.aux_cold_scale, base.therm.aux_hot_scale);
-    const auxModelT = isPlugged ? 0 : clientHvacAuxPowerKw(newTemps[i], tgt.vType, Math.max(0, newTimes[i] - newTimes[0]), 1.0, tgt.load, tgt.therm.aux_cold_scale, tgt.therm.aux_hot_scale);
-    const auxB = baseAux ? baseAux[i] : auxModelB;
-    const auxT = Math.max(0, r2(auxB + (auxModelT - auxModelB)));
-    auxArr.push(auxT);
-    if (baseWp) {
-      const moving = baseSpds[i] >= 3.0;
-      const dP = moving ? clientSteadyWheelPowerKw(newSpds[i], grades[i], newTemps[i], tgt) - clientSteadyWheelPowerKw(baseSpds[i], grades[i], baseTemps[i], base) : 0;
-      wpArr.push(dP === 0 ? baseWp[i] : r1(baseWp[i] + dP));
-    }
-    if (i > 0) {
-      const stepMi = Math.max(0, (dist[i] - dist[i - 1]) * KM_TO_MI);
-      const stepHrB = Math.max(0, (baseTimes[i] - baseTimes[i - 1]) / 3600);
-      const stepHrT = Math.max(0, (newTimes[i] - newTimes[i - 1]) / 3600);
-      const dEvB = baseEv[i] - baseEv[i - 1];
-      const dFlB = baseFl[i] - baseFl[i - 1];
-      if (isPlugged && (tgt.vType === 'bev' || tgt.vType === 'phev')) {
-        const chgKw = Number((out.prof.charger_kw && out.prof.charger_kw[i]) || 150);
-        const modelGain = chgKw * stepHrT * 2.6;
-        if (sameVeh) {
-          // Charge back to the level the preset reached at this point, at least as fast as it did.
-          evL = Math.max(evL, Math.min(baseEv[i], evL + Math.max(dEvB, modelGain)));
-        } else {
-          evL = Math.min(tgt.initEvR * (chgKw <= 22 ? 1.0 : 0.85), evL + modelGain);
-        }
-      } else if (isRefuel && tgt.vType !== 'bev') {
-        flL = sameVeh ? Math.max(flL, baseFl[i]) : tgt.initFlR;
-      } else {
-        const mB = clientStepBurnMi(stepMi, stepHrB, grades[i], auxB, baseTemps[i], base);
-        const mT = clientStepBurnMi(stepMi, stepHrT, grades[i], auxT, newTemps[i], tgt);
-        const ratio = mB > 1e-9 ? mT / mB : 1.0;
-        if (sameVeh) {
-          evL -= -dEvB * ratio;
-          flL -= -dFlB * ratio;
-          if (evL < 0 && tgt.vType === 'phev') { flL += evL; }
-          burnBaseEv -= dEvB; burnTgtEv -= dEvB * ratio;
-          burnBaseFl -= dFlB; burnTgtFl -= dFlB * ratio;
-        } else {
-          // Different powertrain or pack: the preset's consumption for this step, re-based on the new
-          // vehicle, comes out of whichever store that vehicle drives on.
-          const burn = Math.abs(dEvB + dFlB) > 1e-9 ? -(dEvB + dFlB) * ratio : 0;
-          if (tgt.vType === 'bev') {
-            evL -= burn;
-          } else if (tgt.vType === 'phev') {
-            const fromEv = Math.min(evL, Math.max(0, burn));
-            evL -= fromEv;
-            flL -= burn - fromEv;
-          } else {
-            flL -= burn;
-          }
-        }
-        evL = Math.max(0, Math.min(evCap, evL));
-        flL = Math.max(0, Math.min(flCap, flL));
-      }
-    }
-    evArr.push(r1(evL));
-    flArr.push(r1(flL));
-    totArr.push(r1(evL + flL));
-    const pct = sameVeh ? basePct[i] + (pctOf(evL, flL, tgt) - pctOf(baseEv[i], baseFl[i], base)) : pctOf(evL, flL, tgt);
-    pctArr.push(r1(Math.max(0, Math.min(100, pct))));
-  }
-  out.prof.ev_range_mi = evArr;
-  out.prof.fuel_range_mi = flArr;
-  out.prof.est_range_mi = totArr;
-  out.prof.energy_pct = pctArr;
-  out.prof.aux_power_kw = auxArr;
-  if (baseWp) out.prof.wheel_power_kw = wpArr;
-
-  const auxChanged = !baseAux || auxArr.some((v, i) => v !== baseAux[i]);
-  if (auxChanged) {
-    out.summary.aux_power_mean_kw = r2(auxArr.reduce((a, b) => a + b, 0) / Math.max(1, auxArr.length));
-    out.summary.aux_power_peak_kw = r2(Math.max(0, ...auxArr));
-  }
-  const rangeChanged = !sameVeh || totArr.some((v, i) => v !== r1(baseEv[i] + baseFl[i]));
-  if (rangeChanged) {
-    out.summary.end_range_mi = totArr[n - 1] || 0;
-    out.summary.end_ev_range_mi = evArr[n - 1] || 0;
-    out.summary.end_fuel_range_mi = flArr[n - 1] || 0;
-    out.summary.end_energy_pct = pctArr[n - 1] || 0;
-    if (!sameVeh) out.summary.start_range_mi = totArr[0] || 0;
-  }
-  if (sameVeh) {
-    // Trip energy follows the same change in consumption as the range trace.
-    const evK = burnBaseEv > 1e-6 ? burnTgtEv / burnBaseEv : 1.0;
-    const flK = burnBaseFl > 1e-6 ? burnTgtFl / burnBaseFl : 1.0;
-    if (evK !== 1.0) {
-      if (Number(bSum.trip_ev_kwh) > 0) out.summary.trip_ev_kwh = r2(bSum.trip_ev_kwh * evK);
-      if (Number(bSum.wh_per_mi) > 0) out.summary.wh_per_mi = r1(bSum.wh_per_mi * evK);
-    }
-    if (flK !== 1.0) {
-      if (Number(bSum.trip_fuel_gal) > 0) out.summary.trip_fuel_gal = r2(bSum.trip_fuel_gal * flK);
-      if (Number(bSum.mpg) > 0 && flK > 0) out.summary.mpg = r1(bSum.mpg / flK);
-    }
-  }
-
-  const changed = JSON.stringify([tgt.cond, tgt.style, tgt.traffic, tgt.weather, tgt.load, tgt.seed, tgt.vSeg, tgt.vType, tgt.initEvR, tgt.initFlR, tgt.towLbs, tgt.tType, tgt.therm])
-    !== JSON.stringify([base.cond, base.style, base.traffic, base.weather, base.load, base.seed, base.vSeg, base.vType, base.initEvR, base.initFlR, base.towLbs, base.tType, base.therm]);
-  out.cli_command = changed ? buildCliCommand() : (basePayload.cli_command || buildCliCommand());
-
-  currentPayload = out;
-  renderRoutePayload(currentPayload, false);
-  setStatus(changed
-    ? `Updated (static demo): ${tgt.vSeg.replace(/_/g, ' ')} (${tgt.vType.toUpperCase()}) · ${tgt.style} · ${tgt.cond}.`
-    : 'Preset unchanged (static demo). Change a setting and press Run to see its effect.');
 }
 
 function setSimProgressUI(visible, pct = 0, stage = '', elapsedS = 0) {
@@ -3600,7 +3281,7 @@ function finishSimJobUI(keepBarMs = 0) {
   activeSimJob = null;
   const btn = $('runBtn');
   btn.disabled = false;
-  btn.textContent = 'Run Simulation';
+  btn.textContent = runButtonLabel();
   $('cancelBtn').classList.add('hidden');
   if (keepBarMs > 0) {
     if (simHideTimer) clearTimeout(simHideTimer);
@@ -3630,7 +3311,7 @@ function cancelActiveSimulation(statusText = 'Simulation cancelled.') {
   activeSimJob = null;
   const btn = $('runBtn');
   btn.disabled = false;
-  btn.textContent = 'Run Simulation';
+  btn.textContent = runButtonLabel();
   $('cancelBtn').classList.add('hidden');
   setSimProgressUI(false);
   if (statusText) setStatus(statusText);
@@ -3651,22 +3332,6 @@ function sleepAbortable(ms, signal) {
   });
 }
 
-// ---------- Browser-Side Fleet Simulator (GitHub Pages Static Mode) ----------
-function _mulberry32(seed) {
-  let a = (Number(seed) || 83) >>> 0;
-  return function() {
-    a |= 0; a = (a + 0x6D2B79F5) | 0;
-    let t = Math.imul(a ^ (a >>> 15), 1 | a);
-    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
-    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
-  };
-}
-function _randn(rng) {
-  let u = 0, v = 0;
-  while (u === 0) u = rng();
-  while (v === 0) v = rng();
-  return Math.sqrt(-2.0 * Math.log(u)) * Math.cos(2.0 * Math.PI * v);
-}
 function _haversineKm(lat1, lon1, lat2, lon2) {
   const R = 6371.0;
   const p1 = lat1 * Math.PI / 180, p2 = lat2 * Math.PI / 180;
@@ -3674,1011 +3339,24 @@ function _haversineKm(lat1, lon1, lat2, lon2) {
   const a = Math.sin(dp / 2) ** 2 + Math.cos(p1) * Math.cos(p2) * Math.sin(dl / 2) ** 2;
   return 2 * R * Math.asin(Math.min(1, Math.sqrt(a)));
 }
-function _offsetLatLon(lat, lon, distKm, bearingRad) {
-  const dlat = (distKm * Math.cos(bearingRad)) / 111.32;
-  const cosLat = Math.max(0.15, Math.cos(lat * Math.PI / 180));
-  const dlon = (distKm * Math.sin(bearingRad)) / (111.32 * cosLat);
-  return [Number((lat + dlat).toFixed(5)), Number((lon + dlon).toFixed(5))];
-}
-function _sampleWeighted(mixObj, rng) {
-  const entries = Object.entries(mixObj).filter(([, v]) => Number(v) > 0);
-  if (!entries.length) return Object.keys(mixObj)[0];
-  const tot = entries.reduce((s, [, v]) => s + Number(v), 0);
-  let r = rng() * tot;
-  for (const [k, v] of entries) {
-    r -= Number(v);
-    if (r <= 0) return k;
-  }
-  return entries[entries.length - 1][0];
-}
-function _percentileArr(sortedArr, p) {
-  if (!sortedArr.length) return 0;
-  const idx = Math.max(0, Math.min(sortedArr.length - 1, Math.floor((p / 100) * (sortedArr.length - 1))));
-  return sortedArr[idx];
-}
-function _fallbackCurvedRoute(lat1, lon1, lat2, lon2, seedNum) {
-  const dKm = Math.max(1.2, _haversineKm(lat1, lon1, lat2, lon2) * 1.24);
-  const steps = 16;
-  const dLat = lat2 - lat1, dLon = lon2 - lon1;
-  const perpLat = -dLon * 0.14 * ((seedNum % 2 === 0) ? 1 : -1);
-  const perpLon = dLat * 0.14 * ((seedNum % 2 === 0) ? 1 : -1);
-  const coords = [];
-  for (let i = 0; i <= steps; i++) {
-    const t = i / steps;
-    const bow = Math.sin(t * Math.PI);
-    coords.push([
-      Number((lat1 + dLat * t + perpLat * bow).toFixed(5)),
-      Number((lon1 + dLon * t + perpLon * bow).toFixed(5)),
-    ]);
-  }
-  const durS = (dKm / 46.0) * 3600.0;
-  return { coords, distKm: dKm, durS, routed: false };
-}
-async function _osrmClientRoute(lat1, lon1, lat2, lon2, signal) {
-  const ctrl = new AbortController();
-  const tid = setTimeout(() => ctrl.abort(), 3200);
-  const onAbort = () => ctrl.abort();
-  if (signal) signal.addEventListener('abort', onAbort, { once: true });
-  try {
-    const url = `https://router.project-osrm.org/route/v1/driving/${lon1.toFixed(5)},${lat1.toFixed(5)};${lon2.toFixed(5)},${lat2.toFixed(5)}?overview=simplified&geometries=geojson`;
-    const r = await fetch(url, { signal: ctrl.signal });
-    clearTimeout(tid);
-    if (signal) signal.removeEventListener('abort', onAbort);
-    if (!r.ok) return null;
-    const d = await r.json();
-    const rt = d.routes && d.routes[0];
-    if (!rt || !rt.geometry || !rt.geometry.coordinates || rt.geometry.coordinates.length < 2) return null;
-    const coords = rt.geometry.coordinates.map(([lo, la]) => [Number(la.toFixed(5)), Number(lo.toFixed(5))]);
-    return { coords, distKm: Math.max(0.5, rt.distance / 1000.0), durS: Math.max(90, rt.duration), routed: true };
-  } catch (_) {
-    clearTimeout(tid);
-    if (signal) signal.removeEventListener('abort', onAbort);
-    return null;
-  }
-}
-const _NON_RESIDENTIAL_ROAD_RE = /\b(i-\d+|us-?\d+|sr-?\d+|il-?\d+|mi-?\d+|co-?\d+|tx-?\d+|interstate|freeway|expressway|tollway|turnpike|parkway|motorway|beltway|bypass|skyway|causeway|lake shore|lakeshore|highway|hwy)\b/i;
 
-async function _osrmNearestCheck(lat, lon, role, signal) {
-  const limitM = role === 'home' ? 260 : 380;
-  const ctrl = new AbortController();
-  const tid = setTimeout(() => ctrl.abort(), 2400);
-  const onAbort = () => ctrl.abort();
-  if (signal) signal.addEventListener('abort', onAbort, { once: true });
-  try {
-    const url = `https://router.project-osrm.org/nearest/v1/driving/${lon.toFixed(5)},${lat.toFixed(5)}?number=1`;
-    const r = await fetch(url, { signal: ctrl.signal });
-    clearTimeout(tid);
-    if (signal) signal.removeEventListener('abort', onAbort);
-    if (!r.ok) return { ok: true, lat, lon, distM: -1, roadName: '' };
-    const d = await r.json();
-    const wp = d.waypoints && d.waypoints[0];
-    if (!wp || !wp.location) return { ok: false, lat, lon, distM: 99999, roadName: '' };
-    const sLon = Number(wp.location[0].toFixed(5)), sLat = Number(wp.location[1].toFixed(5));
-    const distM = Number(wp.distance ?? 99999);
-    const roadName = String(wp.name || '').trim();
-    if (distM > limitM) return { ok: false, lat: sLat, lon: sLon, distM, roadName };
-    if (role === 'home' && roadName && _NON_RESIDENTIAL_ROAD_RE.test(roadName)) {
-      return { ok: false, lat: sLat, lon: sLon, distM, roadName };
-    }
-    return { ok: true, lat: sLat, lon: sLon, distM, roadName };
-  } catch (_) {
-    clearTimeout(tid);
-    if (signal) signal.removeEventListener('abort', onAbort);
-    return { ok: true, lat, lon, distM: -1, roadName: '' };
-  }
-}
+// The published page has no simulator behind it: it displays results the Python simulator produced
+// ahead of time (docs/demo_data.json). Run therefore never alters a result here. It hands over the
+// command that produces one with the current settings.
+function runButtonLabel() { return isLive ? 'Run Simulation' : STATIC_RUN_LABEL; }
 
-function _isClientLandUseCompatible(lat, lon, role, workObjs, storeObjs, sharedWp, existingSame) {
-  if (role === 'home') {
-    if (sharedWp && _haversineKm(lat, lon, sharedWp.lat, sharedWp.lon) < 1.8) return false;
-    for (const w of (workObjs || [])) {
-      if (_haversineKm(lat, lon, w.lat, w.lon) < 0.60) return false;
-    }
-    for (const s of (storeObjs || [])) {
-      if (_haversineKm(lat, lon, s.lat, s.lon) < 0.22) return false;
-    }
-    for (const p of (existingSame || [])) {
-      if (_haversineKm(lat, lon, p.lat, p.lon) < 0.35) return false;
-    }
-  } else if (role === 'work') {
-    for (const p of (existingSame || [])) {
-      if (_haversineKm(lat, lon, p.lat, p.lon) < 0.45) return false;
-    }
-  } else if (role === 'store') {
-    for (const p of (existingSame || [])) {
-      if (_haversineKm(lat, lon, p.lat, p.lon) < 0.35) return false;
-    }
-  }
-  return true;
-}
-
-async function _sampleClientFeasiblePoint(cLat, cLon, radKm, role, rng, landSeeds, workObjs, storeObjs, sharedWp, existingSame, signal) {
-  let best = null;
-  for (let attempt = 0; attempt < 11; attempt++) {
-    let candLat, candLon;
-    // Sample across the full metro radius so dispersion spreads across all land sectors (North/West/South in Chicago),
-    // letting OSRM /nearest strictly reject water, fields, and unpassable terrain.
-    const useSeed = landSeeds.length >= 6 && (attempt % 3 === 2);
-    if (useSeed) {
-      const seedPt = landSeeds[Math.floor(rng() * landSeeds.length)];
-      const jitterKm = role === 'home' ? (1.5 + rng() * Math.min(6.5, radKm * 0.30)) : (1.2 + rng() * Math.min(5.0, radKm * 0.25));
-      [candLat, candLon] = _offsetLatLon(seedPt.lat, seedPt.lon, jitterKm, rng() * 2 * Math.PI);
-    } else {
-      const ang = rng() * 2 * Math.PI;
-      const dist = radKm * (0.14 + rng() * 0.68);
-      [candLat, candLon] = _offsetLatLon(cLat, cLon, dist, ang);
-    }
-    if (!_isClientLandUseCompatible(candLat, candLon, role, workObjs, storeObjs, sharedWp, existingSame)) continue;
-    const chk = await _osrmNearestCheck(candLat, candLon, role, signal);
-    if (chk.ok && _isClientLandUseCompatible(chk.lat, chk.lon, role, workObjs, storeObjs, sharedWp, existingSame)) {
-      return { lat: chk.lat, lon: chk.lon, roadName: chk.roadName };
-    }
-    if (chk.distM >= 0 && chk.distM <= 550 && (!best || chk.distM < best.distM) && _isClientLandUseCompatible(chk.lat, chk.lon, role, workObjs, storeObjs, sharedWp, null)) {
-      best = chk;
-    }
-  }
-  if (best) return { lat: best.lat, lon: best.lon, roadName: best.roadName };
-  if (landSeeds.length) {
-    const sp = landSeeds[Math.floor(rng() * landSeeds.length)];
-    const [la, lo] = _offsetLatLon(sp.lat, sp.lon, 0.75, rng() * 2 * Math.PI);
-    const chk = await _osrmNearestCheck(la, lo, role, signal);
-    return { lat: chk.lat, lon: chk.lon, roadName: chk.roadName };
-  }
-  return { lat: cLat, lon: cLon, roadName: '' };
-}
-
-async function _discoverClientPois(cLat, cLon, radKm, cityShort, signal) {
-  const dLat = Math.min(radKm, 40) / 111.32;
-  const dLon = Math.min(radKm, 40) / (111.32 * Math.max(0.15, Math.cos(cLat * Math.PI / 180)));
-  const bbox = `${(cLon - dLon).toFixed(4)},${(cLat - dLat).toFixed(4)},${(cLon + dLon).toFixed(4)},${(cLat + dLat).toFixed(4)}`;
-  const queries = [
-    ['work', cityShort || 'center', 'office'],
-    ['work', 'tower', 'office'],
-    ['work', 'plaza', 'office'],
-    ['work', 'medical', 'amenity:hospital'],
-    ['work', 'university', 'amenity:university'],
-    ['store', 'market', 'shop:supermarket'],
-    ['store', 'grocery', 'shop:supermarket'],
-    ['store', 'center', 'shop:mall'],
-    ['store', 'depot', 'shop:doityourself'],
-    ['hood', 'north', 'place:neighbourhood'],
-    ['hood', 'south', 'place:neighbourhood'],
-    ['hood', 'west', 'place:neighbourhood'],
-    ['hood', 'park', 'place:neighbourhood'],
-    ['hood', 'heights', 'place:neighbourhood'],
-    ['hood', 'hills', 'place:suburb'],
-    ['hood', 'oak', 'highway:residential'],
-    ['hood', 'maple', 'highway:residential'],
-    ['hood', 'ave', 'highway:residential'],
-    ['hood', 'dr', 'highway:residential'],
-    ['hood', 'ln', 'highway:residential'],
-  ];
-  const works = [], stores = [], hoods = [];
-  const fetchOne = async ([kind, q, tag]) => {
-    const ctrl = new AbortController();
-    const tid = setTimeout(() => ctrl.abort(), 2400);
-    const onAbort = () => ctrl.abort();
-    if (signal) signal.addEventListener('abort', onAbort, { once: true });
-    try {
-      const qs = new URLSearchParams({ q, bbox, osm_tag: tag, limit: '12', lang: 'en' });
-      const r = await fetch('https://photon.komoot.io/api?' + qs.toString(), { signal: ctrl.signal });
-      clearTimeout(tid);
-      if (signal) signal.removeEventListener('abort', onAbort);
-      if (!r.ok) return;
-      const d = await r.json();
-      for (const f of (d.features || [])) {
-        const co = f.geometry && f.geometry.coordinates;
-        const nm = f.properties && String(f.properties.name || '').trim();
-        if (!co || co.length < 2 || !nm || nm.length > 56) continue;
-        const rec = { name: nm, lat: Number(co[1].toFixed(5)), lon: Number(co[0].toFixed(5)) };
-        if (kind === 'work') works.push(rec);
-        else if (kind === 'store') stores.push(rec);
-        else hoods.push(rec);
-      }
-    } catch (_) {
-      clearTimeout(tid);
-      if (signal) signal.removeEventListener('abort', onAbort);
-    }
-  };
-  // Polite concurrency-5 batch so Photon never rate-limits
-  const qCopy = queries.slice();
-  const batchWorkers = Array.from({ length: 5 }, async () => {
-    while (qCopy.length) await fetchOne(qCopy.shift());
-  });
-  await Promise.all(batchWorkers);
-  const dedupe = (arr, minKm) => {
-    const out = [], seen = new Set();
-    for (const it of arr) {
-      const k = it.name.toLowerCase();
-      if (seen.has(k)) continue;
-      if (out.some(o => _haversineKm(it.lat, it.lon, o.lat, o.lon) < minKm)) continue;
-      seen.add(k);
-      out.push(it);
-    }
-    return out;
-  };
-  return { works: dedupe(works, 0.55), stores: dedupe(stores, 0.55), hoods: dedupe(hoods, 0.65) };
-}
-
-function buildClientDriverPayload(fleetData, drvId) {
-  const spec = fleetData._clientSpec;
-  if (!spec) return null;
-  const drv = (fleetData.fleet.drivers || []).find(d => d.driver_id === drvId);
-  const meta = spec.driverMeta[drvId];
-  if (!drv || !meta) return null;
-
-  const rt = spec.routes[meta.routeKey] || _fallbackCurvedRoute(meta.home.lat, meta.home.lon, meta.work.lat, meta.work.lon, meta.seed);
-  const coordsFwd = rt.coords;
-  const coordsRev = coordsFwd.slice().reverse();
-  const rng = _mulberry32(meta.seed + 919);
-  const days = spec.days;
-  const vtype = spec.vtype;
-  const initEv = spec.initEvR;
-  const initFl = spec.initFlR;
-  const tierMult = drv.driving_tier === 'aggressive' ? 1.11 : (drv.driving_tier === 'calm' ? 0.91 : 1.0);
-  const condMult = (COND_PARAMS[spec.cond] || COND_PARAMS.dry).spd;
-
-  const time_s = [], dist_km = [], speed_kph = [], speed_limit_kph = [], elev_m = [], grade_pct = [], temp_c = [];
-  const wheel_power_kw = [], aux_power_kw = [], ev_range_mi = [], fuel_range_mi = [], est_range_mi = [], energy_pct = [];
-  const plugged_in = [], refueling = [], charger_kw = [], lat = [], lon = [];
-  const stops = [];
-
-  let cumKm = 0;
-  let evRem = initEv;
-  let flRem = initFl;
-  const baseElev = spec.baseElevM || 210;
-  const baseTemp = Math.max(-30.0, spec.baseTempC ?? 14);
-  const therm = spec.therm || getVehicleThermalSettings();
-  const burnMult = (1.0 + 0.30 * Math.max(0, (drv.grade_load_factor || 1.0) - 1.0)) * clientColdRoadLoadMult(baseTemp, therm.cold_road_load_scale);
-
-  const pushPt = (tSec, dKm, spd, lim, el, grd, tmp, pw, auxKw, plug, refuel, chg, la, lo) => {
-    time_s.push(Math.round(tSec));
-    dist_km.push(Math.round(dKm * 100) / 100);
-    speed_kph.push(Math.round(spd * 10) / 10);
-    speed_limit_kph.push(Math.round(lim * 10) / 10);
-    elev_m.push(Math.round(el * 10) / 10);
-    grade_pct.push(Math.round(grd * 10) / 10);
-    temp_c.push(Math.max(-30.0, Math.round(tmp * 10) / 10));
-    wheel_power_kw.push(Math.round(pw * 10) / 10);
-    aux_power_kw.push(Math.round((auxKw || 0) * 100) / 100);
-    ev_range_mi.push(Math.round(evRem * 10) / 10);
-    fuel_range_mi.push(Math.round(flRem * 10) / 10);
-    est_range_mi.push(Math.round((evRem + flRem) * 10) / 10);
-    const pct = vtype === 'bev' ? (evRem / Math.max(1, initEv)) * 100
-      : (vtype === 'phev' ? 50 * (evRem / Math.max(1, initEv) + flRem / Math.max(1, initFl)) : (flRem / Math.max(1, initFl)) * 100);
-    energy_pct.push(Math.round(Math.max(0, Math.min(100, pct)) * 10) / 10);
-    plugged_in.push(plug ? 1 : 0);
-    refueling.push(refuel ? 1 : 0);
-    charger_kw.push(plug ? chg : 0);
-    lat.push(la);
-    lon.push(lo);
-  };
-
-  const addLeg = (tStart, legCoords, legKm, legDurS, isRush, isColdSoak = true) => {
-    // Optional cold-weather pre-drive cabin warm-up idle (< 5 C, up to cold_idle_max_s)
-    let idleS = 0;
-    if (isColdSoak && therm.cold_idle_warmup_enabled && therm.cold_idle_max_s >= 5 && baseTemp < 5.0) {
-      const pIdle = Math.min(0.85, 0.85 * Math.max(0, (5.0 - baseTemp) / 30.0));
-      if (rng() < pIdle) {
-        const hi = Math.min(therm.cold_idle_max_s, Math.max(20, 35 + 3.5 * (5.0 - baseTemp)));
-        idleS = Math.round(hi * (0.3 + 0.7 * rng()));
-        const [la0, lo0] = legCoords[0];
-        const a0 = clientHvacAuxPowerKw(baseTemp, vtype, 0, 1.0, drv.grade_load_factor || 1.0, therm.aux_cold_scale, therm.aux_hot_scale);
-        const a1 = clientHvacAuxPowerKw(baseTemp, vtype, idleS, 1.0, drv.grade_load_factor || 1.0, therm.aux_cold_scale, therm.aux_hot_scale);
-        pushPt(tStart, cumKm, 0, 0, baseElev, 0, baseTemp, 0, a0, false, false, 0, la0, lo0);
-        pushPt(tStart + idleS, cumKm, 0, 0, baseElev, 0, baseTemp, 0, a1, false, false, 0, la0, lo0);
-      }
-    }
-    const nPts = 22;
-    const stepKm = legKm / nPts;
-    const rushF = isRush ? 0.80 : 1.0;
-    for (let i = 0; i <= nPts; i++) {
-      const f = i / nPts;
-      const cIdx = Math.min(legCoords.length - 1, Math.floor(f * (legCoords.length - 1)));
-      const [la, lo] = legCoords[cIdx];
-      const tCur = tStart + idleS + f * legDurS;
-      const hr = (tCur / 3600) % 24;
-      const tmp = Math.max(-30.0, baseTemp + 5.5 * Math.sin(((hr - 9) / 24) * 2 * Math.PI));
-      const isHwy = f > 0.22 && f < 0.78 && legKm > 7.5;
-      const lim = isHwy ? 105 : 64;
-      const edgeRamp = Math.sin(Math.min(1, f * 7) * Math.PI / 2) * Math.sin(Math.min(1, (1 - f) * 7) * Math.PI / 2);
-      const wave = 1.0 + 0.08 * Math.sin(f * 19 + meta.seed) + (rng() - 0.5) * 0.06;
-      const spd = (i === 0 || i === nPts) ? 0 : Math.max(8, Math.min(138, lim * tierMult * condMult * rushF * edgeRamp * wave));
-      const el = baseElev + 18 * Math.sin(f * Math.PI * 2 + (meta.seed % 5));
-      const grd = 1.1 * Math.cos(f * Math.PI * 2 + (meta.seed % 5));
-      const auxKw = clientHvacAuxPowerKw(tmp, vtype, idleS + f * legDurS, isColdSoak ? 1.0 : 0.45, drv.grade_load_factor || 1.0, therm.aux_cold_scale, therm.aux_hot_scale);
-      if (i > 0) {
-        cumKm += stepKm;
-        const eqMi = stepKm * KM_TO_MI * burnMult + ((vtype === 'bev' || vtype === 'phev') ? auxKw * (legDurS / nPts / 3600) * 3.1 : 0);
-        if (vtype === 'bev') evRem = Math.max(0, evRem - eqMi);
-        else if (vtype === 'phev') {
-          const usedEv = Math.min(evRem, eqMi);
-          evRem -= usedEv;
-          flRem = Math.max(0, flRem - (eqMi - usedEv));
-        } else {
-          flRem = Math.max(0, flRem - eqMi);
-        }
-      }
-      const pw = spd < 1 ? 0 : (0.14 * spd + 0.0022 * spd * spd + grd * 3.5);
-      pushPt(tCur, cumKm, spd, lim, el, grd, tmp, pw, auxKw, false, false, 0, la, lo);
-    }
-    return tStart + idleS + legDurS;
-  };
-
-  for (let day = 0; day < days; day++) {
-    const dayBase = day * 86400;
-    const isWknd = ((day + 1) % 7 === 6 || (day + 1) % 7 === 0);
-    const drivesToday = !(drv.archetype === 'remote_errand' && day % 2 === 1) && !(isWknd && drv.archetype === 'standard_commuter' && rng() < 0.45);
-    if (drivesToday) {
-      const depHr = drv.archetype === 'shift_high_mileage' ? 6.0 : (7.3 + (rng() - 0.5) * 1.4);
-      const tDep = dayBase + depHr * 3600;
-      const legDur = Math.max(420, (rt.distKm / Math.max(24, drv.mean_speed_kph)) * 3600);
-      if (time_s.length === 0) {
-        pushPt(dayBase + Math.max(0, tDep - 1200), cumKm, 0, 0, baseElev, 0, baseTemp - 3, 0, 0, false, false, 0, meta.home.lat, meta.home.lon);
-      }
-      const tArrWork = addLeg(tDep, coordsFwd, rt.distKm, legDur, depHr >= 7 && depHr <= 9, true);
-
-      // Workplace soak: L2 charging ONLY when the workplace actually has chargers (~20% rare)
-      const hasWorkChg = Boolean(meta.work && meta.work.has_charger);
-      const workPlug = hasWorkChg && (vtype === 'bev' || vtype === 'phev') && (
-        (drv.plug_in_cadence === 'workplace' && evRem < initEv * 0.92) ||
-        (vtype === 'phev' && drv.plug_in_cadence !== 'never' && evRem < initEv * 0.75) ||
-        (vtype === 'bev' && evRem < initEv * 0.25)
-      );
-      const retHr = depHr + 8.5 + (rng() - 0.5) * 1.2;
-      const tRet = dayBase + retHr * 3600;
-      if (workPlug) {
-        pushPt(tArrWork + 60, cumKm, 0, 0, baseElev + 8, 0, baseTemp + 4, 0, 0, true, false, 7.2, meta.work.lat, meta.work.lon);
-        evRem = Math.min(initEv, evRem + ((tRet - tArrWork) / 3600) * 22);
-        pushPt(tRet - 60, cumKm, 0, 0, baseElev + 8, 0, baseTemp + 4, 0, 0, true, false, 7.2, meta.work.lat, meta.work.lon);
-        stops.push({ name: meta.work.name, stop_type: 'workplace_charge', lat: meta.work.lat, lon: meta.work.lon, dist_km: cumKm, start_time_s: tArrWork, duration_min: Math.round((tRet - tArrWork) / 60), plugged_in: true, refueled: false, charger_kw: 7.2, source: 'client_demo' });
-      } else {
-        pushPt(tArrWork + 120, cumKm, 0, 0, baseElev + 8, 0, baseTemp + 4, 0, 0, false, false, 0, meta.work.lat, meta.work.lon);
-        pushPt(tRet - 120, cumKm, 0, 0, baseElev + 8, 0, baseTemp + 3, 0, 0, false, false, 0, meta.work.lat, meta.work.lon);
-      }
-
-      const tHome = addLeg(tRet, coordsRev, rt.distKm, legDur * 1.06, retHr >= 16.5 && retHr <= 18.5, true);
-      // Overnight home plug-in based on cadence
-      const cad = drv.plug_in_cadence || 'never';
-      const plugTonight = (vtype === 'bev' || vtype === 'phev') && (
-        cad === 'every_day' ||
-        (cad === 'every_other_day' && day % 2 === 0) ||
-        (cad === 'every_3_days' && day % 3 === 0) ||
-        (vtype === 'bev' && evRem < initEv * 0.28)
-      );
-      const tEndNight = (day + 1) * 86400 - 300;
-      if (plugTonight) {
-        pushPt(tHome + 120, cumKm, 0, 0, baseElev, 0, baseTemp - 2, 0, 0, true, false, 7.2, meta.home.lat, meta.home.lon);
-        evRem = initEv;
-        pushPt(tEndNight, cumKm, 0, 0, baseElev, 0, baseTemp - 4, 0, 0, true, false, 7.2, meta.home.lat, meta.home.lon);
-      } else {
-        pushPt(tHome + 120, cumKm, 0, 0, baseElev, 0, baseTemp - 2, 0, 0, false, false, 0, meta.home.lat, meta.home.lon);
-        pushPt(tEndNight, cumKm, 0, 0, baseElev, 0, baseTemp - 4, 0, 0, false, false, 0, meta.home.lat, meta.home.lon);
-      }
-      if ((vtype === 'hybrid' || vtype === 'ice' || vtype === 'phev') && flRem < initFl * 0.20) {
-        flRem = initFl;
-      }
-    }
-  }
-
-  if (!time_s.length) {
-    pushPt(0, 0, 0, 0, baseElev, 0, baseTemp, 0, 0, false, false, 0, meta.home.lat, meta.home.lon);
-    pushPt(3600, 0, 0, 0, baseElev, 0, baseTemp, 0, 0, false, false, 0, meta.home.lat, meta.home.lon);
-  }
-  const flatFwd = [];
-  for (const [la, lo] of coordsFwd) { flatFwd.push(la, lo); }
-  return {
-    title: `${drvId} · ${meta.home.name.replace(/^Home \((.+)\)$/, '$1')} -> ${meta.work.name}`,
-    region: fleetData.fleet.region,
-    segs: [[flatFwd, 0]],
-    stops,
-    legs: [{ origin: meta.home.name, destination: meta.work.name, distance_km: rt.distKm }],
-    prof: {
-      time_s, dist_km, speed_kph, speed_limit_kph, elev_m, grade_pct, temp_c,
-      wheel_power_kw, aux_power_kw, ev_range_mi, fuel_range_mi, est_range_mi, energy_pct,
-      plugged_in, refueling, charger_kw, lat, lon,
-    },
-    summary: {
-      distance_km: Math.round(cumKm * 10) / 10,
-      drive_min: Math.round((cumKm / Math.max(15, drv.mean_speed_kph)) * 60 * 10) / 10,
-      stop_min: 0,
-      mean_speed_kph: drv.mean_speed_kph,
-      max_speed_kph: drv.max_speed_kph,
-      elevation_gain_m: Math.round(cumKm * 3.5),
-      grade_min_pct: -2.2,
-      grade_max_pct: 2.4,
-      weather_condition: spec.cond,
-      road_friction_mu: (COND_PARAMS[spec.cond] || COND_PARAMS.dry).mu,
-      amb_temp_mean_c: baseTemp,
-      driving_style: drv.driving_tier,
-      grade_load_factor: drv.grade_load_factor || 1.0,
-      a_rms_mps2: 0.62,
-      vehicle_segment: spec.vSeg,
-      vehicle_type: vtype,
-      end_range_mi: est_range_mi[est_range_mi.length - 1] || 0,
-      end_ev_range_mi: ev_range_mi[ev_range_mi.length - 1] || 0,
-      end_fuel_range_mi: fuel_range_mi[fuel_range_mi.length - 1] || 0,
-      end_energy_pct: energy_pct[energy_pct.length - 1] || 0,
-    },
-  };
-}
-
-async function runClientFleetDemo() {
-  if (activeSimJob) cancelActiveSimulation(null);
-  const runSeq = ++simRunSeq;
-  const abortCtrl = new AbortController();
-  const startedAt = performance.now();
-  const jobRec = { id: null, seq: runSeq, abortCtrl, startedAt, timerId: null };
-  activeSimJob = jobRec;
-
-  const btn = $('runBtn');
-  btn.disabled = true;
-  btn.textContent = 'Running…';
-  $('cancelBtn').classList.remove('hidden');
-  setSimProgressUI(true, 3, 'Preparing city & dispersion zones…', 0);
-  setStatus('Running browser fleet simulation. Click Cancel to abort.');
-
-  jobRec.timerId = setInterval(() => {
-    if (!activeSimJob || activeSimJob.seq !== runSeq) return;
-    $('simElapsedText').textContent = ((performance.now() - startedAt) / 1000).toFixed(1) + 's';
-  }, 100);
-
-  try {
-    const fMode = $('fleetLocModeSel') ? $('fleetLocModeSel').value : 'region';
-    const nDrivers = Math.max(2, Math.min(200, parseInt($('fleetDrivers').value || '6', 10)));
-    const days = Math.max(1, Math.min(14, parseInt($('fleetDays').value || '7', 10)));
-    const radKm = Math.max(10, Math.min(60, parseFloat(($('fleetRadiusRange') && $('fleetRadiusRange').value) || '28')));
-    const disp = Math.max(1, Math.min(10, parseInt(($('fleetDispRange') && $('fleetDispRange').value) || '5', 10)));
-    const dispMode = ($('fleetDispModeSel') && $('fleetDispModeSel').value) || 'both';
-    const towShare = parseFloat(($('fleetTowRange') && $('fleetTowRange').value) || '0') / 100.0;
-    const vSeg = $('vehSegSel').value;
-    const vType = $('vehTypeSel').value;
-    const cond = $('condSel').value;
-    const weather = $('weatherSel').value;
-    const seed = parseInt(($('fleetSeedInput') && $('fleetSeedInput').value) || $('seedInput').value || '83', 10);
-    const archMix = getNormalizedMix(archMixRaw, FLEET_ARCH_DEFS);
-    const plugMix = getNormalizedMix(plugMixRaw, FLEET_PLUG_DEFS);
-    const rng = _mulberry32(seed);
-
-    // If user typed a new city name directly in the input box without clicking an autocomplete item, geocode it now
-    if (fMode === 'city' && $('fleetCityInput')) {
-      const typed = $('fleetCityInput').value.trim();
-      if (typed.length >= 2 && (!fleetCenterPt || typed.toLowerCase() !== String(fleetCenterPt.name || '').toLowerCase())) {
-        setSimProgressUI(true, 6, `Locating ${typed}…`, (performance.now() - startedAt) / 1000);
-        const hits = await fetchGeocode(typed);
-        if (runSeq !== simRunSeq) return;
-        if (hits && hits.length) {
-          fleetCenterPt = { lat: Number(hits[0].lat), lon: Number(hits[0].lon), name: hits[0].short_name || hits[0].label };
-          $('fleetCityInput').value = fleetCenterPt.name;
-          refreshDraggableMarkers();
-        }
-      }
-    }
-
-    let cLat, cLon, cityLabel, regionKey, activeRadKm, baseElevM = 220;
-    let baseWorks = [], baseStores = [], baseHomes = [];
-    if (fMode === 'city' && fleetCenterPt) {
-      cLat = fleetCenterPt.lat;
-      cLon = fleetCenterPt.lon;
-      cityLabel = fleetCenterPt.name || `${cLat.toFixed(3)}, ${cLon.toFixed(3)}`;
-      regionKey = 'city_fleet_client';
-      activeRadKm = radKm;
-    } else {
-      regionKey = $('regionSel').value || 'metro_detroit_north';
-      const regObj = appConfig && appConfig.regions && appConfig.regions[regionKey];
-      cityLabel = (regObj && regObj.display_name) || regionKey;
-      if (regionKey === 'colorado_i70_corridor') { cLat = 39.72; cLon = -105.00; activeRadKm = 22; baseElevM = 1650; }
-      else { cLat = 42.50; cLon = -83.14; activeRadKm = 18; baseElevM = 205; }
-      if (regObj && Array.isArray(regObj.anchors)) {
-        for (const a of regObj.anchors) {
-          if (a.type === 'work') baseWorks.push({ name: a.name, lat: a.lat, lon: a.lon });
-          else if (a.type === 'errand') baseStores.push({ name: a.name, lat: a.lat, lon: a.lon });
-          else if (a.type === 'home') baseHomes.push({ name: a.name, lat: a.lat, lon: a.lon });
-        }
-      }
-    }
-
-    const shortCity = cityLabel.split(',')[0].split('->')[0].trim() || 'Metro';
-    setSimProgressUI(true, 12, `Discovering offices, stores & neighborhoods near ${shortCity}…`, (performance.now() - startedAt) / 1000);
-    const poiData = await _discoverClientPois(cLat, cLon, activeRadKm, shortCity, abortCtrl.signal);
-    if (runSeq !== simRunSeq) return;
-
-    const dirLabels = ['Central', 'North', 'East', 'South', 'West', 'Midtown', 'Heights', 'Parkway', 'Uptown', 'Westside', 'Eastside', 'Commons'];
-    const storeFallbacks = ['Market Plaza', 'Town Center Retail', 'Crossing Shops', 'Commons Grocery', 'Square Retail', 'Promenade Market', 'Station Plaza', 'Village Shops'];
-
-    const targetWorks = dispMode === 'residential_only' ? 1 : Math.max(2, Math.round(disp * 2.5));
-    const targetStores = Math.max(4, Math.round(6 + disp * 1.4));
-    const nHomeHubs = Math.min(nDrivers, Math.max(2, disp * 4));
-
-    // Verified real land seeds from OSM POIs prevent coastal/lakefront fallbacks from landing in water
-    const landSeeds = [...baseWorks, ...baseStores, ...baseHomes, ...poiData.works, ...poiData.stores, ...poiData.hoods]
-      .filter(p => isFinite(p.lat) && isFinite(p.lon))
-      .map(p => ({ lat: p.lat, lon: p.lon }));
-
-    let worksPool = [...baseWorks, ...poiData.works];
-    if (dispMode === 'residential_only') {
-      const lockedWp = await resolveSharedWorkplacePt({ lat: cLat, lon: cLon }, shortCity);
-      if (runSeq !== simRunSeq) return;
-      if (lockedWp && isFinite(lockedWp.lat) && isFinite(lockedWp.lon)) {
-        worksPool = [{ name: lockedWp.name, lat: lockedWp.lat, lon: lockedWp.lon }];
-        landSeeds.push({ lat: lockedWp.lat, lon: lockedWp.lon });
-      }
-    }
-    setSimProgressUI(true, 15, `Validating land & road feasibility near ${shortCity}…`, (performance.now() - startedAt) / 1000);
-    while (worksPool.length < targetWorks) {
-      const idx = worksPool.length;
-      const pt = await _sampleClientFeasiblePoint(cLat, cLon, activeRadKm, 'work', rng, landSeeds, worksPool, null, null, worksPool, abortCtrl.signal);
-      if (runSeq !== simRunSeq) return;
-      worksPool.push({ name: `${shortCity} ${dirLabels[idx % dirLabels.length]} Business Park`, lat: pt.lat, lon: pt.lon });
-      landSeeds.push({ lat: pt.lat, lon: pt.lon });
-    }
-    if (dispMode === 'residential_only') {
-      if (worksPool.length > 1) {
-        worksPool.sort((a, b) => _haversineKm(cLat, cLon, a.lat, a.lon) - _haversineKm(cLat, cLon, b.lat, b.lon));
-        worksPool = worksPool.slice(0, 1);
-      }
-    } else {
-      worksPool = worksPool.slice(0, targetWorks);
-    }
-
-    let storesPool = [...baseStores, ...poiData.stores];
-    while (storesPool.length < targetStores) {
-      const idx = storesPool.length;
-      const pt = await _sampleClientFeasiblePoint(cLat, cLon, activeRadKm, 'store', rng, landSeeds, worksPool, storesPool, null, storesPool, abortCtrl.signal);
-      if (runSeq !== simRunSeq) return;
-      storesPool.push({ name: `${shortCity} ${storeFallbacks[idx % storeFallbacks.length]}`, lat: pt.lat, lon: pt.lon });
-      landSeeds.push({ lat: pt.lat, lon: pt.lon });
-    }
-    storesPool = storesPool.slice(0, targetStores);
-
-    const workObjs = worksPool.map((w, i) => ({
-      id: `work_${String(i + 1).padStart(2, '0')}`,
-      ...w,
-      kind: 'work',
-      has_charger: rng() < 0.20,
-      visits: 0,
-    }));
-    const storeObjs = storesPool.map((s, i) => ({ id: `store_${String(i + 1).padStart(2, '0')}`, ...s, kind: 'store', visits: 0 }));
-    const sharedWp = (dispMode === 'residential_only' && workObjs.length) ? workObjs[0] : null;
-
-    // Filter real OSM residential neighborhoods/streets so homes never overlap workplaces or stores
-    const validHoods = poiData.hoods.filter(nb => _isClientLandUseCompatible(nb.lat, nb.lon, 'home', workObjs, storeObjs, sharedWp, null));
-    // Deterministic shuffle of valid residential neighborhoods
-    for (let i = validHoods.length - 1; i > 0; i--) {
-      const j = Math.floor(rng() * (i + 1));
-      [validHoods[i], validHoods[j]] = [validHoods[j], validHoods[i]];
-    }
-
-    const homeHubs = [];
-    for (let h = 0; h < nHomeHubs; h++) {
-      let hlat, hlon, hname;
-      if (h < baseHomes.length) {
-        hlat = baseHomes[h].lat; hlon = baseHomes[h].lon; hname = `Home (${baseHomes[h].name})`;
-      } else if (validHoods.length && h - baseHomes.length < validHoods.length) {
-        const nb = validHoods[h - baseHomes.length];
-        // Verified residential street/neighborhood node sits on dry residential land; keep tight offset
-        hlat = nb.lat; hlon = nb.lon;
-        for (let k = 0; k < 3; k++) {
-          const [cla, clo] = _offsetLatLon(nb.lat, nb.lon, 0.08 + rng() * 0.22, rng() * 2 * Math.PI);
-          if (_isClientLandUseCompatible(cla, clo, 'home', workObjs, storeObjs, sharedWp, homeHubs)) {
-            hlat = cla; hlon = clo; break;
-          }
-        }
-        hname = `Home (${nb.name})`;
-      } else {
-        const pt = await _sampleClientFeasiblePoint(cLat, cLon, activeRadKm, 'home', rng, landSeeds, workObjs, storeObjs, sharedWp, homeHubs, abortCtrl.signal);
-        if (runSeq !== simRunSeq) return;
-        hlat = pt.lat; hlon = pt.lon;
-        hname = (pt.roadName && /[a-zA-Z]/.test(pt.roadName))
-          ? `Home (${pt.roadName})`
-          : `Home (${shortCity} ${dirLabels[h % dirLabels.length]} #${h + 1})`;
-      }
-      homeHubs.push({ id: `home_${String(h + 1).padStart(2, '0')}`, name: hname, lat: hlat, lon: hlon });
-    }
-
-    // Assign each driver a home, workplace, routine, tier, plug-in cadence, and load factor
-    const driverSpecs = [];
-    const homePoisOut = [];
-    const pairMap = new Map();
-    for (let i = 0; i < nDrivers; i++) {
-      const drvId = `driver_${String(i + 1).padStart(3, '0')}`;
-      const arch = _sampleWeighted(archMix, rng);
-      const plug = (vType === 'bev' || vType === 'phev') ? _sampleWeighted(plugMix, rng) : 'never';
-      const hub = homeHubs[i % homeHubs.length];
-      let dLat = hub.lat, dLon = hub.lon;
-      if (i >= homeHubs.length) {
-        // Keep extra drivers tight around verified residential hub so pins stay on dry land and out of office zones
-        for (let k = 0; k < 4; k++) {
-          const [cla, clo] = _offsetLatLon(hub.lat, hub.lon, 0.08 + rng() * 0.25, rng() * 2 * Math.PI);
-          if (_isClientLandUseCompatible(cla, clo, 'home', workObjs, storeObjs, sharedWp, null)) {
-            dLat = cla; dLon = clo; break;
-          }
-        }
-      }
-      homePoisOut.push({ id: `drv_home_${String(i + 1).padStart(3, '0')}`, name: hub.name, lat: dLat, lon: dLon, kind: 'home', driver_id: drvId });
-
-      const wSorted = workObjs.slice().sort((a, b) => _haversineKm(hub.lat, hub.lon, a.lat, a.lon) - _haversineKm(hub.lat, hub.lon, b.lat, b.lon));
-      let chosenW;
-      if (dispMode === 'residential_only' || wSorted.length === 1) {
-        chosenW = wSorted[0];
-      } else if (arch === 'long_commuter') {
-        const half = wSorted.slice(Math.floor(wSorted.length / 2));
-        chosenW = half[Math.floor(rng() * half.length)];
-      } else {
-        const nonTriv = wSorted.filter(w => _haversineKm(hub.lat, hub.lon, w.lat, w.lon) >= 2.2);
-        const pool = nonTriv.length ? nonTriv : wSorted;
-        chosenW = pool[Math.floor(rng() * pool.length)];
-      }
-      const routeKey = `${hub.id}|${chosenW.id}`;
-      if (!pairMap.has(routeKey)) pairMap.set(routeKey, { home: hub, work: chosenW, count: 0 });
-      pairMap.get(routeKey).count += 1;
-
-      const uT = rng();
-      const tier = uT < 0.25 ? 'calm' : (uT < 0.80 ? 'moderate' : 'aggressive');
-      const z = tier === 'calm' ? (-1.2 + _randn(rng) * 0.35) : (tier === 'aggressive' ? (1.2 + _randn(rng) * 0.35) : (_randn(rng) * 0.45));
-      const towing = rng() < towShare;
-      const loadF = towing ? Number((1.5 + rng() * 0.5).toFixed(2)) : 1.0;
-
-      driverSpecs.push({ drvId, arch, plug, home: hub, work: chosenW, routeKey, tier, z: Number(z.toFixed(2)), loadF, seed: seed + (i + 1) * 37 });
-    }
-
-    // Route unique Home->Work pairs via public OSRM (up to 40 real calls, concurrency 5)
-    const pairs = Array.from(pairMap.entries()).sort((a, b) => b[1].count - a[1].count);
-    const routes = {};
-    const maxOsrm = Math.min(pairs.length, 40);
-    let donePairs = 0, osrmOkCount = 0;
-    const queue = pairs.slice(0, maxOsrm);
-    const workers = Array.from({ length: Math.min(5, Math.max(1, queue.length)) }, async () => {
-      while (queue.length && runSeq === simRunSeq) {
-        const [rKey, info] = queue.shift();
-        const rt = await _osrmClientRoute(info.home.lat, info.home.lon, info.work.lat, info.work.lon, abortCtrl.signal);
-        routes[rKey] = rt || _fallbackCurvedRoute(info.home.lat, info.home.lon, info.work.lat, info.work.lon, donePairs + seed);
-        if (rt && rt.coords.length >= 2) {
-          osrmOkCount += 1;
-          info.home.lat = rt.coords[0][0];
-          info.home.lon = rt.coords[0][1];
-          info.work.lat = rt.coords[rt.coords.length - 1][0];
-          info.work.lon = rt.coords[rt.coords.length - 1][1];
-        }
-        donePairs += 1;
-        const pct = 18 + (donePairs / Math.max(1, maxOsrm)) * 64;
-        setSimProgressUI(true, pct, `Routing road corridors (${donePairs}/${maxOsrm})…`, (performance.now() - startedAt) / 1000);
-      }
-    });
-    await Promise.all(workers);
-    if (runSeq !== simRunSeq) return;
-    // Sync driver home pin coordinates with road-snapped hub coordinates so coastal/lakefront pins stay on land
-    for (let i = 0; i < driverSpecs.length; i++) {
-      const hub = driverSpecs[i].home;
-      if (i < homeHubs.length) {
-        homePoisOut[i].lat = hub.lat;
-        homePoisOut[i].lon = hub.lon;
-      } else {
-        const [dLat, dLon] = _offsetLatLon(hub.lat, hub.lon, 0.08 + rng() * 0.22, rng() * 2 * Math.PI);
-        homePoisOut[i].lat = dLat;
-        homePoisOut[i].lon = dLon;
-      }
-    }
-    for (let k = maxOsrm; k < pairs.length; k++) {
-      const [rKey, info] = pairs[k];
-      routes[rKey] = _fallbackCurvedRoute(info.home.lat, info.home.lon, info.work.lat, info.work.lon, k + seed);
-    }
-
-    setSimProgressUI(true, 88, 'Computing fleet schedules & analytics…', (performance.now() - startedAt) / 1000);
-
-    // Aggregate fleet metrics, histograms, diurnal profile, and corridors
-    const segCfg = (appConfig && appConfig.vehicle_segments && appConfig.vehicle_segments[vSeg]) || { default_bev_range_mi: 290, default_phev_ev_range_mi: 40, default_fuel_range_mi: 430 };
-    const customEv = $('evRangeInput').value.trim() ? parseFloat($('evRangeInput').value) : null;
-    const initEvR = vType === 'bev' ? (customEv || segCfg.default_bev_range_mi || 290) : (vType === 'phev' ? (customEv || segCfg.default_phev_ev_range_mi || 40) : 0);
-    const initFlR = vType === 'bev' ? 0 : (segCfg.default_fuel_range_mi || 430);
-    const condSpd = (COND_PARAMS[cond] || COND_PARAMS.dry).spd;
-
-    const speedEdgesMph = [0, 1, 5, 10, 15, 20, 25, 30, 35, 40, 45, 50, 55, 60, 65, 70, 75, 80, 85, 90, 120];
-    const speedLabelsMph = ['Idle', '1-5', '5-10', '10-15', '15-20', '20-25', '25-30', '30-35', '35-40', '40-45', '45-50', '50-55', '55-60', '60-65', '65-70', '70-75', '75-80', '80-85', '85-90', '90+'];
-    const spCalm = new Array(20).fill(0), spMod = new Array(20).fill(0), spAgg = new Array(20).fill(0);
-    const spdSamplesKph = [];
-
-    const accEdges = [];
-    for (let i = 0; i <= 20; i++) accEdges.push(Number((-4.0 + i * 0.4).toFixed(2)));
-    const accBins = new Array(20).fill(0);
-
-    const diurnalHrs = Array.from({ length: 48 }, (_, i) => i * 0.5);
-    const diDriveCnt = new Array(48).fill(0);
-    const diPlugCnt = new Array(48).fill(0);
-    const diChgKw = new Array(48).fill(0);
-    const diSpdLists = Array.from({ length: 48 }, () => []);
-
-    const ddEdgesMi = [0, 0.1, 10, 20, 35, 50, 75, 100, 150, 200, 1000];
-    const ddLabelsMi = ['0', '0-10', '10-20', '20-35', '35-50', '50-75', '75-100', '100-150', '150-200', '200+'];
-    const ddCounts = new Array(10).fill(0);
-    const allDailyKm = [];
-    const archDayKm = {};
-
-    const tierCounts = { calm: 0, moderate: 0, aggressive: 0 };
-    const driversOut = [];
-    const driverMeta = {};
-    let totalKm = 0, totalTrips = 0, totalChg = 0, totalFuel = 0;
-    const archTripsPerDay = { standard_commuter: 2.2, long_commuter: 2.3, remote_errand: 1.5, weekend_tripper: 2.4, shift_high_mileage: 3.1, habit_shift: 2.1 };
-
-    for (const ds of driverSpecs) {
-      tierCounts[ds.tier] += 1;
-      const rt = routes[ds.routeKey];
-      const baseKm = rt.distKm;
-      const tierF = ds.tier === 'aggressive' ? 1.10 : (ds.tier === 'calm' ? 0.90 : 1.0);
-      const meanKph = Math.max(22, Math.min(92, (baseKm > 14 ? 54 : 41) * tierF * condSpd * (0.94 + rng() * 0.12)));
-      const maxKph = Math.min(138, meanKph * (1.42 + rng() * 0.25) * (ds.tier === 'aggressive' ? 1.08 : 1.0));
-      let dTotalKm = 0, dTrips = 0, dChg = 0, dFuel = 0;
-      const wObj = workObjs.find(w => w.id === ds.work.id);
-
-      for (let day = 0; day < days; day++) {
-        const isIdleDay = (ds.arch === 'remote_errand' && rng() < 0.35) || (day % 7 >= 5 && ds.arch === 'standard_commuter' && rng() < 0.45);
-        let dayKm = 0;
-        if (!isIdleDay) {
-          const tripMult = archTripsPerDay[ds.arch] || 2.1;
-          const nT = Math.max(2, Math.round(tripMult + (rng() - 0.5) * 1.1));
-          const extraErrandKm = (nT > 2) ? (4.5 + rng() * 9.0) * (nT - 2) : 0;
-          const wkndBoost = (ds.arch === 'weekend_tripper' && day % 7 >= 5) ? (55 + rng() * 45) : 0;
-          dayKm = Math.max(3, baseKm * 2.0 + extraErrandKm + wkndBoost);
-          dTrips += nT;
-          if (wObj) wObj.visits += 1;
-          if (storeObjs.length && nT > 2) storeObjs[Math.floor(rng() * storeObjs.length)].visits += 1;
-
-          // Morning & evening commute diurnal bins
-          const amBin = Math.max(10, Math.min(22, Math.round((ds.arch === 'shift_high_mileage' ? 6.0 : 7.5 + _randn(rng) * 0.8) * 2)));
-          const pmBin = Math.max(30, Math.min(42, Math.round((ds.arch === 'shift_high_mileage' ? 15.0 : 17.2 + _randn(rng) * 0.9) * 2)));
-          for (const b of [amBin, amBin + 1, pmBin, pmBin + 1]) {
-            if (b >= 0 && b < 48) {
-              diDriveCnt[b] += 1;
-              diSpdLists[b].push(meanKph * (0.82 + rng() * 0.36));
-            }
-          }
-          // Populate speed & accel histogram samples
-          const spTarget = ds.tier === 'calm' ? spCalm : (ds.tier === 'aggressive' ? spAgg : spMod);
-          spTarget[0] += 1.6;
-          for (let s = 0; s < 16; s++) {
-            const vKph = Math.max(2, Math.min(138, meanKph * (0.45 + rng() * 1.15)));
-            spdSamplesKph.push(vKph);
-            const vMph = vKph * KPH_TO_MPH;
-            let bi = 19;
-            for (let k = 0; k < 20; k++) { if (vMph < speedEdgesMph[k + 1]) { bi = k; break; } }
-            spTarget[bi] += 1;
-            const aVal = _randn(rng) * (ds.tier === 'aggressive' ? 0.92 : (ds.tier === 'calm' ? 0.50 : 0.68));
-            const ai = Math.max(0, Math.min(19, Math.floor((aVal + 4.0) / 0.4)));
-            accBins[ai] += 1;
-          }
-        }
-        dTotalKm += dayKm;
-        allDailyKm.push(dayKm);
-        if (!archDayKm[ds.arch]) archDayKm[ds.arch] = [];
-        archDayKm[ds.arch].push(dayKm);
-        const dayMi = dayKm * KM_TO_MI;
-        let dbi = 9;
-        for (let k = 0; k < 10; k++) { if (dayMi < ddEdgesMi[k + 1]) { dbi = k; break; } }
-        ddCounts[dbi] += 1;
-
-        // Charging / refueling events:
-        // - BEV: overnight home charging, rare workplace charging (only if workplace has chargers), or DC fast safety
-        // - PHEV: overnight home charging + rare workplace charging (only if workplace has chargers); NEVER mid-trip DC charging, refuels gasoline when fuel runs low
-        // - HEV / ICE: never plugs in; refuels gasoline when fuel runs low
-        const isPlugIn = vType === 'bev' || vType === 'phev';
-        const hasWorkChg = Boolean(wObj && wObj.has_charger);
-        if (isPlugIn && ds.plug !== 'never') {
-          const homePlugToday = ds.plug === 'every_day' || (ds.plug === 'every_other_day' && day % 2 === 0) || (ds.plug === 'every_3_days' && day % 3 === 0);
-          const workPlugToday = hasWorkChg && !isIdleDay && (ds.plug === 'workplace' || vType === 'phev');
-          if (homePlugToday) {
-            dChg += 1;
-            const kw = 7.2;
-            const chgBins = [38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 0, 1, 2, 3, 4, 5, 6, 7];
-            const activeChgBins = Math.max(2, Math.min(chgBins.length, Math.ceil((Math.min(dayKm, initEvR * MI_TO_KM) * 0.22) / 3.6)));
-            chgBins.forEach((b, bi) => {
-              diPlugCnt[b] += 1;
-              if (bi < activeChgBins) diChgKw[b] += kw;
-            });
-          }
-          if (workPlugToday) {
-            dChg += 1;
-            const kw = 7.2;
-            const chgBins = [18, 19, 20, 21, 22, 23, 24, 25];
-            const activeChgBins = Math.max(2, Math.min(chgBins.length, Math.ceil((Math.min(dayKm * 0.5, initEvR * MI_TO_KM) * 0.22) / 3.6)));
-            chgBins.forEach((b, bi) => {
-              diPlugCnt[b] += 1;
-              if (bi < activeChgBins) diChgKw[b] += kw;
-            });
-          }
-        }
-        if (vType !== 'bev' && dayKm > 0) {
-          const fuelDayKm = vType === 'phev' ? Math.max(0, dayKm - (initEvR * MI_TO_KM * (hasWorkChg ? 1.6 : 1.0))) : dayKm;
-          if (fuelDayKm > 0 && ((dTotalKm % 360) < fuelDayKm)) dFuel += 1;
-        }
-      }
-
-      totalKm += dTotalKm;
-      totalTrips += dTrips;
-      totalChg += dChg;
-      totalFuel += dFuel;
-      driversOut.push({
-        driver_id: ds.drvId,
-        archetype: ds.arch,
-        persona: ds.arch,
-        driving_tier: ds.tier,
-        aggressiveness_z: ds.z,
-        plug_in_cadence: ds.plug,
-        grade_load_factor: ds.loadF,
-        home_name: ds.home.name,
-        work_name: ds.work.name,
-        trips: dTrips,
-        distance_km: Number(dTotalKm.toFixed(1)),
-        mean_speed_kph: Number(meanKph.toFixed(1)),
-        max_speed_kph: Number(maxKph.toFixed(1)),
-        charge_stops: dChg,
-        refuel_stops: dFuel,
-      });
-      driverMeta[ds.drvId] = { home: ds.home, work: ds.work, routeKey: ds.routeKey, seed: ds.seed };
-    }
-
-    const totSp = Math.max(1, spCalm.reduce((a, b) => a + b, 0) + spMod.reduce((a, b) => a + b, 0) + spAgg.reduce((a, b) => a + b, 0));
-    const calmPct = spCalm.map(v => Number(((v / totSp) * 100).toFixed(2)));
-    const modPct = spMod.map(v => Number(((v / totSp) * 100).toFixed(2)));
-    const aggPct = spAgg.map(v => Number(((v / totSp) * 100).toFixed(2)));
-    const allPct = calmPct.map((v, i) => Number((v + modPct[i] + aggPct[i]).toFixed(2)));
-    spdSamplesKph.sort((a, b) => a - b);
-
-    const totAcc = Math.max(1, accBins.reduce((a, b) => a + b, 0));
-    const accPct = accBins.map(v => Number(((v / totAcc) * 100).toFixed(2)));
-
-    const denomDD = Math.max(1, nDrivers * days);
-    const pctDriving = diDriveCnt.map(c => Number(Math.min(100, (c / denomDD) * 100).toFixed(1)));
-    const pctPlugged = diPlugCnt.map(c => Number(Math.min(100, (c / denomDD) * 100).toFixed(1)));
-    const chgKwAvg = diChgKw.map(kw => Number((kw / Math.max(1, days)).toFixed(1)));
-    const chgKwVeh = chgKwAvg.map(kw => Number((kw / nDrivers).toFixed(2)));
-    const spdMeanDi = [], spdP10Di = [], spdP90Di = [];
-    for (let b = 0; b < 48; b++) {
-      const arr = diSpdLists[b].slice().sort((x, y) => x - y);
-      if (!arr.length) { spdMeanDi.push(0); spdP10Di.push(0); spdP90Di.push(0); }
-      else {
-        spdMeanDi.push(Number((arr.reduce((s, v) => s + v, 0) / arr.length).toFixed(1)));
-        spdP10Di.push(Number(_percentileArr(arr, 10).toFixed(1)));
-        spdP90Di.push(Number(_percentileArr(arr, 90).toFixed(1)));
-      }
-    }
-
-    allDailyKm.sort((a, b) => a - b);
-    const ddPct = ddCounts.map(c => Number(((c / denomDD) * 100).toFixed(1)));
-    const byArchMean = {};
-    for (const [k, arr] of Object.entries(archDayKm)) {
-      byArchMean[k] = Number((arr.reduce((s, v) => s + v, 0) / Math.max(1, arr.length)).toFixed(1));
-    }
-
-    // Build volume-weighted corridors (cobalt ramp, no traffic colors)
-    const maxCnt = Math.max(1, ...pairs.map(([, info]) => info.count));
-    const corridors = pairs.map(([rKey, info]) => {
-      const rt = routes[rKey];
-      const flat = [];
-      for (const [la, lo] of rt.coords) { flat.push(la, lo); }
-      const weight = maxCnt > 1 ? Math.log1p(info.count) / Math.log1p(maxCnt) : 0.65;
-      return [flat, info.count * days * 2, Number(weight.toFixed(3))];
-    });
-
-    const fleetPayload = {
-      mode: 'fleet',
-      cli_command: buildCliCommand(),
-      fleet: {
-        region: regionKey,
-        region_display: cityLabel,
-        n_drivers: nDrivers,
-        days,
-        weather,
-        weather_condition: cond,
-        tier_counts: tierCounts,
-        summary: {
-          total_trips: totalTrips,
-          total_distance_km: Number(totalKm.toFixed(1)),
-          total_charge_stops: totalChg,
-          total_refuel_stops: totalFuel,
-        },
-        drivers: driversOut,
-      },
-      fleet_map: {
-        city_name: cityLabel,
-        center_lat: cLat,
-        center_lon: cLon,
-        radius_km: fMode === 'city' ? activeRadKm : 0,
-        dispersion: disp,
-        dispersion_mode: dispMode,
-        n_home_hubs: homeHubs.length,
-        n_work_hubs: workObjs.length,
-        shared_workplace: dispMode === 'residential_only' && workObjs.length ? workObjs[0].name : null,
-        homes: homePoisOut,
-        workplaces: workObjs,
-        stores: storeObjs,
-        excursions: [],
-        corridors,
-      },
-      analytics: {
-        speed_hist: {
-          edges_mph: speedEdgesMph,
-          labels_mph: speedLabelsMph,
-          all_pct: allPct,
-          calm_pct: calmPct,
-          moderate_pct: modPct,
-          aggressive_pct: aggPct,
-          p50_kph: Number(_percentileArr(spdSamplesKph, 50).toFixed(1)),
-          p85_kph: Number(_percentileArr(spdSamplesKph, 85).toFixed(1)),
-          p95_kph: Number(_percentileArr(spdSamplesKph, 95).toFixed(1)),
-          idle_pct: Number((allPct[0] || 0).toFixed(1)),
-        },
-        accel_hist: {
-          edges_mps2: accEdges,
-          pct: accPct,
-          p05_mps2: -1.18,
-          rms_mps2: 0.66,
-          p95_mps2: 1.15,
-        },
-        diurnal: {
-          hours: diurnalHrs,
-          pct_driving: pctDriving,
-          speed_mean_kph: spdMeanDi,
-          speed_p10_kph: spdP10Di,
-          speed_p90_kph: spdP90Di,
-          pct_plugged_in: pctPlugged,
-          charging_kw_total: chgKwAvg,
-          charging_kw_per_veh: chgKwVeh,
-          peak_charging_kw: Number(Math.max(0, ...chgKwAvg).toFixed(1)),
-        },
-        daily_distance: {
-          edges_mi: ddEdgesMi,
-          labels_mi: ddLabelsMi,
-          counts: ddCounts,
-          pct: ddPct,
-          mean_km: Number((allDailyKm.reduce((s, v) => s + v, 0) / Math.max(1, allDailyKm.length)).toFixed(1)),
-          p50_km: Number(_percentileArr(allDailyKm, 50).toFixed(1)),
-          p90_km: Number(_percentileArr(allDailyKm, 90).toFixed(1)),
-          p95_km: Number(_percentileArr(allDailyKm, 95).toFixed(1)),
-          by_archetype_mean_km: byArchMean,
-        },
-      },
-      driver_payloads: {},
-      _clientSpec: {
-        days, vSeg, vtype: vType, initEvR, initFlR, cond, baseElevM,
-        baseTempC: WEATHER_BASE_TEMP[weather] !== null && WEATHER_BASE_TEMP[weather] !== undefined
-          ? WEATHER_BASE_TEMP[weather]
-          : (cond === 'snow' || cond === 'ice' ? -5 : (new Date($('fleetStartDate').value || '2026-01-19').getMonth() < 3 || new Date($('fleetStartDate').value || '2026-01-19').getMonth() === 11 ? -3 : 18)),
-        therm: getVehicleThermalSettings(),
-        routes, driverMeta,
-      },
-    };
-    // Pre-build driver_001 so plots populate immediately
-    if (driversOut.length) {
-      fleetPayload.driver_payloads[driversOut[0].driver_id] = buildClientDriverPayload(fleetPayload, driversOut[0].driver_id);
-    }
-
-    const elapsed = ((performance.now() - startedAt) / 1000).toFixed(1);
-    setSimProgressUI(true, 100, 'Complete', Number(elapsed));
-    selectedFleetDriverId = null;
-    renderFleet(fleetPayload);
-    if (nDrivers <= 15) showFullFleetMapView();
-    const rtNote = osrmOkCount > 0 ? `OSRM road routing (${osrmOkCount} corridors)` : 'browser geometry fallback';
-    setStatus(`Browser fleet simulation complete in ${elapsed}s via ${rtNote}. Run \`drivecycle-gen ui\` locally for full OSMnx + DEM physics.`);
-    finishSimJobUI(900);
-  } catch (err) {
-    if (err && err.name === 'AbortError') return;
-    if (runSeq !== simRunSeq) return;
-    finishSimJobUI(0);
-    setStatus('Error: ' + (err ? err.message : String(err)));
-  }
+function showLocalRunCommand() {
+  const cmd = buildCliCommand();
+  $('cliCode').textContent = cmd;
+  $('localRunCmd').textContent = cmd;
+  $('localRunBox').classList.remove('hidden');
+  setStatus('Nothing was simulated: the results on this page are precomputed. Run the command above on your machine, or start `drivecycle-gen ui` for this interface with the simulator attached.');
 }
 
 async function runSimulation() {
   const btn = $('runBtn');
   if (!isLive) {
-    if (activeMode === 'fleet') {
-      await runClientFleetDemo();
-      return;
-    }
-    if (pinsDirty) {
-      setStatus('Custom pin routing requires `drivecycle-gen ui` locally. Updating preset instead.');
-    }
-    resynthesizeClientDemo();
+    showLocalRunCommand();
     return;
   }
 
@@ -4867,8 +3545,6 @@ async function runSimulation() {
     } else {
       ensureProfileRangeFields(data);
       pinsDirty = false;
-      basePayload = structuredClone(data);
-      clientBaseInputs = null;
       currentPayload = data;
       ptIdx = 0;
       hoverIdx = null;
@@ -4986,13 +3662,6 @@ function showFullFleetMapView() {
 async function selectFleetDriver(driverId, fitMap = true) {
   if (!currentFleet) return;
   let dp = currentFleet.driver_payloads && currentFleet.driver_payloads[driverId];
-  if (!dp && currentFleet._clientSpec) {
-    dp = buildClientDriverPayload(currentFleet, driverId);
-    if (dp) {
-      if (!currentFleet.driver_payloads) currentFleet.driver_payloads = {};
-      currentFleet.driver_payloads[driverId] = dp;
-    }
-  }
   if (!dp && currentFleet.fleet_id && isLive) {
     setStatus(`Loading ${driverId} multi-day cycle…`);
     try {
@@ -5012,8 +3681,6 @@ async function selectFleetDriver(driverId, fitMap = true) {
   });
   ensureProfileRangeFields(dp);
   currentPayload = dp;
-  basePayload = structuredClone(dp);
-  clientBaseInputs = null;
   ptIdx = 0;
   hoverIdx = null;
   xAxisMode = 'time';
@@ -5521,8 +4188,6 @@ function renderFleet(data) {
       if (dp0) {
         ensureProfileRangeFields(dp0);
         currentPayload = dp0;
-        basePayload = structuredClone(dp0);
-        clientBaseInputs = null;
         ptIdx = 0; hoverIdx = null;
         xAxisMode = 'time';
         $('xTimeBtn').classList.add('active'); $('xDistBtn').classList.remove('active');
@@ -5714,7 +4379,9 @@ function renderCompareStrip() {
   const base = pinnedBaseline.payload;
   if (pinnedBaseline.sourceRef === currentPayload) {
     strip.innerHTML = `<span class="cmp-tag"><i class="cmp-dash"></i>Base: ${escHtml(pinnedBaseline.label)}</span>` +
-      `<span class="cmp-chip">Change any parameter or preset and click <strong>Run Simulation</strong> to overlay and compare.</span>`;
+      (isLive
+        ? `<span class="cmp-chip">Change any parameter or preset and click <strong>Run Simulation</strong> to overlay and compare.</span>`
+        : `<span class="cmp-chip">Load another preset to overlay and compare.</span>`);
     return;
   }
   const sA = currentPayload.summary || {};
@@ -6752,8 +5419,8 @@ async function exportFleetBundle() {
       downloadBlob(blob, `${baseName}_${apiFormats.replace(/,/g, '_')}.zip`, 'application/zip');
       setStatus(`Exported ${baseName} ZIP (${mb} MB, ${fl.n_drivers} drivers, ${apiFormats.toUpperCase()}).`);
     } else {
-      // Static / browser-side ZIP assembly (works on GitHub Pages with zero backend)
-      setStatus(`Packaging browser-side CSV bundle for ${fl.n_drivers} drivers…`);
+      // Static page: package the precomputed driver cycles in the browser (no backend to ask)
+      setStatus(`Packaging CSV bundle for ${fl.n_drivers} drivers…`);
       const entries = [
         { name: 'fleet_manifest.json', data: JSON.stringify(fl, null, 2) },
         { name: 'drivers_summary.csv', data: buildFleetDriversSummaryCsv(currentFleet) },
@@ -6761,7 +5428,6 @@ async function exportFleetBundle() {
       let nCycles = 0;
       for (const drv of (fl.drivers || [])) {
         let dp = currentFleet.driver_payloads && currentFleet.driver_payloads[drv.driver_id];
-        if (!dp && currentFleet._clientSpec) dp = buildClientDriverPayload(currentFleet, drv.driver_id);
         if (dp && dp.prof) {
           ensureProfileRangeFields(dp);
           entries.push({ name: `drivers/${drv.driver_id}/full_cycle.csv`, data: buildSingleCycleCsv(dp) });
@@ -7143,6 +5809,7 @@ function copyCliWithFeedback(btn, defaultLabel) {
   setTimeout(() => { btn.textContent = defaultLabel; }, 1200);
 }
 if ($('copyCliBtn')) $('copyCliBtn').addEventListener('click', () => copyCliWithFeedback($('copyCliBtn'), 'Copy'));
+if ($('copyLocalRunBtn')) $('copyLocalRunBtn').addEventListener('click', () => copyCliWithFeedback($('copyLocalRunBtn'), 'Copy'));
 if ($('copyCliQuickBtn')) $('copyCliQuickBtn').addEventListener('click', () => copyCliWithFeedback($('copyCliQuickBtn'), 'CLI'));
 $('themeBtn').addEventListener('click', () => {
   const dark = document.documentElement.classList.toggle('dark');
@@ -7210,8 +5877,16 @@ async function boot() {
     badge.title = 'Hybrid Routing: cached OSMnx graphs locally and OSRM + DEM globally.';
     badge.classList.add('live');
   } else {
-    badge.textContent = 'GitHub Pages Demo';
-    badge.title = 'Static Demo: explore presets, browser-side city fleets via OSRM, and export CSV/JSON. Run drivecycle-gen ui locally for full OSMnx + DEM physics.';
+    const built = demoBundle && demoBundle.generated_at ? String(demoBundle.generated_at).slice(0, 10) : null;
+    const src = demoBundle && demoBundle.backend_fingerprint ? String(demoBundle.backend_fingerprint).slice(0, 12) : null;
+    badge.textContent = 'Precomputed Results Viewer';
+    badge.title = 'This page has no simulator. Every result shown was produced ahead of time by the Python simulator'
+      + (built ? ` (built ${built}${src ? `, source ${src}` : ''})` : '') + '. Run drivecycle-gen ui locally to simulate your own trips and fleets.';
+    $('runBtn').textContent = runButtonLabel();
+    $('runBtn').title = 'This page cannot simulate. Shows the command that runs these settings on your machine.';
+    $('viewerNote').textContent = 'Viewer only: results are precomputed by the Python simulator'
+      + (built ? `, built ${built}` : '') + '. Settings here do not change them; they build the command to run locally.';
+    $('viewerNote').classList.remove('hidden');
   }
 
   if (appConfig) populateRegions();

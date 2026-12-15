@@ -2,7 +2,7 @@
 
 Map-based synthetic drive cycle, road-trip, and multi-day fleet generator (MIT license).
 
-**Live Demo:** [DriveCycle Studio (GitHub Pages)](https://kmrn90.github.io/drivecycle-gen/)
+**Results Viewer:** [DriveCycle Studio (GitHub Pages)](https://kmrn90.github.io/drivecycle-gen/) shows precomputed results from the simulator; run `drivecycle-gen ui` locally to simulate your own.
 
 Generates physically consistent `vel(t)`, `accel(t)`, `grade(t)`, `elevation(t)`, `ambient_temp(t)`, `plugged_in(t)`, `charger_kw(t)`, `refueling(t)`, `wheel_power_kw(t)`, and remaining range signals from OpenStreetMap road networks, with a CLI and an interactive web UI (**DriveCycle Studio**).
 
@@ -47,7 +47,19 @@ pytest
 
 ## Web UI: Local vs. GitHub Pages
 
-Running `drivecycle-gen ui` locally unlocks arbitrary free-map routing anywhere on Earth (OSMnx/OSRM + DEM) and custom fleet runs. The static GitHub Pages build (`docs/index.html`, deployed via `.github/workflows/pages.yml` when public) includes pre-computed real OSM/DEM presets with in-browser parameter re-synthesis, interactive plots, and CSV/JSON export.
+Running `drivecycle-gen ui` locally attaches the simulator to the page: arbitrary free-map routing anywhere on Earth (OSMnx/OSRM + DEM), custom trips, road trips and fleet runs.
+
+The GitHub Pages build (`docs/index.html`, deployed via `.github/workflows/pages.yml` when public) is a **viewer, not a simulator**. GitHub Pages can only serve files, so the page shows results that the Python simulator produced ahead of time (`docs/demo_data.json`: seven trips and a six-driver fleet), with the interactive map, plots and CSV/JSON export. Changing a setting there does not change a result; the button under the settings gives the `drivecycle-gen` command that runs those settings on your machine.
+
+### Keeping the published results in step with the simulator
+
+`docs/demo_data.json` records a fingerprint of the simulator source it was built from. After any change under `src/drivecycle_gen/` (or to the build script), rebuild it and commit the result:
+
+```bash
+python scripts/build_demo_data.py
+```
+
+The build uses the local `cache/` directory and fetches any route or elevation data it does not have yet from the public OSRM and OpenTopoData services. `python scripts/demo_fingerprint.py --check` reports whether the committed file matches the current source; the test suite runs the same check, and the Pages workflow refuses to publish a file that does not match.
 
 ## License & Attribution
 
