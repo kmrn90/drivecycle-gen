@@ -4003,3 +4003,71 @@ def test_regression_names_are_escaped_in_ui_and_map_viewer(tmp_path: Path) -> No
         "Base: ${pinnedBaseline.label}</span>",
     ):
         assert raw not in ui, raw
+
+
+def test_regression_static_demo_run_is_relative_to_the_preset() -> None:
+    """Static demo: Run with nothing changed returns the preset; a changed setting moves the result once, consistently."""
+    import json
+    import shutil
+    import subprocess
+
+    import pytest
+
+    root = Path(__file__).resolve().parents[1]
+    ui = (root / "docs" / "index.html").read_text()
+    assert "clientBaseInputs = readClientDemoInputs();" in ui  # the preset's own settings are the baseline
+    assert "Math.max(18.0," not in ui  # slow samples are no longer lifted to an 18 kph floor
+
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("Node.js is needed to execute the page's static-demo code")
+    proc = subprocess.run(
+        [node, str(root / "tests" / "static_demo_harness.js"), str(root / "docs")],
+        capture_output=True,
+        text=True,
+        timeout=120,
+    )
+    assert proc.returncode == 0, proc.stderr
+    res = json.loads(proc.stdout)
+
+    # W5: pressing Run on an unchanged preset changes nothing (summary, every trace, map colours, command)
+    assert len(res["unchanged"]) >= 7
+    for preset_id, r in res["unchanged"].items():
+        assert r["identical"], f"{preset_id}: {r['first_difference']}"
+
+    c = res["cases"]
+    base = c["base"]
+    for name in ("traffic_auto", "style_calm", "seed_84", "seed_85", "extreme_cold", "snow_to_summer"):
+        ref = c["snow_base"] if name == "snow_to_summer" else base
+        r = c[name]
+        assert r["time_monotonic"] and r["all_finite"], name
+        # W6: the time axis, the drive time and the mean speed all describe the same trip
+        assert abs((r["time_end_min"] - ref["time_end_min"]) - (r["drive_min"] - ref["drive_min"])) < 0.11, name
+        assert abs(r["mean_speed_kph"] - r["distance_km"] / (r["drive_min"] / 60.0)) < 0.15, name
+        assert r["time_start_s"] == ref["time_start_s"], name
+
+    # The preset was generated in rush hour: lifting it speeds the trip up (it was slowed a second time before)
+    auto = c["traffic_auto"]
+    assert auto["drive_min"] < base["drive_min"] - 2.0 and auto["mean_speed_kph"] > base["mean_speed_kph"] + 2.0
+    assert base["max_speed_kph"] < auto["max_speed_kph"] < 125.0
+    assert auto["n_slow"] > 0.5 * base["n_slow"]  # stop-and-go samples survive
+    assert auto["wheel_power_sum"] > base["wheel_power_sum"] * 1.1  # wheel power follows the speed
+    assert c["traffic_reverted_identical"] is True
+
+    calm = c["style_calm"]
+    assert calm["drive_min"] > base["drive_min"] and calm["wheel_power_sum"] < base["wheel_power_sum"]
+    assert calm["end_range_mi"] >= base["end_range_mi"] and calm["n_slow"] >= base["n_slow"]
+
+    # The seed gives a slightly different run, repeatably, and the preset's own seed gives the preset
+    assert c["seed_84"]["speed_sum"] != base["speed_sum"] and c["seed_84"]["speed_sum"] != c["seed_85"]["speed_sum"]
+    assert abs(c["seed_84"]["drive_min"] / base["drive_min"] - 1.0) < 0.05
+    assert c["seed_reverted_identical"] is True
+
+    # Colder weather changes temperature, power and range, not the speed trace
+    cold = c["extreme_cold"]
+    assert cold["speed_sum"] == base["speed_sum"] and cold["drive_min"] == base["drive_min"]
+    assert cold["amb_temp_mean_c"] == -14.0 and cold["end_range_mi"] < base["end_range_mi"]
+    assert cold["wheel_power_sum"] > base["wheel_power_sum"]
+
+    # denver_winter (-1 C) to denver_summer (24 C) is +25 C on a trace that averages -14.9 C at altitude
+    assert c["snow_to_summer"]["amb_temp_mean_c"] == pytest.approx(c["snow_base"]["amb_temp_mean_c"] + 25.0, abs=0.2)
