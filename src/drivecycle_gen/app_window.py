@@ -1,7 +1,8 @@
 """Ties the local web UI to its browser window (`drivecycle-gen ui --app`).
 
 Every open page holds one WebSocket to the server and sends nothing over it. The browser ends it when the page
-goes away (closed, crashed, or the whole browser quit), and once no page is left the server stops. A WebSocket is used because a timer in a background tab is
+goes away (closed, crashed, or the whole browser quit), and once no page is left the server stops. While the page
+is open the browser itself may send a ping (Firefox does when the network changes), which has to be answered. A WebSocket is used because a timer in a background tab is
 slowed to once a minute, and because other long-lived requests count towards the browser's limit of six
 connections per site, which a handful of open tabs would use up.
 """
@@ -19,6 +20,7 @@ from typing import Callable
 from urllib.request import ProxyHandler, build_opener
 
 _WEBSOCKET_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+_OP_CLOSE, _OP_PING, _OP_PONG = 0x8, 0x9, 0xA
 
 # After the last page has gone: long enough for a reload, which closes the page and opens it again
 CLOSED_GRACE_S = 3.0
@@ -74,6 +76,37 @@ def websocket_accept(key: str) -> str:
     return base64.b64encode(hashlib.sha1((key + _WEBSOCKET_GUID).encode("ascii")).digest()).decode("ascii")
 
 
+def _read_exactly(conn: socket.socket, n: int) -> bytes:
+    data = b""
+    while len(data) < n:
+        chunk = conn.recv(n - len(data))
+        if not chunk:
+            raise ConnectionError("the browser ended the connection")
+        data += chunk
+    return data
+
+
+def _wait_for_close(conn: socket.socket) -> None:
+    """Read WebSocket frames (RFC 6455) and answer pings until a closing frame or the end of the connection."""
+    while True:
+        first, second = _read_exactly(conn, 2)
+        opcode, length = first & 0x0F, second & 0x7F
+        if length == 126:
+            length = int.from_bytes(_read_exactly(conn, 2), "big")
+        elif length == 127:
+            length = int.from_bytes(_read_exactly(conn, 8), "big")
+        mask = _read_exactly(conn, 4) if second & 0x80 else bytes(4)
+        if opcode == _OP_CLOSE or (opcode in (_OP_PING, _OP_PONG) and length > 125):  # the latter is malformed
+            conn.sendall(bytes([0x80 | _OP_CLOSE, 0]))
+            return
+        if opcode == _OP_PING:
+            payload = bytes(b ^ mask[i % 4] for i, b in enumerate(_read_exactly(conn, length)))
+            conn.sendall(bytes([0x80 | _OP_PONG, length]) + payload)
+            continue
+        while length > 0:  # a message: the page has nothing to say, so it is skipped
+            length -= len(_read_exactly(conn, min(length, 65536)))
+
+
 def hold_page_connection(conn: socket.socket, key: str, watch: AppWindowWatch) -> None:
     """Accept a page's WebSocket and block until the page goes away."""
     conn.sendall(
@@ -84,9 +117,9 @@ def hold_page_connection(conn: socket.socket, key: str, watch: AppWindowWatch) -
     )
     watch.page_opened()
     try:
-        conn.recv(1024)  # returns with the closing frame, or with nothing when the browser itself has gone
+        _wait_for_close(conn)
     except OSError:
-        pass
+        pass  # cut off without a closing frame: the page crashed, or the whole browser quit
     finally:
         watch.page_gone()
 
