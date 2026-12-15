@@ -1097,7 +1097,7 @@
                   </select>
                 </div>
                 <div class="field">
-                  <label>EV Range (mi)</label>
+                  <label id="evRangeLbl">EV Range (mi)</label>
                   <input id="evRangeInput" type="number" min="20" max="600" step="10" placeholder="Auto (EPA)" />
                 </div>
                 <div id="cadenceField" class="field route-only">
@@ -1262,7 +1262,7 @@
                     </select>
                   </div>
                   <div class="field">
-                    <label title="Leave blank for automatic range-driven stops. Set a distance only to force fixed-interval corridor stops.">Stop Interval (km)</label>
+                    <label title="Leave blank for automatic range-driven stops. Set a distance only to force fixed-interval corridor stops." id="autoKmLbl">Stop Interval (km)</label>
                     <input id="autoKmInput" type="number" min="0" max="500" step="10" value="" placeholder="Auto (Range)" />
                   </div>
                   <div class="field">
@@ -1610,6 +1610,72 @@ function convSpdKph(kph) { return speedUnit() === 'mph' ? kph * KM_TO_MI : kph; 
 function convElevM(m) { return isImp() ? m * M_TO_FT : m; }
 function convTempC(c) { return isImp() ? (c * 9 / 5 + 32) : c; }
 
+// Draws a chart's header: coloured label parts from the left edge and from the right edge. On a narrow
+// chart (a phone at 390 px) the two sides used to be drawn over each other; here each side gets its share
+// of the width and the canvas condenses the text to fit.
+function drawChartHeader(ctx, x0, x1, y, leftParts, rightParts, gap = 12) {
+  const widths = parts => parts.map(([text]) => ctx.measureText(text).width);
+  const lw = widths(leftParts), rw = widths(rightParts);
+  const sum = a => a.reduce((t, v) => t + v, 0);
+  const need = sum(lw) + sum(rw) + (leftParts.length && rightParts.length ? gap : 0);
+  const avail = Math.max(1, x1 - x0);
+  const k = need > avail ? Math.max(0.05, (avail - gap) / Math.max(1, sum(lw) + sum(rw))) : 1;
+  ctx.textAlign = 'left';
+  let x = x0;
+  leftParts.forEach(([text, color], i) => { ctx.fillStyle = color; ctx.fillText(text, x, y, lw[i] * k); x += lw[i] * k; });
+  x = x1 - sum(rw) * k;
+  rightParts.forEach(([text, color], i) => { ctx.fillStyle = color; ctx.fillText(text, x, y, rw[i] * k); x += rw[i] * k; });
+  return k;
+}
+
+// A grade with its sign: "+4.2%", "-0.1%", "0.0%". (A descent-only route used to print "+-0.1%".)
+function fmtSignedPct(v, dec = 1) {
+  const txt = Number(v).toFixed(dec);
+  if (Number(txt) === 0) return `${(0).toFixed(dec)}%`;
+  return `${Number(txt) > 0 ? '+' : ''}${txt}%`;
+}
+
+// ---------- Distance inputs that follow the Units setting ----------
+// The simulator takes the EV range in miles and the stop interval in km, whatever the page shows. Each
+// input remembers the exact value it was given, so switching units back and forth does not drift.
+function distInputGet(id, toCanon) {
+  const el = $(id);
+  const raw = String(el.value || '').trim();
+  if (!raw) return null;
+  if (el.dataset && el.dataset.shown === raw && el.dataset.canon) return Number(el.dataset.canon);
+  const v = parseFloat(raw);
+  return Number.isFinite(v) && v > 0 ? toCanon(v) : null;
+}
+function distInputSet(id, canon, fromCanon) {
+  const el = $(id);
+  const ok = canon !== null && canon !== undefined && Number.isFinite(Number(canon)) && Number(canon) > 0;
+  el.value = ok ? String(Math.round(fromCanon(Number(canon)))) : '';
+  if (el.dataset) { el.dataset.shown = el.value; el.dataset.canon = ok ? String(Number(canon)) : ''; }
+}
+function evRangeMiFromUi() { return distInputGet('evRangeInput', v => (isImp() ? v : v * KM_TO_MI)); }
+function setEvRangeUi(mi) { distInputSet('evRangeInput', mi, v => (isImp() ? v : v * MI_TO_KM)); }
+function autoStopsKmFromUi() { return distInputGet('autoKmInput', v => (isImp() ? v * MI_TO_KM : v)) || 0; }
+function setAutoStopsUi(km) { distInputSet('autoKmInput', km, v => (isImp() ? v * KM_TO_MI : v)); }
+function syncDistanceInputUnits() {
+  const imp = isImp();
+  if ($('evRangeLbl')) $('evRangeLbl').textContent = `EV Range (${distUnit()})`;
+  if ($('autoKmLbl')) $('autoKmLbl').textContent = `Stop Interval (${distUnit()})`;
+  $('evRangeInput').min = imp ? '20' : '30';
+  $('evRangeInput').max = imp ? '600' : '970';
+  $('autoKmInput').max = imp ? '310' : '500';
+}
+function setUnitSystem(sys) {
+  const evMi = evRangeMiFromUi(), stopKm = autoStopsKmFromUi();  // read in the units they were typed in
+  unitSystem = sys;
+  setEvRangeUi(evMi);
+  setAutoStopsUi(stopKm);
+  syncDistanceInputUnits();
+  refreshCliCommand();
+  rerenderActiveForUnits();
+}
+// Rounded for a command line: 280, 173.9
+function cliNum(v) { return String(Math.round(Number(v) * 10) / 10); }
+
 function fmtDist(km, dec = 1) { return `${convDistKm(km).toFixed(dec)} ${distUnit()}`; }
 function fmtRange(mi, dec = 0) { return `${convRangeMi(mi).toFixed(dec)} ${distUnit()}`; }
 function fmtSpd(kph, dec = 1) { return `${convSpdKph(kph).toFixed(dec)} ${speedUnit()}`; }
@@ -1810,9 +1876,9 @@ function updateConfigSummaryCards() {
     if (activeMode === 'road-trip') {
       $('cfgAdvTitle').textContent = 'Stops & Advanced';
       const sm = $('stopModeSel') ? $('stopModeSel').options[$('stopModeSel').selectedIndex]?.textContent : 'Charge + Refuel';
-      const akm = parseFloat(($('autoKmInput') && $('autoKmInput').value) || '0');
+      const akm = $('autoKmInput') ? autoStopsKmFromUi() : 0;
       const dw = parseFloat(($('dwellInput') && $('dwellInput').value) || '20');
-      $('cfgAdvVal').textContent = `${sm} · ${akm > 0 ? 'Every ' + akm + ' km' : 'Auto (Range)'} · ${dw}m`;
+      $('cfgAdvVal').textContent = `${sm} · ${akm > 0 ? 'Every ' + fmtDist(akm, 0) : 'Auto (Range)'} · ${dw}m`;
     } else if (activeMode === 'fleet') {
       $('cfgAdvTitle').textContent = 'Advanced & CLI';
       const seed = ($('fleetSeedInput') && $('fleetSeedInput').value) || '83';
@@ -2422,6 +2488,23 @@ function initMapGl() {
   }
 }
 
+// Hover handlers belong to the map, not to the style: they survive a style reload. Registered again
+// with every reload (each theme switch), one hover ran the handler 7 times after 6 switches.
+const mapHoverBound = new Set();
+function bindLayerHoverOnce(layerId, showPopup) {
+  if (mapHoverBound.has(layerId)) return;
+  mapHoverBound.add(layerId);
+  mapGl.on('mouseenter', layerId, (e) => {
+    if (pickingTarget === null) mapGl.getCanvas().style.cursor = 'pointer';
+    if (!e.features || !e.features.length) return;
+    showPopup(e, e.features[0]);
+  });
+  mapGl.on('mouseleave', layerId, () => {
+    mapGl.getCanvas().style.cursor = '';
+    mapPopup.remove();
+  });
+}
+
 function ensureMapLayers() {
   if (!mapGl || !mapGlReady) return;
   const emptyFC = { type: 'FeatureCollection', features: [] };
@@ -2481,15 +2564,8 @@ function ensureMapLayers() {
       source: 'stops-src',
       paint: { 'circle-radius': 5.4, 'circle-color': ['get', 'color'], 'circle-stroke-width': 2, 'circle-stroke-color': '#ffffff' },
     });
-    mapGl.on('mouseenter', 'stops-circle', (e) => {
-      if (pickingTarget === null) mapGl.getCanvas().style.cursor = 'pointer';
-      if (!e.features || !e.features.length) return;
-      const f = e.features[0];
+    bindLayerHoverOnce('stops-circle', (e, f) => {
       mapPopup.setLngLat(f.geometry.coordinates.slice()).setHTML(f.properties.html).addTo(mapGl);
-    });
-    mapGl.on('mouseleave', 'stops-circle', () => {
-      mapGl.getCanvas().style.cursor = '';
-      mapPopup.remove();
     });
   }
 
@@ -2522,15 +2598,8 @@ function ensureMapLayers() {
         'line-opacity': 0.88,
       },
     });
-    mapGl.on('mouseenter', 'fleet-corridors-line', (e) => {
-      if (pickingTarget === null) mapGl.getCanvas().style.cursor = 'pointer';
-      if (!e.features || !e.features.length) return;
-      const f = e.features[0];
+    bindLayerHoverOnce('fleet-corridors-line', (e, f) => {
       mapPopup.setLngLat(e.lngLat).setHTML(`<div style="font-size:11.5px;"><strong>${Number(f.properties.count) || 0} fleet trips</strong> on this corridor</div>`).addTo(mapGl);
-    });
-    mapGl.on('mouseleave', 'fleet-corridors-line', () => {
-      mapGl.getCanvas().style.cursor = '';
-      mapPopup.remove();
     });
   }
 
@@ -2569,15 +2638,8 @@ function ensureMapLayers() {
         'circle-opacity': 0.92,
       },
     });
-    mapGl.on('mouseenter', 'fleet-pois-circle', (e) => {
-      if (pickingTarget === null) mapGl.getCanvas().style.cursor = 'pointer';
-      if (!e.features || !e.features.length) return;
-      const f = e.features[0];
+    bindLayerHoverOnce('fleet-pois-circle', (e, f) => {
       mapPopup.setLngLat(f.geometry.coordinates.slice()).setHTML(f.properties.html).addTo(mapGl);
-    });
-    mapGl.on('mouseleave', 'fleet-pois-circle', () => {
-      mapGl.getCanvas().style.cursor = '';
-      mapPopup.remove();
     });
   }
 
@@ -2979,12 +3041,16 @@ let routeControlsSnapshot = null;
 
 function snapshotRouteControls() {
   routeControlsSnapshot = {};
-  for (const id of ROUTE_SHARED_CONTROL_IDS) if ($(id)) routeControlsSnapshot[id] = $(id).value;
+  // The EV range is kept in miles: the Units setting may change before the snapshot is put back
+  for (const id of ROUTE_SHARED_CONTROL_IDS) if ($(id)) routeControlsSnapshot[id] = id === 'evRangeInput' ? evRangeMiFromUi() : $(id).value;
 }
 
 function restoreRouteControls() {
   if (!routeControlsSnapshot) return;
-  for (const [id, value] of Object.entries(routeControlsSnapshot)) if ($(id)) $(id).value = value;
+  for (const [id, value] of Object.entries(routeControlsSnapshot)) {
+    if (!$(id)) continue;
+    if (id === 'evRangeInput') setEvRangeUi(value); else $(id).value = value;
+  }
   routeControlsSnapshot = null;
   syncDefaultAuxSlidersForPowertrain(false);
   updateVehicleSettingsReadouts();
@@ -3021,7 +3087,7 @@ function loadFleetPreset() {
   if (pa.start_date) $('fleetStartDate').value = pa.start_date;
   if (pa.vehicle_segment) $('vehSegSel').value = pa.vehicle_segment;
   if (pa.vehicle_type) $('vehTypeSel').value = pa.vehicle_type;
-  $('evRangeInput').value = pa.ev_range_mi ? String(pa.ev_range_mi) : '';
+  setEvRangeUi(pa.ev_range_mi || null);
   if (pa.condition) $('condSel').value = pa.condition;
   if (pa.weather) $('weatherSel').value = pa.weather;
   if ($('fleetTowRange')) $('fleetTowRange').value = String(Math.round(100 * Number(pa.towing_share || 0)));
@@ -3118,7 +3184,7 @@ function loadPreset(pid) {
   $('trafficSel').value = pa.traffic || 'auto';
   if (pa.vehicle_segment) $('vehSegSel').value = pa.vehicle_segment;
   if (pa.vehicle_type) $('vehTypeSel').value = pa.vehicle_type;
-  $('evRangeInput').value = pa.ev_range_mi ? String(pa.ev_range_mi) : '';
+  setEvRangeUi(pa.ev_range_mi || null);
   if (pa.plug_in_cadence) $('cadenceSel').value = pa.plug_in_cadence;
   syncDefaultAuxSlidersForPowertrain(true);
   const presetLf = Number(pa.load_factor || 1.0);
@@ -3131,7 +3197,7 @@ function loadPreset(pid) {
   if ($('trailerTypeSel')) $('trailerTypeSel').value = pa.trailer_type || 'auto';
   updateLoadLabel();
   if (pa.stop_mode) $('stopModeSel').value = pa.stop_mode;
-  $('autoKmInput').value = (pa.auto_stops_km && Number(pa.auto_stops_km) > 0) ? String(pa.auto_stops_km) : '';
+  setAutoStopsUi(Number(pa.auto_stops_km) > 0 ? Number(pa.auto_stops_km) : null);
   if ($('maxDriveHrsInput')) $('maxDriveHrsInput').value = pa.max_drive_hours ? String(pa.max_drive_hours) : '';
   if (pa.stop_min !== undefined) $('dwellInput').value = String(pa.stop_min);
   $('snapCheck').checked = pa.snap_stops !== false;
@@ -3264,7 +3330,8 @@ function buildCliCommand() {
   const seed = $('seedInput').value || '83';
   const vSeg = $('vehSegSel').value;
   const vType = $('vehTypeSel').value;
-  const evRng = $('evRangeInput').value.trim();
+  const evRngMi = evRangeMiFromUi();
+  const evRng = evRngMi ? cliNum(evRngMi) : '';
   const cad = $('cadenceSel').value;
   const vehFlags = ` --segment ${vSeg} --vehicle-type ${vType}` + (evRng ? ` --ev-range-mi ${evRng}` : '');
   const stopSpec = customStops.length
@@ -3278,7 +3345,7 @@ function buildCliCommand() {
   }
   if (activeMode === 'road-trip') {
     const sm = $('stopModeSel').value;
-    const akm = parseFloat($('autoKmInput').value || '0');
+    const akm = Number(cliNum(autoStopsKmFromUi()));
     return `drivecycle-gen road-trip --region ${region} --from ${orig} --to ${dest}`
       + stopSpec
       + (akm > 0 ? ` --auto-stops-km ${akm}` : '')
@@ -3553,7 +3620,7 @@ async function runSimulation() {
         trailer_type: ($('trailerTypeSel') && $('trailerTypeSel').value) || 'auto',
         vehicle_segment: $('vehSegSel').value,
         vehicle_type: $('vehTypeSel').value,
-        ev_range_mi: $('evRangeInput').value.trim() ? parseFloat($('evRangeInput').value) : null,
+        ev_range_mi: evRangeMiFromUi(),
         plug_in_cadence: $('cadenceSel').value,
         ...therm,
         seed: parseInt($('seedInput').value || '83', 10),
@@ -3575,11 +3642,11 @@ async function runSimulation() {
         trailer_type: ($('trailerTypeSel') && $('trailerTypeSel').value) || 'auto',
         vehicle_segment: $('vehSegSel').value,
         vehicle_type: $('vehTypeSel').value,
-        ev_range_mi: $('evRangeInput').value.trim() ? parseFloat($('evRangeInput').value) : null,
+        ev_range_mi: evRangeMiFromUi(),
         plug_in_cadence: $('cadenceSel').value,
         ...therm,
         stop_mode: $('stopModeSel').value,
-        auto_stops_km: parseFloat($('autoKmInput').value || '0'),
+        auto_stops_km: autoStopsKmFromUi(),
         max_drive_hours: $('maxDriveHrsInput').value.trim() ? parseFloat($('maxDriveHrsInput').value) : null,
         stop_min: parseFloat($('dwellInput').value || '20'),
         snap_stops: $('snapCheck').checked,
@@ -3605,7 +3672,7 @@ async function runSimulation() {
         towing_share: parseFloat(($('fleetTowRange') && $('fleetTowRange').value) || '0') / 100.0,
         vehicle_segment: $('vehSegSel').value,
         vehicle_type: $('vehTypeSel').value,
-        ev_range_mi: $('evRangeInput').value.trim() ? parseFloat($('evRangeInput').value) : null,
+        ev_range_mi: evRangeMiFromUi(),
         plug_in_cadence: $('cadenceSel').value,
         ...therm,
         archetype_mix: getNormalizedMix(archMixRaw, FLEET_ARCH_DEFS),
@@ -3724,7 +3791,7 @@ function renderRoutePayload(payload, fitMap = false) {
     ['Distance', fmtDist(s.distance_km), `${payload.legs.length} leg(s)`],
     ['Drive / Stop Time', driveHrs, stopStr],
     ['Avg / Max Speed', fmtSpd(s.mean_speed_kph), `Peak ${fmtSpd(s.max_speed_kph)}`],
-    ['Elevation & Grade', `+${fmtElev(s.elevation_gain_m)}`, `[${s.grade_min_pct.toFixed(1)}%, +${s.grade_max_pct.toFixed(1)}%]`],
+    ['Elevation & Grade', `+${fmtElev(s.elevation_gain_m)}`, `[${fmtSignedPct(s.grade_min_pct)}, ${fmtSignedPct(s.grade_max_pct)}]`],
     ['Surface & Temp', `${s.weather_condition} (μ=${Number(s.road_friction_mu).toFixed(2)})`, `${fmtTemp(s.amb_temp_mean_c)}${windStr}${s.cold_soak_active ? ' · Cold Soak' : ''}`],
     formatDynamicsKpi(s),
   ]);
@@ -3977,11 +4044,9 @@ function drawFleetStats() {
     ctx.restore();
 
     ctx.font = '600 11px system-ui, sans-serif';
-    ctx.textAlign = 'left'; ctx.fillStyle = fg; ctx.fillText(`Fleet Speed Distribution (% driving time, ${speedUnit()})`, padL + 2, 14);
-    ctx.textAlign = 'right';
-    ctx.fillStyle = colAgg; ctx.fillText('Aggressive', w - padR, 14);
-    ctx.fillStyle = colMod; ctx.fillText('Moderate · ', w - padR - 62, 14);
-    ctx.fillStyle = colCalm; ctx.fillText('Calm · ', w - padR - 118, 14);
+    drawChartHeader(ctx, padL + 2, w - padR, 14,
+      [[`Fleet Speed Distribution (% driving time, ${speedUnit()})`, fg]],
+      [['Calm · ', colCalm], ['Moderate · ', colMod], ['Aggressive', colAgg]]);
 
     if (hovIdx !== null && hovIdx >= 0 && hovIdx < nBins) {
       const hx = padL + (hovIdx + 0.5) * barW;
@@ -4028,8 +4093,9 @@ function drawFleetStats() {
       }
     }
     bctx.font = '600 11px system-ui, sans-serif';
-    bctx.textAlign = 'left'; bctx.fillStyle = fg; bctx.fillText('Longitudinal Acceleration Distribution (m/s²)', bPadL + 2, 13);
-    bctx.textAlign = 'right'; bctx.fillStyle = muted; bctx.fillText(`P05 ${ah.p05_mps2} · RMS ${ah.rms_mps2} · P95 +${ah.p95_mps2} m/s²`, bw2 - bPadR, 13);
+    drawChartHeader(bctx, bPadL + 2, bw2 - bPadR, 13,
+      [['Longitudinal Acceleration Distribution (m/s²)', fg]],
+      [[`P05 ${ah.p05_mps2} · RMS ${ah.rms_mps2} · P95 +${ah.p95_mps2} m/s²`, muted]]);
     if (hovBot !== null && hovBot >= 0 && hovBot < nAcc) {
       const hx = bPadL + (hovBot + 0.5) * aBarW;
       const lo = ah.edges_mps2[hovBot].toFixed(1), hi = ah.edges_mps2[hovBot + 1].toFixed(1);
@@ -4101,8 +4167,8 @@ function drawFleetStats() {
       ctx.fillText(`${String(hr).padStart(2, '0')}:00`, px, padT + plotH + 15);
     }
     ctx.font = '600 11px system-ui, sans-serif';
-    ctx.textAlign = 'left'; ctx.fillStyle = colMod; ctx.fillText('Active Fleet Driving (%)', padL + 2, 14);
-    ctx.textAlign = 'right'; ctx.fillStyle = colTeal; ctx.fillText(`Mean & P10-P90 Speed (${speedUnit()})`, w - padR - 2, 14);
+    drawChartHeader(ctx, padL + 2, w - padR - 2, 14,
+      [['Active Fleet Driving (%)', colMod]], [[`Mean & P10-P90 Speed (${speedUnit()})`, colTeal]]);
 
     const hTop = fleetChartHover.top ?? fleetChartHover.bot;
     if (hTop !== null && hTop >= 0 && hTop < nTod) {
@@ -4157,8 +4223,8 @@ function drawFleetStats() {
       bctx.fillText(`${String(hr).padStart(2, '0')}:00`, px, bPadT + bPlotH + 15);
     }
     bctx.font = '600 11px system-ui, sans-serif';
-    bctx.textAlign = 'left'; bctx.fillStyle = colMod; bctx.fillText('Fleet Charging Load (kW)', bPadL + 2, 13);
-    bctx.textAlign = 'right'; bctx.fillStyle = colTeal; bctx.fillText('- - Plugged In (%)', bw2 - bPadR - 2, 13);
+    drawChartHeader(bctx, bPadL + 2, bw2 - bPadR - 2, 13,
+      [['Fleet Charging Load (kW)', colMod]], [['- - Plugged In (%)', colTeal]]);
 
     if (hTop !== null && hTop >= 0 && hTop < nTod) {
       const hx = bxOf(hTop);
@@ -4214,8 +4280,9 @@ function drawFleetStats() {
     }
 
     ctx.font = '600 11px system-ui, sans-serif';
-    ctx.textAlign = 'left'; ctx.fillStyle = fg; ctx.fillText(`Daily Distance per Driver-Day (${distUnit()}/day)`, padL + 2, 14);
-    ctx.textAlign = 'right'; ctx.fillStyle = colMod; ctx.fillText(`P50 ${fmtDist(dd.p50_km)} · P95 ${fmtDist(dd.p95_km)}`, w - padR, 14);
+    drawChartHeader(ctx, padL + 2, w - padR, 14,
+      [[`Daily Distance per Driver-Day (${distUnit()}/day)`, fg]],
+      [[`P50 ${fmtDist(dd.p50_km)} · P95 ${fmtDist(dd.p95_km)}`, colMod]]);
 
     if (hovIdx !== null && hovIdx >= 0 && hovIdx < nBins) {
       const hx = padL + (hovIdx + 0.5) * barW;
@@ -4887,9 +4954,9 @@ function drawProfile() {
   ctx.restore();
 
   ctx.font = '600 11.5px system-ui, sans-serif';
-  ctx.textAlign = 'left'; ctx.fillStyle = elevCol; ctx.fillText(`DEM Elevation (${elevUnit()})`, padL + 4, 15);
-  ctx.textAlign = 'right'; ctx.fillStyle = spdCol;
-  ctx.fillText(`Speed (${speedUnit()})  ·  - - Limit${baseRun ? '  ·  - - Base' : ''}`, w - padR - 4, 15);
+  drawChartHeader(ctx, padL + 4, w - padR - 4, 15,
+    [[`DEM Elevation (${elevUnit()})`, elevCol]],
+    [[`Speed (${speedUnit()})  ·  - - Limit${baseRun ? '  ·  - - Base' : ''}`, spdCol]]);
 
   ctx.font = '11px system-ui, sans-serif'; ctx.fillStyle = muted;
   for (let i = 0; i <= 4; i++) {
@@ -5037,8 +5104,8 @@ function drawEnergyProfile() {
     ctx.restore();
 
     ctx.font = '600 11.5px system-ui, sans-serif';
-    ctx.textAlign = 'left'; ctx.fillStyle = pwrPos; ctx.fillText(`Wheel Power: Traction (+kW)${baseRun ? '  ·  - - Base' : ''}`, padL + 4, 15);
-    ctx.textAlign = 'right'; ctx.fillStyle = pwrNeg; ctx.fillText('Braking / Regen (−kW)', w - padR - 4, 15);
+    drawChartHeader(ctx, padL + 4, w - padR - 4, 15,
+      [[`Wheel Power: Traction (+kW)${baseRun ? '  ·  - - Base' : ''}`, pwrPos]], [['Braking / Regen (−kW)', pwrNeg]]);
   } else if (secPlotMode === 'aux') {
     const auxArr = getAuxArrayForPayload(currentPayload);
     const baseAuxArr = baseRun ? getAuxArrayForPayload(baseRun) : null;
@@ -5143,8 +5210,9 @@ function drawEnergyProfile() {
     ctx.restore();
 
     ctx.font = '600 11.5px system-ui, sans-serif';
-    ctx.textAlign = 'left'; ctx.fillStyle = auxCol; ctx.fillText(`Aux / HVAC Power (kW) · ${vtype.toUpperCase()}${baseRun ? '  ·  - - Base' : ''}`, padL + 4, 15);
-    ctx.textAlign = 'right'; ctx.fillStyle = tmpCol; ctx.fillText(`${packTemps ? '· · Pack Temp  ·  ' : ''}- - Ambient (${tUnit})`, w - padR - 4, 15);
+    drawChartHeader(ctx, padL + 4, w - padR - 4, 15,
+      [[`Aux / HVAC Power (kW) · ${vtype.toUpperCase()}${baseRun ? '  ·  - - Base' : ''}`, auxCol]],
+      [[`${packTemps ? '· · Pack Temp  ·  ' : ''}- - Ambient (${tUnit})`, tmpCol]]);
   } else {
     const evR = p.ev_range_mi || [];
     const flR = p.fuel_range_mi || [];
@@ -5276,22 +5344,14 @@ function drawEnergyProfile() {
     ctx.restore();
 
     ctx.font = '600 11.5px system-ui, sans-serif';
-    ctx.textAlign = 'left';
-    if (vtype === 'phev') {
-      ctx.fillStyle = evCol; ctx.fillText(`EV Range (${distUnit()})`, padL + 4, 15);
-      ctx.fillStyle = fuelCol; ctx.fillText(`· Fuel Range (${distUnit()})`, padL + 102, 15);
-    } else if (vtype === 'bev') {
-      ctx.fillStyle = evCol; ctx.fillText(`EV Range Remaining (${distUnit()})`, padL + 4, 15);
-    } else {
-      ctx.fillStyle = fuelCol; ctx.fillText(`Fuel Range Remaining (${distUnit()})`, padL + 4, 15);
-    }
-    ctx.textAlign = 'right'; ctx.fillStyle = socCol;
+    const rangeHead = vtype === 'phev'
+      ? [[`EV Range (${distUnit()}) `, evCol], [`· Fuel Range (${distUnit()})`, fuelCol]]
+      : (vtype === 'bev' ? [[`EV Range Remaining (${distUnit()})`, evCol]] : [[`Fuel Range Remaining (${distUnit()})`, fuelCol]]);
     const pctLabel = vtype === 'bev' ? '- - Battery SOC (%)' : (vtype === 'phev' ? '- - Combined Energy (%)' : '- - Fuel Tank (%)');
-    ctx.fillText(
+    drawChartHeader(ctx, padL + 4, w - padR - 4, 15, rangeHead, [[
       pctLabel + (baseRun ? '  ·  - - Base' : '') + (p.plugged_in && p.plugged_in.some(v => v === 1) ? '  ·  Shaded: Plugged In' : ''),
-      w - padR - 4,
-      15,
-    );
+      socCol,
+    ]]);
   }
 
   ctx.font = '11px system-ui, sans-serif'; ctx.fillStyle = muted;
@@ -5897,12 +5957,16 @@ $('addStopBtn').addEventListener('click', () => {
   });
   markPinsChanged('Stop added. Search, drag pin, or click crosshair to place.');
 });
-window.addEventListener('keydown', (ev) => {
-  if (ev.key === 'Escape') {
-    if (pickingTarget !== null) setPickingTarget(null);
-    else if (activeSimJob) cancelActiveSimulation('Simulation cancelled (Esc).');
-  }
-});
+// Esc leaves pin-picking, or cancels the running simulation. In a text box it only clears or leaves that
+// box: it does not also throw away a simulation that has been running for a minute.
+function handleGlobalEscape(ev) {
+  if (ev.key !== 'Escape') return;
+  const tgt = ev.target;
+  const typing = Boolean(tgt && (tgt.isContentEditable || /^(INPUT|TEXTAREA|SELECT)$/.test(tgt.tagName || '')));
+  if (pickingTarget !== null) setPickingTarget(null);
+  else if (activeSimJob && !typing) cancelActiveSimulation('Simulation cancelled (Esc).');
+}
+window.addEventListener('keydown', handleGlobalEscape);
 
 // Exclusive Accordion bindings
 document.querySelectorAll('.acc-item').forEach(item => {
@@ -5957,7 +6021,8 @@ $('loadRange').addEventListener('input', () => { updateLoadLabel(); updateConfig
 $('runBtn').addEventListener('click', runSimulation);
 $('cancelBtn').addEventListener('click', () => cancelActiveSimulation('Simulation cancelled by user.'));
 
-$('unitSysSel').addEventListener('change', () => { unitSystem = $('unitSysSel').value; rerenderActiveForUnits(); });
+$('unitSysSel').addEventListener('change', () => setUnitSystem($('unitSysSel').value));
+syncDistanceInputUnits();
 $('speedUnitSel').addEventListener('change', () => { speedUnitOverride = $('speedUnitSel').value; rerenderActiveForUnits(); });
 
 $('xDistBtn').addEventListener('click', () => {

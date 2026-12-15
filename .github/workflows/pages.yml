@@ -15,9 +15,14 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  # The same tests as the CI workflow. The site is only published from a commit that passes them.
+  test:
+    uses: ./.github/workflows/ci.yml
+
   deploy:
+    needs: test
     # GitHub Pages on Free plans requires a public repository; skip gracefully on private pushes
-    # and auto-enable + deploy as soon as the repo is public (or manually triggered with GitHub Pro).
+    # (or deploy when manually triggered with GitHub Pro).
     if: ${{ !github.event.repository.private || github.event_name == 'workflow_dispatch' }}
     environment:
       name: github-pages
@@ -30,10 +35,10 @@ jobs:
       # commit does not produce (rebuild with: python scripts/build_demo_data.py).
       - name: Check that the demo data was built from this simulator
         run: python3 scripts/demo_fingerprint.py --check
+      # Pages must be switched on once by hand (Settings > Pages > Source: GitHub Actions). Asking this
+      # step to enable it ("enablement: true") needs a personal token; the workflow's own token cannot.
       - name: Setup Pages
         uses: actions/configure-pages@v5
-        with:
-          enablement: true
       - name: Upload docs artifact
         uses: actions/upload-pages-artifact@v3
         with:

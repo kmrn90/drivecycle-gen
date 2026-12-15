@@ -144,6 +144,8 @@ def geocode_search(
     q = query.strip()
     if not q:
         return []
+    # A limit of 0 or below used to cut the list from the wrong end (`results[:-1]`)
+    limit = max(1, min(50, int(limit)))
 
     # Direct lat,lon coordinates
     m = _COORD_RE.match(q)
@@ -191,7 +193,10 @@ def geocode_search(
             data = resp.json()
             answered = True
             for feat in data.get("features") or []:
-                item = _format_photon_feature(feat)
+                try:
+                    item = _format_photon_feature(feat)
+                except Exception:
+                    continue  # one unreadable result does not cost the rest of the list
                 if item:
                     results.append(item)
     except Exception:
@@ -210,7 +215,10 @@ def geocode_search(
                 rows = resp.json()
                 answered = True
                 for raw in rows:
-                    item = _format_nominatim_item(raw)
+                    try:
+                        item = _format_nominatim_item(raw)
+                    except Exception:
+                        continue
                     if item:
                         results.append(item)
         except Exception:

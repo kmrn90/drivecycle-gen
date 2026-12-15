@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import math
+import time
 import os
 import re
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -44,7 +45,10 @@ def _workplace_charger_kw(
                 st = finder.find_nearest(lat, lon, kind="ev_dc_fast", max_radius_km=0.6)
             if st is not None:
                 return 7.2
-            return 0.0
+            # "No charger here" only counts when the station service answered. While it is down the lookup
+            # finds nothing anywhere, and that used to leave every checked workplace without a charger.
+            if time.monotonic() >= finder._outage_until:
+                return 0.0
         except Exception:
             pass
     return 7.2 if float(rng.random()) < WORKPLACE_CHARGER_PROB else 0.0
@@ -154,20 +158,32 @@ def _sample_feasible_land_point(
     shared_workplace: dict[str, Any] | None = None,
     existing_same: list[tuple[float, float]] | None = None,
     use_osrm: bool = True,
+    near_known_land: bool = False,
     max_attempts: int = 10,
 ) -> tuple[float, float, str]:
     """Sample a geographically feasible point on drivable land respecting land-use separation.
 
     When real land POIs (`land_seeds`) exist, candidates stay anchored to known land sectors rather than
     sampling blindly in a 360-degree circle (which shoots into lakes/oceans for coastal cities like Chicago).
+
+    `near_known_land` says the seeds are real places: a point that gets no road check (`use_osrm=False`, past
+    the per-fleet limit on road lookups) is then placed beside one of them, or it could end up in a lake. A
+    fully offline fleet has only made-up seeds, so it keeps spreading over the whole circle.
     """
     best_pt: tuple[float, float, str] | None = None
     best_dist_m = 1e9
+    # (a cross-country region's seeds span the continent: only the ones around this centre count)
+    local_seeds = [s for s in land_seeds if _haversine_km(center_lat, center_lon, s[0], s[1]) <= 1.5 * rad_km]
+    unchecked_near_land = near_known_land and not use_osrm and bool(local_seeds)
     for attempt in range(max_attempts):
-        use_seed = len(land_seeds) >= 6 and (attempt % 3 == 2)
+        use_seed = unchecked_near_land or (len(local_seeds) >= 6 and (attempt % 3 == 2))
         if use_seed:
-            s_lat, s_lon = land_seeds[int(rng.integers(0, len(land_seeds)))]
-            jitter_km = float(rng.uniform(1.5, min(6.5, rad_km * 0.30))) if role == "home" else float(rng.uniform(1.2, min(5.0, rad_km * 0.25)))
+            s_lat, s_lon = local_seeds[int(rng.integers(0, len(local_seeds)))]
+            if unchecked_near_land:
+                # A little wider each try, to get clear of the workplace the seed may be
+                jitter_km = float(rng.uniform(0.4, 1.2 + 0.25 * attempt))
+            else:
+                jitter_km = float(rng.uniform(1.5, min(6.5, rad_km * 0.30))) if role == "home" else float(rng.uniform(1.2, min(5.0, rad_km * 0.25)))
             ang = float(rng.uniform(0.0, 2.0 * math.pi))
             cand_lat, cand_lon = _offset_latlon(s_lat, s_lon, jitter_km, ang)
         else:
@@ -190,7 +206,9 @@ def _sample_feasible_land_point(
                 shared_workplace=shared_workplace, existing_same=existing_same,
             ):
                 return slat, slon, rname
-            if d_m >= 0 and d_m < best_dist_m and _is_land_use_compatible(
+            # A home is never left on a road it was turned away from for being a freeway or highway
+            on_highway = role == "home" and bool(rname) and bool(_NON_RESIDENTIAL_ROAD_RE.search(rname))
+            if d_m >= 0 and not on_highway and d_m < best_dist_m and _is_land_use_compatible(
                 slat, slon, role,
                 workplaces=workplaces, stores=stores,
                 shared_workplace=shared_workplace, existing_same=None,
@@ -202,8 +220,8 @@ def _sample_feasible_land_point(
 
     if best_pt is not None:
         return best_pt
-    if land_seeds:
-        s_lat, s_lon = land_seeds[int(rng.integers(0, len(land_seeds)))]
+    if local_seeds:
+        s_lat, s_lon = local_seeds[int(rng.integers(0, len(local_seeds)))]
         cand_lat, cand_lon = _offset_latlon(s_lat, s_lon, 0.85, float(rng.uniform(0.0, 2.0 * math.pi)))
         return cand_lat, cand_lon, ""
     ang = float(rng.uniform(0.0, 2.0 * math.pi))
@@ -578,7 +596,7 @@ def build_city_fleet_region(
         wlat, wlon, _ = _sample_feasible_land_point(
             center_lat, center_lon, rad_km, "work", rng,
             land_seeds=land_seeds, existing_same=existing_w,
-            use_osrm=(use_overpass and idx_w < 14),
+            use_osrm=(use_overpass and idx_w < 14), near_known_land=use_overpass,
         )
         workplaces.append({
             "name": f"{short_city} {dir_labels[idx_w % len(dir_labels)]} Business Park",
@@ -595,7 +613,7 @@ def build_city_fleet_region(
         slat, slon, _ = _sample_feasible_land_point(
             center_lat, center_lon, rad_km, "store", rng,
             land_seeds=land_seeds, existing_same=existing_s,
-            use_osrm=(use_overpass and idx_s < 14),
+            use_osrm=(use_overpass and idx_s < 14), near_known_land=use_overpass,
         )
         stores.append({
             "name": f"{short_city} {store_fallbacks[idx_s % len(store_fallbacks)]}",
@@ -714,7 +732,7 @@ def build_city_fleet_region(
                 center_lat, center_lon, rad_km, "home", rng,
                 land_seeds=land_seeds, workplaces=wp_dicts, stores=st_dicts,
                 shared_workplace=shared_wp_dict, existing_same=placed_homes,
-                use_osrm=(use_overpass and h_i < 24),
+                use_osrm=(use_overpass and h_i < 24), near_known_land=use_overpass,
             )
             if road_nm and any(ch.isalpha() for ch in road_nm):
                 hname = f"Home ({road_nm})"
@@ -1049,7 +1067,7 @@ def expand_curated_fleet_region(
                 c_lat, c_lon, rad_km, "home", rng,
                 land_seeds=land_seeds_c, workplaces=wp_dicts_c, stores=st_dicts_c,
                 shared_workplace=shared_wp_c, existing_same=placed_homes_c,
-                use_osrm=(use_overpass and h_idx < 16),
+                use_osrm=(use_overpass and h_idx < 16), near_known_land=use_overpass,
             )
             hlat = float(np.clip(hlat, base_region.south + 0.015, base_region.north - 0.015))
             hlon = float(np.clip(hlon, base_region.west + 0.015, base_region.east - 0.015))

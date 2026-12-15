@@ -1171,6 +1171,22 @@ def _show_cli_warning(message, category, filename, lineno, file=None, line=None)
     print(f"warning: {message}", file=sys.stderr)
 
 
+def _is_network_error(exc: BaseException) -> bool:
+    """True for a failed network call anywhere in the chain of causes (requests, urllib, sockets)."""
+    import requests
+
+    seen: set[int] = set()
+    cur: BaseException | None = exc
+    while cur is not None and id(cur) not in seen:
+        seen.add(id(cur))
+        if isinstance(cur, (requests.RequestException, ConnectionError, TimeoutError)):
+            return True
+        if type(cur).__module__.split(".")[0] in ("urllib3", "socket"):
+            return True
+        cur = cur.__cause__ or cur.__context__
+    return False
+
+
 def main(argv: list[str] | None = None) -> int:
     args = _build_parser().parse_args(argv)
     try:
@@ -1184,6 +1200,20 @@ def main(argv: list[str] | None = None) -> int:
     except RuntimeError as exc:
         # Internal failure (e.g. a generated cycle failed its own validation): report it without a traceback.
         print(f"error: {exc}", file=sys.stderr)
+        return 1
+    except Exception as exc:
+        # A map, routing or elevation service could not be reached and nothing cached could stand in.
+        # `requests` raises its own error types (ProxyError, ConnectionError, Timeout): say what happened
+        # in one line rather than with a stack trace.
+        if not _is_network_error(exc):
+            raise
+        detail = str(exc).strip().splitlines()[0][:200] if str(exc).strip() else ""
+        print(
+            f"error: could not reach a map or routing service ({type(exc).__name__}{': ' + detail if detail else ''}). "
+            "Check the network connection, or pass the --cache-dir of an earlier run so cached roads and "
+            "elevations are used.",
+            file=sys.stderr,
+        )
         return 1
 
 

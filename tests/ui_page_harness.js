@@ -31,6 +31,10 @@ const NAMES = [
   'clientHvacAuxPowerKw', 'legacyCopyText', 'copyCliWithFeedback',
   'syncFleetExportOptions', 'exportFleetBundle', 'selectFleetDriver',
   'markPinsChanged', 'loadFleetPreset', 'switchMode', 'rerenderActiveForUnits',
+  // the low-severity web findings (W26-W31)
+  'KM_TO_MI', 'MI_TO_KM', 'isImp', 'distUnit', 'convDistKm', 'fmtDist', 'fmtSignedPct', 'drawChartHeader',
+  'distInputGet', 'distInputSet', 'evRangeMiFromUi', 'setEvRangeUi', 'autoStopsKmFromUi', 'setAutoStopsUi',
+  'syncDistanceInputUnits', 'setUnitSystem', 'cliNum', 'handleGlobalEscape', 'mapHoverBound', 'bindLayerHoverOnce',
 ];
 const parts = NAMES.map((name) => {
   const src = extract(name);
@@ -45,6 +49,7 @@ var activePresetId = null, activeMode = 'trip', preferredRegion = null, activeSi
 var originPt = null, destPt = null, customStops = [], pinsDirty = false, ptIdx = 0, hoverIdx = null;
 var selectedFleetDriverId = null, mapGl = null, mapGlReady = false, mapUseFallback = true;
 var zoomMinF = 0.0, zoomMaxF = 1.0, routeControlsSnapshot = null;
+var unitSystem = 'imperial', pickingTarget = null, mapPopup = { remove() {} }, __cancels = [];
 var __calls = [], __downloads = [], __fetchStatus = 404, __controls = {};
 function __option(value, textContent) { return { value, textContent, disabled: false }; }
 __controls.fleetExportFmtSel = {
@@ -57,7 +62,7 @@ __controls.fleetExportFmtSel = {
 };
 function $(id) {
   if (!__controls[id]) {
-    const el = { value: '', checked: false, textContent: '', title: '', hidden: false, disabled: false, querySelector: () => ({}) };
+    const el = { value: '', checked: false, textContent: '', title: '', hidden: false, disabled: false, dataset: {}, querySelector: () => ({}) };
     el.classList = { add: () => { el.hidden = true; }, remove: () => { el.hidden = false; }, contains: () => el.hidden };
     __controls[id] = el;
   }
@@ -65,8 +70,8 @@ function $(id) {
 }
 async function fetch(url) { __calls.push('fetch ' + url); return { ok: __fetchStatus === 200, status: __fetchStatus, json: async () => ({}), blob: async () => new Blob(['x']) }; }
 function downloadBlob(blob, name) { __downloads.push({ name, blob }); }
-function cancelActiveSimulation() {}
-function setPickingTarget() {}
+function cancelActiveSimulation(msg) { __cancels.push(msg); }
+function setPickingTarget(v) { pickingTarget = v; }
 function syncModeUI() {}
 function highlightPills() {}
 function syncWaypointInputs() {}
@@ -182,6 +187,48 @@ const scenario = `
   destPt = { lat: 39.74, lon: -104.99, name: 'my_pin' };
   markPinsChanged('Pin placed. Click Run Simulation to route.');
   out.viewer_pin = { status: status(), shown: currentPayload.title, command: $('cliCode').textContent };
+
+  // ---- Low-severity web findings ----
+  // W28: a grade is printed with one sign
+  out.signed_pct = [fmtSignedPct(-0.1), fmtSignedPct(4.24), fmtSignedPct(-0.04), fmtSignedPct(0)];
+
+  // W27: on a narrow chart the two header labels share the width instead of overprinting
+  const header = (width) => {
+    const drawn = [];
+    const ctx = { textAlign: '', fillStyle: '', measureText: (t) => ({ width: 6.5 * t.length }), fillText: (t, x, y, maxW) => drawn.push({ x, w: Math.min(maxW, 6.5 * t.length) }) };
+    const k = drawChartHeader(ctx, 50, width - 50, 15, [['DEM Elevation (ft)', '#111']], [['Speed (mph)  ·  - - Limit  ·  - - Base', '#222']]);
+    return { k, left_end: drawn[0].x + drawn[0].w, right_start: drawn[1].x, right_end: drawn[1].x + drawn[1].w, x1: width - 50 };
+  };
+  out.chart_header = { phone: header(390), desktop: header(1200) };
+
+  // W31: the two distance inputs follow the Units setting, and the simulator still gets miles and km
+  isLive = true; activeMode = 'road-trip'; currentPayload = null; currentFleet = null;
+  unitSystem = 'imperial';
+  setEvRangeUi(280); setAutoStopsUi(null); syncDistanceInputUnits();
+  const imp = { label: $('evRangeLbl').textContent, stop_label: $('autoKmLbl').textContent, shown: $('evRangeInput').value };
+  setUnitSystem('metric');
+  const met = { label: $('evRangeLbl').textContent, stop_label: $('autoKmLbl').textContent, shown: $('evRangeInput').value, miles: evRangeMiFromUi() };
+  $('evRangeInput').value = '500'; $('autoKmInput').value = '200';   // typed while the page shows km
+  const typed = { miles: evRangeMiFromUi(), stop_km: autoStopsKmFromUi() };
+  setUnitSystem('imperial');
+  const again = { shown: $('evRangeInput').value, stop_shown: $('autoKmInput').value, stop_km: autoStopsKmFromUi() };
+  setEvRangeUi(280); setUnitSystem('metric'); setUnitSystem('imperial'); setUnitSystem('metric'); setUnitSystem('imperial');
+  out.unit_inputs = { imp, met, typed, again, round_trip: { shown: $('evRangeInput').value, miles: evRangeMiFromUi() } };
+
+  // W31: Esc in a text box does not cancel the running simulation; elsewhere it does
+  activeSimJob = { id: 'job1' }; pickingTarget = null; __cancels.length = 0;
+  handleGlobalEscape({ key: 'Escape', target: { tagName: 'INPUT' } });
+  const while_typing = __cancels.length;
+  handleGlobalEscape({ key: 'Escape', target: { tagName: 'BODY' } });
+  out.escape = { while_typing, elsewhere: __cancels.length };
+  activeSimJob = null;
+
+  // W26: a hover handler is registered once however often the map style reloads
+  const registered = [];
+  mapGl = { on: (type, layer) => registered.push(type + ' ' + layer), getCanvas: () => ({ style: {} }) };
+  for (let i = 0; i < 7; i++) { bindLayerHoverOnce('stops-circle', () => {}); bindLayerHoverOnce('fleet-pois-circle', () => {}); }
+  out.hover_handlers = registered;
+  mapGl = null;
   return JSON.stringify(out);
 })()
 `;

@@ -362,6 +362,10 @@ def compute_smoothed_grades(
 
     elev = np.asarray(node_elevations_m, dtype=float).copy()
     cum_s = np.concatenate([[0.0], np.cumsum(segment_lengths_m)])
+    # A missing reading must not spread: every later step (and the smoothing window) would turn NaN
+    bad = ~np.isfinite(elev)
+    if bad.any():
+        elev = np.interp(cum_s, cum_s[~bad], elev[~bad]) if (~bad).any() else np.zeros_like(elev)
 
     seg_caps = np.full(n_seg, max_grade_pct, dtype=float)
     if highway_types is not None and len(highway_types) == n_seg:
@@ -464,8 +468,9 @@ def compute_smoothed_grades(
     # 3. Resample to uniform 50 m spacing, smooth with Savitzky-Golay, and map back to nodes
     total_s = float(cum_s[-1])
     if total_s >= 300.0:
-        step = 50.0
-        s_grid = np.arange(0.0, total_s + step * 0.5, step)
+        # About 50 m apart, and evenly spaced from the first node to the last. A fixed 50 m step stopped
+        # up to 25 m short of the end, where the profile was then held flat: a 5% ramp finished at 2.5%.
+        s_grid = np.linspace(0.0, total_s, max(2, int(round(total_s / 50.0)) + 1))
         e_grid = np.interp(s_grid, cum_s, elev)
         win = min(9, len(e_grid) if len(e_grid) % 2 == 1 else len(e_grid) - 1)
         if win >= 5:
@@ -475,4 +480,7 @@ def compute_smoothed_grades(
     de = np.diff(elev)
     safe_len = np.maximum(segment_lengths_m, 1.0)
     grade_pct = np.clip((de / safe_len) * 100.0, -seg_caps, seg_caps)
+    # Where a grade was capped, the elevations are rebuilt from the capped grades, so the two always agree
+    if np.any(np.abs(grade_pct - (de / safe_len) * 100.0) > 1e-9):
+        elev = np.concatenate([[elev[0]], elev[0] + np.cumsum(grade_pct / 100.0 * safe_len)])
     return elev, grade_pct

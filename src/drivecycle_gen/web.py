@@ -41,6 +41,7 @@ from drivecycle_gen.routing import (
     OSRMRouteProvider,
     RouteProvider,
     build_dynamic_bbox_region,
+    region_crosses_antimeridian,
     waypoints_span_km,
 )
 from drivecycle_gen.scheduler import GeneratedFleet, GeneratedSchedule, generate_fleet, generate_road_trip
@@ -50,6 +51,9 @@ from drivecycle_gen.weather import get_corridor_temperature_model, get_temperatu
 from drivecycle_gen.weather import SEASON_PRESETS, WEATHER_CONDITIONS, get_temperature_model
 
 _MAX_PROFILE_POINTS = 850
+# The largest request the page makes is a route with a few dozen stops: a few kB
+_MAX_POST_BYTES = 1_000_000
+
 _STOP_MODES = ("auto", "park", "charge", "refuel", "both", "hotel", "pass_through")
 
 
@@ -294,6 +298,9 @@ def serialize_schedule_for_ui(
 
             n_cyc = len(cyc.time_s)
             base_idx = np.linspace(0, n_cyc - 1, min(pts_per_leg, n_cyc)).astype(int)
+            # The fastest moment of the leg is always one of the plotted points: thinned evenly, the plot
+            # peaked below the "Peak" speed printed next to it
+            base_idx = np.unique(np.append(base_idx, int(np.argmax(cyc.vel_mps))))
             # Preserve exact stop-entry/exit and low-speed creep transitions so zoomed-in plots show true decel ramps
             if n_cyc > 4 and not dedupe_map_legs:
                 stopped = cyc.vel_mps < 0.15
@@ -769,7 +776,9 @@ class _StudioState:
             span_km = waypoints_span_km(waypoints)
             if (high_detail_osmnx or router == "osmnx") and span_km <= 55.0:
                 dyn_reg = build_dynamic_bbox_region(waypoints, pad_deg=0.025, bottleneck_pool=all_bns)
-                return self.get_provider("custom_dem", router="osmnx"), dyn_reg, f"OSMnx · Local Street Graph ({span_km:.1f} km bbox)"
+                # A street graph cannot be downloaded for a box that runs across the antimeridian
+                if not region_crosses_antimeridian(dyn_reg):
+                    return self.get_provider("custom_dem", router="osmnx"), dyn_reg, f"OSMnx · Local Street Graph ({span_km:.1f} km bbox)"
 
         # Fast global road routing via cached OSRM + OpenTopoData DEM
         dyn_reg = build_dynamic_bbox_region(waypoints, pad_deg=0.05, bottleneck_pool=all_bns)
@@ -1671,13 +1680,31 @@ def _make_handler(state: _StudioState, bind_host: str = "127.0.0.1") -> type[Bas
                 self._send_json({"error": reason}, status=403)
                 return
             try:
-                length = int(self.headers.get("Content-Length", "0"))
+                try:
+                    length = int(self.headers.get("Content-Length", "0"))
+                except ValueError:
+                    self._send_json({"error": "Content-Length must be a whole number"}, status=400)
+                    return
+                if length > _MAX_POST_BYTES:
+                    # Nothing this page sends comes near the limit; the body is not read at all
+                    self.close_connection = True
+                    self._send_json(
+                        {"error": f"Request body is {length:,} bytes; the limit is {_MAX_POST_BYTES:,}."}, status=413
+                    )
+                    return
                 ctype = str(self.headers.get("Content-Type", "")).split(";", 1)[0].strip().lower()
                 if length > 0 and ctype != "application/json":
                     # A JSON content type forces a CORS preflight from other sites, which this server never grants
                     self._send_json({"error": "Content-Type must be application/json"}, status=415)
                     return
-                body = json.loads(self.rfile.read(length).decode("utf-8")) if length > 0 else {}
+                try:
+                    body = json.loads(self.rfile.read(length).decode("utf-8")) if length > 0 else {}
+                except ValueError as exc:  # json.JSONDecodeError and UnicodeDecodeError
+                    self._send_json({"error": f"Request body is not valid JSON: {exc}"}, status=400)
+                    return
+                if not isinstance(body, dict):
+                    self._send_json({"error": "Request body must be a JSON object"}, status=400)
+                    return
                 if parsed.path == "/api/jobs":
                     kind = str(body.get("kind", "trip"))
                     params = body.get("params") if isinstance(body.get("params"), dict) else body
@@ -1699,8 +1726,13 @@ def _make_handler(state: _StudioState, bind_host: str = "127.0.0.1") -> type[Bas
                     self._send_json(state.run_fleet(body))
                 else:
                     self._send_json({"error": f"Unknown endpoint {parsed.path}"}, status=404)
+            except (ValueError, KeyError, FileNotFoundError) as exc:
+                # The request asked for something that cannot be done: a bad value, an unknown region
+                msg = exc.args[0] if isinstance(exc, KeyError) and exc.args else exc
+                self._send_json({"error": str(msg)}, status=400)
             except Exception as exc:
-                self._send_json({"error": str(exc)}, status=400)
+                # Anything else is the simulator's failure (or a map service's), not the caller's
+                self._send_json({"error": f"{type(exc).__name__}: {exc}"}, status=500)
 
     return StudioHandler
 

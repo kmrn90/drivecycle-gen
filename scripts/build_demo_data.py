@@ -115,6 +115,7 @@ def _run_trip_demo(
         f"--datetime {dt_str} --style {style} --segment {vehicle_segment} --vehicle-type {vehicle_type} "
         f"--weather {weather} --condition {condition} --load-factor {load_factor:.1f}"
         + (f" --traffic {traffic}" if traffic else "")
+        + " --dt 0.2"
     )
     payload = serialize_schedule_for_ui(GeneratedSchedule(manifest=manifest, cycles={preset_id: cyc}), title=title, cli_command=cmd)
     payload["preset_id"] = preset_id
@@ -216,8 +217,11 @@ def _run_roadtrip_demo(
         + ("--snap-stops " if snap_stops and stop_ids else "")
         + f"--segment {vehicle_segment} --vehicle-type {vehicle_type} "
         + (f"--ev-range-mi {ev_range_mi:.0f} " if ev_range_mi else "")
-        + f"--stop-min {stop_min:.0f} --datetime {dt_str} --style {style} --weather {weather} "
-        f"--condition {condition} --load-factor {load_factor:.1f}"
+        + f"--stop-min {stop_min:.0f} "
+        + ("" if plug else "--no-plug ")
+        + ("--refuel-stops " if refuel else "")
+        + f"--datetime {dt_str} --style {style} --weather {weather} "
+        f"--condition {condition} --load-factor {load_factor:.1f} --no-overpass --dt {dt_s:g}"
     )
     payload = serialize_schedule_for_ui(sched, title=title, cli_command=cmd)
     payload["preset_id"] = preset_id
@@ -426,7 +430,7 @@ def main() -> None:
     sample_fleet_payload = serialize_fleet_for_ui(
         co_fleet,
         co_region,
-        cli_command="drivecycle-gen fleet --region colorado_i70_corridor --drivers 6 --days 7 --start-date 2026-01-19 --segment midsize_suv --vehicle-type bev --ev-range-mi 280 --towing-share 0.20 --condition auto",
+        cli_command="drivecycle-gen fleet --region colorado_i70_corridor --drivers 6 --days 7 --start-date 2026-01-19 --segment midsize_suv --vehicle-type bev --ev-range-mi 280 --towing-share 0.20 --condition auto --dt 0.35",
         router_used="OSMnx · Colorado I-70 Corridor",
     )
     # What the fleet was built with, so the page can set its controls to match what it shows

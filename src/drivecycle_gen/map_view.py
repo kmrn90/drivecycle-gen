@@ -88,6 +88,15 @@ REGION_LABELS: dict[str, dict[str, Any]] = {
 }
 
 
+def _file_stamp(path: Path) -> str:
+    """Size and modification time of a file as text; empty when the file is not there."""
+    try:
+        st = path.stat()
+    except OSError:
+        return ""
+    return f"{st.st_size}:{st.st_mtime_ns}"
+
+
 def _simplify_polyline(coords: list[tuple[float, float]], max_pts: int = 8) -> list[list[float]]:
     if len(coords) <= max_pts:
         return [[round(lat, 5), round(lon, 5)] for lat, lon in coords]
@@ -112,12 +121,16 @@ def extract_vector_basemap(
     reason to download a whole region from OpenStreetMap unless `allow_download` asks for it.
     """
     cache_path = Path(cache_dir) / f"{region.name}_basemap.json"
+    prov = provider or OSMnxRouteProvider(cache_dir=cache_dir)
+    # The basemap is cut from the street graph file. It records which file it came from (size and time), so
+    # a graph downloaded again later gets a new basemap instead of the old one for ever.
+    graph_stamp = _file_stamp(prov.graph_path(region))
     if not force:
         cached = read_json_cache(cache_path)
         if isinstance(cached, dict) and isinstance(cached.get("layers"), dict):
-            return cached
+            if not graph_stamp or cached.get("graph_stamp") == graph_stamp:
+                return cached
 
-    prov = provider or OSMnxRouteProvider(cache_dir=cache_dir)
     labels = REGION_LABELS.get(region.name, {"cities": [], "shields": []})
     loaded_graphs = getattr(prov, "_graphs", {})
     graph_exists = (region.name in loaded_graphs) or prov.graph_path(region).exists()
@@ -168,15 +181,21 @@ def extract_vector_basemap(
         return light_basemap  # not cached: a later run can still fetch the real one
 
     layers: dict[str, list[list[list[float]]]] = {"0": [], "1": [], "2": [], "3": []}
-    seen_undirected: set[tuple[int, int, int]] = set()
+    seen_undirected: set[tuple[int, int, int, int]] = set()
 
     for u, v, data in G.edges(data=True):
         hw = normalize_highway_type(data.get("highway"))
         tier = BASEMAP_TIERS.get(hw)
         if tier is None:
             continue
-        # Deduplicate reverse edges on two-way roads to keep basemap lean and crisp
-        edge_sig = (min(int(u), int(v)), max(int(u), int(v)), tier) if isinstance(u, int) and isinstance(v, int) else None
+        # Deduplicate reverse edges on two-way roads to keep basemap lean and crisp. The length is part of
+        # the signature: two different roads between the same pair of junctions are both drawn.
+        edge_len = int(round(float(data.get("length") or 0.0)))
+        edge_sig = (
+            (min(int(u), int(v)), max(int(u), int(v)), tier, edge_len)
+            if isinstance(u, int) and isinstance(v, int)
+            else None
+        )
         if edge_sig is not None:
             if edge_sig in seen_undirected:
                 continue
@@ -197,6 +216,7 @@ def extract_vector_basemap(
         "region": region.name,
         "display_name": region.display_name,
         "bbox": {"south": region.south, "north": region.north, "west": region.west, "east": region.east},
+        "graph_stamp": graph_stamp,
         "layers": layers,
         "anchors": [
             {
@@ -277,8 +297,11 @@ def build_map_viewer_html(
             geo_rel = ev.get("cycle_files", {}).get("geo")
             if not geo_rel:
                 continue
+            if max_trips is not None and len(trips_payload) + len(collected) >= max_trips:
+                break
             geo_path = base_dir / geo_rel
             if not geo_path.exists():
+                missing_geo.append(str(geo_rel))
                 continue
             geo = json.loads(geo_path.read_text())
             gt = ev.get("ground_truth", {})
@@ -298,10 +321,11 @@ def build_map_viewer_html(
                     "trace": geo["trace"],
                 }
             )
-            if max_trips is not None and len(trips_payload) + len(collected) >= max_trips:
-                break
         return collected
 
+    if max_trips is not None and max_trips < 1:
+        raise ValueError(f"max_trips must be at least 1, got {max_trips}.")
+    missing_geo: list[str] = []
     trips_payload: list[dict[str, Any]] = []
     if sched_file.exists():
         manifest = json.loads(sched_file.read_text())
@@ -329,6 +353,13 @@ def build_map_viewer_html(
 
     if not trips_payload:
         raise ValueError(f"No geo trip traces found in {root}. Re-run generate/fleet to export *_geo.json files.")
+    if missing_geo:
+        warnings.warn(
+            f"{len(missing_geo)} trip(s) listed in the manifest have no map trace file and are left out of the "
+            f"viewer (first: {missing_geo[0]}).",
+            UserWarning,
+            stacklevel=2,
+        )
     region = _region_for_viewer(region_name, trips_payload)
     basemap = extract_vector_basemap(region, cache_dir=cache_dir, provider=provider, allow_download=allow_download)
 
@@ -623,6 +654,14 @@ _HTML_TEMPLATE = r"""<!DOCTYPE html>
     return [w * 0.5 + (wx - cam.cx) * cam.scale, h * 0.5 + (wy - cam.cy) * cam.scale];
   }
 
+  // Zoom limits. A wide region is fitted at a scale far below 500, so a fixed [500, 90000] clamp made the
+  // first wheel notch jump 4-27x. The lower limit therefore follows the scale the view already has.
+  function clampScale(next, current) {
+    const lo = Math.min(500, current);
+    const hi = Math.max(90000, current);
+    return Math.max(lo, Math.min(hi, next));
+  }
+
   function fitBounds(south, north, west, east, padFrac = 0.14) {
     const rect = mapCanvas.getBoundingClientRect();
     const w = Math.max(300, rect.width);
@@ -905,8 +944,8 @@ _HTML_TEMPLATE = r"""<!DOCTYPE html>
     document.documentElement.classList.toggle('light');
     drawMap();
   });
-  document.getElementById('zoomIn').addEventListener('click', () => { cam.scale *= 1.35; drawMap(); });
-  document.getElementById('zoomOut').addEventListener('click', () => { cam.scale /= 1.35; drawMap(); });
+  document.getElementById('zoomIn').addEventListener('click', () => { cam.scale = clampScale(cam.scale * 1.35, cam.scale); drawMap(); });
+  document.getElementById('zoomOut').addEventListener('click', () => { cam.scale = clampScale(cam.scale / 1.35, cam.scale); drawMap(); });
   document.getElementById('zoomReset').addEventListener('click', () => {
     fitBounds(BASE.bbox.south, BASE.bbox.north, BASE.bbox.west, BASE.bbox.east, 0.06);
     drawMap();
@@ -956,7 +995,7 @@ _HTML_TEMPLATE = r"""<!DOCTYPE html>
     const factor = e.deltaY < 0 ? 1.18 : 1 / 1.18;
     const wxBefore = cam.cx + (mx - rect.width * 0.5) / cam.scale;
     const wyBefore = cam.cy + (my - rect.height * 0.5) / cam.scale;
-    cam.scale = Math.max(500, Math.min(90000, cam.scale * factor));
+    cam.scale = clampScale(cam.scale * factor, cam.scale);
     cam.cx = wxBefore - (mx - rect.width * 0.5) / cam.scale;
     cam.cy = wyBefore - (my - rect.height * 0.5) / cam.scale;
     drawMap();
