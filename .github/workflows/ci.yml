@@ -27,3 +27,29 @@ jobs:
         run: pip install -e ".[dev]"
       - name: Run unit tests
         run: pytest -v
+
+  launchers:
+    # Installs through each double-click launcher, opens a page's connection, closes it, and expects the app to stop
+    name: launcher (${{ matrix.os }}${{ matrix.uv && ', uv' || '' }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: ubuntu-latest, file: launch.sh }
+          - { os: macos-latest, file: Launch DriveCycle Studio.command }
+          - { os: windows-latest, file: Launch DriveCycle Studio.bat }
+          - { os: windows-latest, file: Launch DriveCycle Studio.bat, uv: true }
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install uv
+        if: matrix.uv
+        run: pip install uv==0.11.20
+      - name: Start and stop the app through the launcher
+        run: python tests/launcher_smoke.py "${{ matrix.file }}"

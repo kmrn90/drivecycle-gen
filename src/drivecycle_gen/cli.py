@@ -665,6 +665,12 @@ def _build_parser() -> argparse.ArgumentParser:
     ui.add_argument("--port", type=int, default=8765, help="Bind port (default: 8765).")
     ui.add_argument("--cache-dir", default="cache", help="Local cache directory.")
     ui.add_argument("--no-browser", action="store_true", help="Do not open a browser window automatically.")
+    ui.add_argument(
+        "--app",
+        action="store_true",
+        help="Run like a desktop app (used by the launcher scripts): stop when the browser window is closed, open the "
+        "Studio that is already running instead of a second one, and use the next port when this one is taken.",
+    )
     return p
 
 
@@ -1160,7 +1166,7 @@ def _dispatch(args: argparse.Namespace) -> int:
     if args.cmd == "ui":
         from drivecycle_gen.web import serve_ui
 
-        serve_ui(host=args.host, port=args.port, cache_dir=args.cache_dir, open_browser=not args.no_browser)
+        serve_ui(host=args.host, port=args.port, cache_dir=args.cache_dir, open_browser=not args.no_browser, app=args.app)
         return 0
 
     return 1

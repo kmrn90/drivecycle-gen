@@ -5953,3 +5953,119 @@ def test_regression_low_severity_web_findings(tmp_path: Path) -> None:
     assert res["hover_handlers"] == [
         "mouseenter stops-circle", "mouseleave stops-circle", "mouseenter fleet-pois-circle", "mouseleave fleet-pois-circle",
     ]
+
+
+def test_app_mode_stops_with_its_last_browser_window(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """`drivecycle-gen ui --app`, which the double-click launchers run, lives as long as its browser window."""
+    import http.client
+    import json
+    import socket
+    import threading
+    import time
+
+    import pytest
+
+    import drivecycle_gen.web as web
+    from drivecycle_gen.app_window import AppWindowWatch, websocket_accept
+
+    # When to stop, on a clock the test moves
+    now = [0.0]
+    watch = AppWindowWatch(clock=lambda: now[0])
+    watch.page_requested()
+    now[0] = 1e6
+    assert not watch.should_stop()  # no page has opened yet: the browser may be slow, or never start
+    watch.page_opened()
+    watch.page_opened()
+    watch.page_gone()
+    now[0] += 1e6
+    assert not watch.should_stop()  # one of two tabs is still open
+    watch.page_gone()
+    assert not watch.should_stop()
+    now[0] += 3.1
+    assert watch.should_stop()
+    watch.page_requested()  # a reload: the page is asked for again, and connects once its scripts have loaded
+    assert not watch.should_stop()
+    now[0] += 30.0
+    assert not watch.should_stop()
+    watch.page_opened()
+    now[0] += 1e6
+    assert not watch.should_stop()
+
+    assert websocket_accept("dGhlIHNhbXBsZSBub25jZQ==") == "s3pPLMBiTxaQ9kYGzzhZRbK+xOo="  # RFC 6455's example
+
+    # The real server
+    opened: list[str] = []
+    monkeypatch.setattr(web.webbrowser, "open", lambda url: opened.append(url) or True)
+    monkeypatch.setattr(web, "AppWindowWatch", lambda: AppWindowWatch(closed_grace_s=0.2))
+    other_program = socket.create_server(("127.0.0.1", 0))
+    taken = other_program.getsockname()[1]
+
+    def health(port: int) -> dict:
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+        conn.request("GET", "/api/health")
+        info = json.loads(conn.getresponse().read())
+        conn.close()
+        return info
+
+    def open_page(port: int, origin: str | None = None) -> tuple[socket.socket, bytes]:
+        conn = socket.create_connection(("127.0.0.1", port), timeout=5)
+        conn.sendall(
+            f"GET /api/window HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nOrigin: {origin or f'http://127.0.0.1:{port}'}\r\n"
+            "Upgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n".encode()
+        )
+        return conn, conn.recv(4096)
+
+    try:
+        # Without --app a port in use is an error that names the option
+        with pytest.raises(ValueError, match="--port"):
+            web.serve_ui(port=taken, cache_dir=str(tmp_path / "cache"))
+
+        # With it the next free port is used
+        app = threading.Thread(
+            target=web.serve_ui, kwargs={"port": taken, "cache_dir": str(tmp_path / "cache"), "app": True}, daemon=True
+        )
+        monkeypatch.setattr(web, "is_same_studio", lambda url, instance: False)
+        app.start()
+        deadline = time.monotonic() + 10.0
+        while not opened and time.monotonic() < deadline:
+            time.sleep(0.02)
+        port = int(opened[0].rsplit(":", 1)[1])
+        assert taken < port < taken + 20
+        assert health(port)["app_window"] is True
+        monkeypatch.undo()
+        monkeypatch.setattr(web.webbrowser, "open", lambda url: opened.append(url) or True)
+
+        # A second start opens the app that is running, and returns
+        web.serve_ui(port=port, cache_dir=str(tmp_path / "cache"), app=True)
+        assert opened[1:] == [f"http://127.0.0.1:{port}"]
+
+        # Another site's page cannot hold the app open, or close it
+        conn, answer = open_page(port, origin="https://evil.example")
+        assert b" 403 " in answer.split(b"\r\n", 1)[0]
+        conn.close()
+
+        first, answer = open_page(port)
+        assert answer.startswith(b"HTTP/1.1 101 ") and b"s3pPLMBiTxaQ9kYGzzhZRbK+xOo=" in answer
+        second, _ = open_page(port)
+        first.close()
+        app.join(timeout=1.5)
+        assert app.is_alive()
+        second.close()
+        app.join(timeout=10.0)
+        assert not app.is_alive()
+    finally:
+        other_program.close()
+
+    # The published page has no server to hold on to, and a plain `ui` does not ask for it
+    root = Path(__file__).resolve().parents[1]
+    page = (root / "docs" / "index.html").read_text()
+    assert "if (health.app_window) connectAppWindow();" in page and page.count("connectAppWindow()") == 2
+
+    # Every launcher starts app mode, and reaches its system with line endings that work there
+    for name in ("launch.sh", "Launch DriveCycle Studio.bat"):
+        assert "-m drivecycle_gen.cli ui --app" in (root / name).read_text()
+    assert "./launch.sh" in (root / "Launch DriveCycle Studio.command").read_text()
+    for name in ("launch.sh", "Launch DriveCycle Studio.command"):
+        assert b"\r" not in (root / name).read_bytes()
+    rules = (root / ".gitattributes").read_text().split("\n")
+    assert {"*.bat      text eol=crlf", "*.command  text eol=lf", "*.sh       text eol=lf"} <= set(rules)

@@ -7,9 +7,12 @@ automatically upgrading it from static demo mode to live local Python simulation
 
 from __future__ import annotations
 
+import errno
+import hashlib
 import json
 import math
 import mimetypes
+import os
 import socket
 import threading
 import time
@@ -25,6 +28,7 @@ from urllib.parse import parse_qs, urlparse
 
 import numpy as np
 
+from drivecycle_gen.app_window import AppWindowClosed, AppWindowWatch, hold_page_connection, is_same_studio
 from drivecycle_gen.city_fleet import build_city_fleet_region, expand_curated_fleet_region
 from drivecycle_gen.cli import parse_location, parse_stop_spec
 from drivecycle_gen.elevation import MetroDetroitTerrainProvider, OpenTopoDataProvider
@@ -690,12 +694,15 @@ class _StudioJob:
     status: str = "running"  # running | done | cancelled | error
     result: dict[str, Any] | None = None
     error: str | None = None
+    thread: threading.Thread | None = None
 
 
 class _StudioState:
     def __init__(self, cache_dir: str = "cache") -> None:
         self.cache_dir = cache_dir
         self.docs_dir = _locate_docs_dir()
+        # Tells this installation's server apart from another checkout's without giving away its path
+        self.instance = hashlib.sha256(str(self.docs_dir.resolve()).encode("utf-8")).hexdigest()[:16]
         self._lock = threading.Lock()
         self._jobs_lock = threading.Lock()
         self._providers: dict[str, RouteProvider] = {}
@@ -1453,8 +1460,8 @@ class _StudioState:
                         job.error = str(exc)
                         job.finished_at = time.monotonic()
 
-        t = threading.Thread(target=_worker, name=f"studio-job-{job_id}", daemon=True)
-        t.start()
+        job.thread = threading.Thread(target=_worker, name=f"studio-job-{job_id}", daemon=True)
+        job.thread.start()
         return self._job_snapshot(job, include_result=False)
 
     def get_job(self, job_id: str) -> dict[str, Any] | None:
@@ -1474,6 +1481,19 @@ class _StudioState:
                 job.status = "cancelled"
                 job.finished_at = time.monotonic()
             return self._job_snapshot(job, include_result=False)
+
+
+    def stop_jobs(self, timeout_s: float = 5.0) -> None:
+        """Cancel whatever is running and give it a moment to stop its worker processes."""
+        with self._jobs_lock:
+            jobs = list(self._jobs.values())
+        for job in jobs:
+            if job.status == "running":
+                self.cancel_job(job.job_id)
+        deadline = time.monotonic() + timeout_s
+        for job in jobs:
+            if job.thread is not None:
+                job.thread.join(timeout=max(0.0, deadline - time.monotonic()))
 
 
 _LOOPBACK_HOSTNAMES = frozenset({"127.0.0.1", "localhost", "::1"})
@@ -1500,7 +1520,9 @@ def _allowed_hostnames(bind_host: str) -> frozenset[str] | None:
     return frozenset(names)
 
 
-def _make_handler(state: _StudioState, bind_host: str = "127.0.0.1") -> type[BaseHTTPRequestHandler]:
+def _make_handler(
+    state: _StudioState, bind_host: str = "127.0.0.1", window: AppWindowWatch | None = None
+) -> type[BaseHTTPRequestHandler]:
     allowed_hosts = _allowed_hostnames(bind_host)
 
     class StudioHandler(BaseHTTPRequestHandler):
@@ -1595,7 +1617,20 @@ def _make_handler(state: _StudioState, bind_host: str = "127.0.0.1") -> type[Bas
 
         def _handle_get(self, parsed: Any) -> None:
             if parsed.path == "/api/health":
-                self._send_json({"status": "ok", "mode": "live"})
+                self._send_json(
+                    {"status": "ok", "mode": "live", "app_window": window is not None, "instance": state.instance}
+                )
+                return
+            if parsed.path == "/api/window" and window is not None:
+                key = str(self.headers.get("Sec-WebSocket-Key", "")).strip()
+                if str(self.headers.get("Upgrade", "")).lower() != "websocket" or not key.isascii() or not key:
+                    self._send_json({"error": "This address only accepts a WebSocket"}, status=400)
+                    return
+                self.close_connection = True
+                try:
+                    hold_page_connection(self.connection, key, window)
+                except OSError:
+                    pass  # the page was gone before the answer
                 return
             if parsed.path == "/api/config":
                 self._send_json(_config_payload())
@@ -1667,6 +1702,8 @@ def _make_handler(state: _StudioState, bind_host: str = "127.0.0.1") -> type[Bas
                 self._send_json({"station": st.model_dump() if st else None})
                 return
             rel = "index.html" if parsed.path in ("/", "") else parsed.path.lstrip("/")
+            if window is not None and rel == "index.html":
+                window.page_requested()
             target = (state.docs_dir / rel).resolve()
             if not target.is_relative_to(state.docs_dir.resolve()):
                 self.send_error(HTTPStatus.FORBIDDEN)
@@ -1737,26 +1774,69 @@ def _make_handler(state: _StudioState, bind_host: str = "127.0.0.1") -> type[Bas
     return StudioHandler
 
 
+class _StudioServer(ThreadingHTTPServer):
+    # On Windows this option lets two programs listen on one port, and either may get the requests
+    allow_reuse_address = os.name != "nt"
+    window: AppWindowWatch | None = None
+
+    def service_actions(self) -> None:  # called about twice a second by serve_forever()
+        if self.window is not None and self.window.should_stop():
+            raise AppWindowClosed
+
+
+# How many ports after the requested one app mode tries when another program is using it
+_APP_PORT_TRIES = 20
+
+
 def serve_ui(
     host: str = "127.0.0.1",
     port: int = 8765,
     cache_dir: str = "cache",
     open_browser: bool = True,
+    app: bool = False,
 ) -> None:
-    """Start the local DriveCycle Studio HTTP server."""
+    """Start the local DriveCycle Studio HTTP server.
+
+    With `app`, it behaves like a desktop program: it stops when its last browser window is closed, a second
+    start opens the one already running, and a port in use by another program is stepped over.
+    """
     state = _StudioState(cache_dir=cache_dir)
-    server = ThreadingHTTPServer((host, port), _make_handler(state, bind_host=host))
-    url = f"http://{host}:{port}"
+    window = AppWindowWatch() if app else None
+    handler = _make_handler(state, bind_host=host, window=window)
+    server: _StudioServer | None = None
+    for candidate in range(port, min(port + _APP_PORT_TRIES, 65536) if app else port + 1):
+        try:
+            server = _StudioServer((host, candidate), handler)
+            break
+        except OSError as exc:
+            if not app:
+                if exc.errno in (errno.EADDRINUSE, errno.EACCES):
+                    raise ValueError(f"Port {port} is already in use or not allowed; choose another with --port.") from exc
+                raise
+            url = f"http://{host}:{candidate}"
+            if is_same_studio(url, state.instance):
+                print(f"DriveCycle Studio is already running at {url}")
+                if open_browser:
+                    webbrowser.open(url)
+                return
+    if server is None:
+        raise ValueError(f"No free port between {port} and {port + _APP_PORT_TRIES - 1}; choose another with --port.")
+    server.window = window
+    url = f"http://{host}:{server.server_address[1]}"
     print(f"DriveCycle Studio running at {url} (serving {state.docs_dir})")
-    print("Press Ctrl+C to stop.")
+    print("Close its browser window, or press Ctrl+C here, to stop it." if app else "Press Ctrl+C to stop.", flush=True)
     if open_browser:
-        threading.Timer(0.6, lambda: webbrowser.open(url)).start()
+        # The socket is already listening, so a browser that asks early just waits for the loop to start
+        threading.Thread(target=webbrowser.open, args=(url,), daemon=True).start()
     try:
         server.serve_forever()
+    except AppWindowClosed:
+        print("Browser window closed: DriveCycle Studio has stopped.")
     except KeyboardInterrupt:
         print("\nShutting down DriveCycle Studio.")
     finally:
         server.server_close()
+        state.stop_jobs()
 
 
 if __name__ == "__main__":
