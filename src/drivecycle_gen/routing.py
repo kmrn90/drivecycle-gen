@@ -239,7 +239,7 @@ def _turn_and_signal_penalty_s(
 
 def _route_elevations(provider: ElevationProvider, coords: list[tuple[float, float]], region: RegionSpec) -> np.ndarray:
     """Node elevations for a route; tells a DEM provider the region's altitude in case it must substitute terrain."""
-    if isinstance(provider, OpenTopoDataProvider):
+    if isinstance(provider, (OpenTopoDataProvider, MetroDetroitTerrainProvider)):
         return provider.get_elevations(coords, reference_elevation_m=region.reference_elevation_m)
     return provider.get_elevations(coords)
 

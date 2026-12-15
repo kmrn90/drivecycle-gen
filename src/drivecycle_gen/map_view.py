@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import json
 import math
+import warnings
 from pathlib import Path
 from typing import Any
 
 from drivecycle_gen.models import RegionSpec
+from drivecycle_gen.progress import SimulationCancelled
 from drivecycle_gen.regions import get_region
 from drivecycle_gen.routing import OSMnxRouteProvider, normalize_highway_type
 
@@ -112,28 +114,42 @@ def extract_vector_basemap(
     prov = provider or OSMnxRouteProvider(cache_dir=cache_dir)
     labels = REGION_LABELS.get(region.name, {"cities": [], "shields": []})
     graph_exists = (region.name in getattr(prov, "_graphs", {})) or prov.graph_path(region).exists()
+    # Corridor basemap without street lines: cities, highway shields, anchors and the bounding box
+    light_basemap: dict[str, Any] = {
+        "region": region.name,
+        "display_name": region.display_name,
+        "bbox": {"south": region.south, "north": region.north, "west": region.west, "east": region.east},
+        "layers": {"0": [], "1": [], "2": [], "3": []},
+        "anchors": [
+            {
+                "id": pt.id,
+                "name": pt.name,
+                "lat": pt.lat,
+                "lon": pt.lon,
+                "type": pt.location_type,
+                "charger_kw": pt.charger_kw,
+            }
+            for pt in region.anchors.values()
+        ],
+        "cities": labels["cities"],
+        "shields": labels["shields"],
+    }
     if not graph_exists and (region.north - region.south > 1.0 or region.east - region.west > 1.0):
-        return {
-            "region": region.name,
-            "display_name": region.display_name,
-            "bbox": {"south": region.south, "north": region.north, "west": region.west, "east": region.east},
-            "layers": {"0": [], "1": [], "2": [], "3": []},
-            "anchors": [
-                {
-                    "id": pt.id,
-                    "name": pt.name,
-                    "lat": pt.lat,
-                    "lon": pt.lon,
-                    "type": pt.location_type,
-                    "charger_kw": pt.charger_kw,
-                }
-                for pt in region.anchors.values()
-            ],
-            "cities": labels["cities"],
-            "shields": labels["shields"],
-        }
+        return light_basemap
 
-    G = prov.ensure_graph(region)
+    try:
+        G = prov.ensure_graph(region)
+    except SimulationCancelled:
+        raise
+    except Exception as exc:  # no cached street graph and the download failed (offline, Overpass down)
+        warnings.warn(
+            f"Could not load the street map for {region.name} ({type(exc).__name__}); the viewer is written "
+            "without background streets. Run it again with a network connection, or pass the --cache-dir "
+            "the trips were generated with.",
+            UserWarning,
+            stacklevel=2,
+        )
+        return light_basemap  # not cached: a later run can still fetch the real one
 
     layers: dict[str, list[list[list[float]]]] = {"0": [], "1": [], "2": [], "3": []}
     seen_undirected: set[tuple[int, int, int]] = set()

@@ -33,9 +33,27 @@ class MetroDetroitTerrainProvider(ElevationProvider):
     (~180 m at lat 42.33) up through Royal Oak/Troy (~200-225 m) to Auburn Hills /
     Rochester Hills (~280-295 m), plus gentle local undulations (<= ~1.5% grade).
     Useful when running fully offline without external DEM tiles.
+
+    The model only describes Metro Detroit. For a route with points outside it, `get_elevations` warns and
+    returns flat terrain at `reference_elevation_m` (the region's altitude) when one is given; the formula
+    is never applied to somewhere else as if it were that place's terrain.
     """
 
-    def get_elevations(self, coords: list[tuple[float, float]]) -> np.ndarray:
+    def get_elevations(self, coords: list[tuple[float, float]], reference_elevation_m: float | None = None) -> np.ndarray:
+        lat_min, lat_max, lon_min, lon_max = _METRO_DETROIT_BOUNDS
+        if reference_elevation_m is not None and not all(
+            lat_min <= lat <= lat_max and lon_min <= lon <= lon_max for lat, lon in coords
+        ):
+            if not getattr(self, "_warned_outside", False):
+                self._warned_outside = True  # once per provider, i.e. per run
+                warnings.warn(
+                    "The analytic elevation model only covers Metro Detroit; this route lies outside it, so flat "
+                    f"terrain at {float(reference_elevation_m):.0f} m is used (road grades are zero). "
+                    "Use the 'auto' or 'opentopodata' elevation source for real terrain.",
+                    ElevationFallbackWarning,
+                    stacklevel=3,
+                )
+            return np.full(len(coords), float(reference_elevation_m), dtype=float)
         elevs = np.empty(len(coords), dtype=float)
         for i, (lat, lon) in enumerate(coords):
             # Northward rise from Detroit River (~42.32) to Oakland County moraine (~42.71)

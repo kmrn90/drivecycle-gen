@@ -5,6 +5,8 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import re
+import shutil
 import sys
 import warnings
 from datetime import datetime, timedelta
@@ -115,6 +117,56 @@ def _warn_stopped_on_empty(events: list, label: str = "") -> int:
     return n
 
 
+def _warn_weather_fallback(ground_truth: dict, label: str = "") -> None:
+    """Say so on stderr when the requested live/historical weather could not be fetched."""
+    if not ground_truth.get("weather_fallback_used"):
+        return
+    print(
+        f"warning: {label}weather {ground_truth.get('weather_requested')!r} could not be fetched for all or part of "
+        f"the run; built-in climatology was used instead (the manifest records weather={ground_truth.get('weather')!r}).",
+        file=sys.stderr,
+    )
+
+
+def _warn_ignored_vehicle_flags(args: argparse.Namespace) -> None:
+    """Point out vehicle flags that cannot apply to the chosen vehicle type instead of dropping them silently."""
+    vtype = getattr(args, "vehicle_type", None)
+    if vtype is None:
+        return
+    ignored: list[str] = []
+    if vtype in ("ice", "hybrid"):
+        if getattr(args, "ev_range_mi", None) is not None:
+            ignored.append("--ev-range-mi (no plug-in battery)")
+        if getattr(args, "plug_in", None) is not None:
+            ignored.append("--plug-in (it does not plug in)")
+    if vtype == "bev" and getattr(args, "fuel_range_mi", None) is not None:
+        ignored.append("--fuel-range-mi (no fuel tank)")
+    for item in ignored:
+        print(f"warning: {item} is ignored for --vehicle-type {vtype}.", file=sys.stderr)
+
+
+def _check_fleet_out_dir(out_root: Path, driver_ids: list[str], clean: bool) -> None:
+    """Refuse to mix a new fleet with driver folders an earlier, larger run left in the same output folder."""
+    if not out_root.is_dir():
+        return
+    keep = set(driver_ids)
+    stale = sorted(
+        child for child in out_root.iterdir()
+        if child.is_dir() and re.fullmatch(r"driver_\d+", child.name) and child.name not in keep and (child / "schedule.json").exists()
+    )
+    if not stale:
+        return
+    names = ", ".join(c.name for c in stale[:6]) + (f" and {len(stale) - 6} more" if len(stale) > 6 else "")
+    if not clean:
+        raise ValueError(
+            f"Output folder {out_root} holds {len(stale)} driver folder(s) from an earlier fleet run that this run "
+            f"would not replace ({names}). Use a different --out, or pass --clean to delete them."
+        )
+    for child in stale:
+        shutil.rmtree(child)
+    print(f"Removed {len(stale)} driver folder(s) left by an earlier fleet run: {names}.", file=sys.stderr)
+
+
 def _parse_formats(raw: str) -> tuple[str, ...]:
     """Parse and validate comma-separated export formats."""
     fmts = tuple(dict.fromkeys(f.strip().lower() for f in raw.split(",") if f.strip()))
@@ -199,27 +251,37 @@ def _validate_common_args(args: argparse.Namespace) -> None:
         raise ValueError(f"--port must be in [1, 65535], got {args.port!r}.")
     if hasattr(args, "formats"):
         _parse_formats(args.formats)
+    _warn_ignored_vehicle_flags(args)
+
+
+_DWELL_UNIT_MIN: dict[str, float] = {
+    **dict.fromkeys(("h", "hr", "hrs", "hour", "hours"), 60.0),
+    **dict.fromkeys(("m", "min", "mins", "minute", "minutes"), 1.0),
+    **dict.fromkeys(("s", "sec", "secs", "second", "seconds"), 1.0 / 60.0),
+}
+_DWELL_PART_RE = re.compile(r"\s*([+-]?(?:\d+(?:\.\d*)?|\.\d+))\s*([a-z]+)\s*")
 
 
 def _parse_dwell_minutes(raw: str) -> float:
+    """Minutes from a dwell such as '25', '25m', '30 mins', '1.5h', '2hrs', '90s' or '1h30m'."""
     s = raw.strip().lower()
     if not s:
         raise ValueError("Empty stop dwell value.")
+    invalid = ValueError(
+        f"Invalid stop dwell {raw!r}: expected a duration such as '25m', '30 mins', '1.5h', '1h30m', '90s' or '0m'."
+    )
     try:
-        if s.endswith("hrs"):
-            val = float(s[:-3].strip()) * 60.0
-        elif s.endswith("hr"):
-            val = float(s[:-2].strip()) * 60.0
-        elif s.endswith("h"):
-            val = float(s[:-1].strip()) * 60.0
-        elif s.endswith("min"):
-            val = float(s[:-3].strip())
-        elif s.endswith("m"):
-            val = float(s[:-1].strip())
-        else:
-            val = float(s)
-    except ValueError as exc:
-        raise ValueError(f"Invalid stop dwell {raw!r}: expected minutes/hours (e.g. '25m', '1.5h', '0m').") from exc
+        val = float(s)  # a bare number is minutes
+    except ValueError:
+        val, pos, parts = 0.0, 0, 0
+        while pos < len(s):
+            m = _DWELL_PART_RE.match(s, pos)
+            if m is None or m.group(2) not in _DWELL_UNIT_MIN:
+                raise invalid from None
+            val += float(m.group(1)) * _DWELL_UNIT_MIN[m.group(2)]
+            pos, parts = m.end(), parts + 1
+        if parts == 0:
+            raise invalid from None
     if not math.isfinite(val):
         raise ValueError(f"Stop dwell must be finite, got {raw!r}.")
     if val < 0.0:
@@ -270,6 +332,12 @@ def parse_stop_spec(spec: str, region: RegionSpec, role: str = "stop") -> Waypoi
         if parts[1].lower() in _STOP_MODE_ALIASES:
             mode = _STOP_MODE_ALIASES[parts[1].lower()]
             explicit_mode = True
+        elif not any(ch.isdigit() for ch in parts[1]) and parts[1].lower() not in ("inf", "+inf", "-inf", "nan"):
+            # A word with no number in it was meant as a mode, not a dwell
+            raise ValueError(
+                f"Unknown stop mode {parts[1]!r} in {spec!r}. Valid: {sorted(set(_STOP_MODE_ALIASES.values()))} "
+                "(or give a dwell such as '25m')."
+            )
         else:
             dwell_min = _parse_dwell_minutes(parts[1])
     if len(parts) >= 3 and parts[2]:
@@ -328,10 +396,18 @@ def parse_stops_list(raw_stops: str, region: RegionSpec) -> list[WaypointStop]:
 
 def load_route_file(path: str | Path, default_region: str) -> tuple[RegionSpec, GeoPoint, list[WaypointStop], GeoPoint]:
     """Load a multi-stop itinerary JSON file."""
-    data = json.loads(Path(path).read_text())
+    try:
+        data = json.loads(Path(path).read_text())
+    except json.JSONDecodeError as exc:
+        raise ValueError(f"Route file {path} is not valid JSON: {exc}") from exc
+    if not isinstance(data, dict):
+        raise ValueError(f"Route file {path} must hold a JSON object with 'origin' and 'destination'.")
+    missing = [key for key in ("origin", "destination") if data.get(key) in (None, "")]
+    if missing:
+        raise ValueError(f"Route file {path} is missing required field(s): {', '.join(missing)}.")
     region = get_region(str(data.get("region", default_region)))
-    orig = parse_location(str(data["origin"]), region, "from")
-    dest = parse_location(str(data["destination"]), region, "to")
+    orig = _route_file_location(data["origin"], region, "from", path, "origin")
+    dest = _route_file_location(data["destination"], region, "to", path, "destination")
     stops: list[WaypointStop] = []
     for idx, item in enumerate(data.get("stops") or []):
         if isinstance(item, str):
@@ -339,7 +415,7 @@ def load_route_file(path: str | Path, default_region: str) -> tuple[RegionSpec, 
         elif isinstance(item, dict):
             if "location" not in item:
                 raise ValueError(f"Stop #{idx + 1} in route file {path} is missing required 'location' field.")
-            pt = parse_location(str(item["location"]), region, f"stop{idx + 1}")
+            pt = _route_file_location(item["location"], region, f"stop{idx + 1}", path, f"location of stop #{idx + 1}")
             explicit_mode = "mode" in item and item.get("mode") is not None
             if explicit_mode:
                 mode_raw = str(item["mode"]).strip().lower()
@@ -386,10 +462,41 @@ def load_route_file(path: str | Path, default_region: str) -> tuple[RegionSpec, 
     return region, orig, stops, dest
 
 
+def _anchor_key(anchor_id: str) -> str:
+    return re.sub(r"[\s\-]+", "_", anchor_id.strip().lower())
+
+
+def _route_file_location(value: object, region: RegionSpec, role: str, path: str | Path, what: str) -> GeoPoint:
+    """A route-file location: an anchor ID or 'lat,lon' string, a [lat, lon] pair, or a {"lat", "lon"} object."""
+    if isinstance(value, str):
+        return parse_location(value, region, role)
+    if isinstance(value, (list, tuple)) and len(value) == 2 and all(isinstance(v, (int, float)) and not isinstance(v, bool) for v in value):
+        return parse_location(f"{value[0]!r},{value[1]!r}", region, role)
+    if isinstance(value, dict):
+        lat = value.get("lat", value.get("latitude"))
+        lon = value.get("lon", value.get("lng", value.get("longitude")))
+        if isinstance(lat, (int, float)) and isinstance(lon, (int, float)) and not isinstance(lat, bool) and not isinstance(lon, bool):
+            pt = parse_location(f"{lat!r},{lon!r}", region, role)
+            updates = {k: str(value[k]) for k in ("id", "name") if value.get(k)}
+            return pt.model_copy(update=updates) if updates else pt
+    raise ValueError(
+        f"Invalid {what} {value!r} in route file {path}: expected an anchor ID, a 'lat,lon' string, "
+        'a [lat, lon] pair or a {"lat": ..., "lon": ...} object.'
+    )
+
+
 def parse_location(spec: str, region: RegionSpec, role: str) -> GeoPoint:
-    """Resolve an anchor ID or 'lat,lon' coordinate string into a GeoPoint."""
+    """Resolve an anchor ID or 'lat,lon' coordinate string into a GeoPoint.
+
+    Anchor IDs match regardless of case, surrounding spaces, or spaces/hyphens in place of underscores.
+    """
+    spec = spec.strip()
     if spec in region.anchors:
         return region.anchors[spec]
+    wanted = _anchor_key(spec)
+    for anchor_id, anchor in region.anchors.items():
+        if _anchor_key(anchor_id) == wanted:
+            return anchor
     parts = [s.strip() for s in spec.split(",")]
     if len(parts) == 2:
         try:
@@ -495,6 +602,7 @@ def _build_parser() -> argparse.ArgumentParser:
     fl.add_argument("--personas", default="", help="Optional comma-separated persona pool (default: all compatible with region).")
     fl.add_argument("--weather", default=None, choices=WEATHER_CHOICES, help="Ambient temp mode (default: date-driven climatology).")
     fl.add_argument("--condition", default="auto", choices=CONDITION_CHOICES, help="Road-surface weather condition (default: auto).")
+    fl.add_argument("--clean", action="store_true", help="Delete driver folders left in --out by an earlier fleet run with more drivers.")
     fl.add_argument("--towing-share", type=float, default=0.0, help="Fraction of fleet drivers towing trailers (0.0-1.0).")
     fl.add_argument("--elevation", default="auto", choices=["auto", "analytic", "opentopodata"], help="Elevation source.")
     fl.add_argument("--dt", type=float, default=0.05, help="Output sample step in seconds.")
@@ -656,6 +764,7 @@ def _dispatch(args: argparse.Namespace) -> int:
                 f"{len(trips)} legs ({sum(t.distance_km for t in trips):.1f} km) + {len(soaks)} stops"
             )
             _warn_stopped_on_empty(generated.manifest.events)
+            _warn_weather_fallback(generated.manifest.ground_truth)
             print(f"Manifest written to {manifest_path}")
             if args.make_map:
                 map_prov = provider if isinstance(provider, OSMnxRouteProvider) else None
@@ -760,6 +869,7 @@ def _dispatch(args: argparse.Namespace) -> int:
             f"T={metrics['amb_temp_mean_c']:.1f} C{range_str}"
         )
         _warn_stopped_on_empty(generated.manifest.events)
+        _warn_weather_fallback(generated.manifest.ground_truth)
         print(f"Manifest written to {manifest_path}")
         if args.make_map:
             map_prov = provider if isinstance(provider, OSMnxRouteProvider) else None
@@ -778,6 +888,9 @@ def _dispatch(args: argparse.Namespace) -> int:
         start_dt = _parse_iso_datetime(args.start_date, "--start-date")
         formats = _parse_formats(args.formats)
         vspec = _vehicle_from_args(args, always_build=False)
+        out_root = Path(args.out)
+        # Checked before the fleet is generated so a long run is not thrown away at the export step
+        _check_fleet_out_dir(out_root, [f"driver_{idx:03d}" for idx in range(1, args.drivers + 1)], clean=args.clean)
         fleet: GeneratedFleet = generate_fleet(
             region=region,
             route_provider=provider,
@@ -795,7 +908,6 @@ def _dispatch(args: argparse.Namespace) -> int:
             cache_dir=args.cache_dir,
             workers=args.workers,
         )
-        out_root = Path(args.out)
         out_root.mkdir(parents=True, exist_ok=True)
         for did, sched in fleet.schedules.items():
             export_schedule(
@@ -817,6 +929,7 @@ def _dispatch(args: argparse.Namespace) -> int:
         )
         for did, sched in fleet.schedules.items():
             _warn_stopped_on_empty(sched.manifest.events, label=f"{did} ")
+        _warn_weather_fallback(fleet.fleet_manifest.get("ground_truth") or fleet.fleet_manifest)
         print(f"Fleet manifest written to {fm_path}")
         return 0
 
@@ -908,6 +1021,7 @@ def _dispatch(args: argparse.Namespace) -> int:
                 + (f" | source={sgt['station_source']}" if "station_source" in sgt else "")
             )
         _warn_stopped_on_empty(generated.manifest.events)
+        _warn_weather_fallback(generated.manifest.ground_truth)
         print(f"Manifest written to {manifest_path}")
         if args.make_map:
             map_prov = provider if isinstance(provider, OSMnxRouteProvider) else None
@@ -955,6 +1069,7 @@ def _dispatch(args: argparse.Namespace) -> int:
         total_km = sum(t.distance_km for t in trips)
         print(f"Generated {len(trips)} trips ({total_km:.1f} km total) and {len(soaks)} soaks ({len(plug_soaks)} plugged in)")
         _warn_stopped_on_empty(generated.manifest.events)
+        _warn_weather_fallback(generated.manifest.ground_truth)
         print(f"Manifest written to {manifest_path}")
         return 0
 

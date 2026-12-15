@@ -4349,3 +4349,129 @@ def test_regression_custom_regions_use_the_elevation_their_climate_normals_hold_
     # Denver sits between a Great Lakes and a Front Range station here, so it is blended, but no longer ~9 degC low
     in_denver = corridor.temperature_at(july_3pm, elevation_m=denver[2], lat=denver[0], lon=denver[1])
     assert abs(in_denver - temp_c(curated, "climatology")) < 4.5
+
+
+def test_regression_cli_stop_and_route_file_inputs_keep_the_users_intent(tmp_path: Path) -> None:
+    """Dwell units, anchor spelling and route-file locations are read as written instead of rejected or dropped."""
+    import json
+
+    import pytest
+
+    from drivecycle_gen.cli import _parse_dwell_minutes, load_route_file, parse_location, parse_stop_spec
+    from drivecycle_gen.regions import METRO_DETROIT_NORTH as region
+
+    for text, minutes in {
+        "25": 25.0, "25m": 25.0, "5 min": 5.0, "30 mins": 30.0, "5mins": 5.0, "2hrs": 120.0, "1.5h": 90.0,
+        "90s": 1.5, "1h30m": 90.0, "2 hours 15 minutes": 135.0, "0m": 0.0,
+    }.items():
+        assert _parse_dwell_minutes(text) == pytest.approx(minutes), text
+    for text in ("bogus", "5x", "1h30", "m", "inf", "-5m", ""):
+        with pytest.raises(ValueError):
+            _parse_dwell_minutes(text)
+
+    assert parse_stop_spec("troy_office:30 mins", region).dwell_min == 30.0
+    assert parse_stop_spec("troy_office:park", region).mode == "park"
+    with pytest.raises(ValueError, match="Unknown stop mode 'bogus'"):
+        parse_stop_spec("troy_office:bogus", region)
+
+    # Anchor IDs match whatever the case, padding, or spaces/hyphens for underscores
+    home = region.anchors["royal_oak_home"]
+    for spelling in (" Royal_Oak_Home ", "ROYAL_OAK_HOME", "royal oak home", "royal-oak-home"):
+        assert parse_location(spelling, region, "from") is home, spelling
+    with pytest.raises(ValueError, match="Could not parse"):
+        parse_location("royal_oak_hom", region, "from")
+
+    def route_file(payload) -> Path:
+        path = tmp_path / "route.json"
+        path.write_text(payload if isinstance(payload, str) else json.dumps(payload))
+        return path
+
+    # A route file may give a location as an anchor, a 'lat,lon' string, a [lat, lon] pair or a {lat, lon} object
+    _, orig, stops, dest = load_route_file(route_file({
+        "origin": [42.5048, -83.1642],
+        "destination": {"lat": 42.6875, "lon": -83.2341, "name": "Office"},
+        "stops": ["Troy_Office:5 min", {"location": [42.55, -83.2], "dwell_min": 10}],
+    }), "metro_detroit_north")
+    assert (orig.lat, orig.lon) == (42.5048, -83.1642)
+    assert (dest.lat, dest.lon, dest.name) == (42.6875, -83.2341, "Office")
+    assert stops[0].point is region.anchors["troy_office"] and stops[0].dwell_min == 5.0
+    assert (stops[1].point.lat, stops[1].point.lon, stops[1].dwell_min) == (42.55, -83.2, 10.0)
+
+    with pytest.raises(ValueError, match="missing required field.*origin"):
+        load_route_file(route_file({"destination": "auburn_hills_office"}), "metro_detroit_north")
+    with pytest.raises(ValueError, match="route.json is not valid JSON"):
+        load_route_file(route_file('{"origin": "royal_oak_home", '), "metro_detroit_north")
+    with pytest.raises(ValueError, match="Invalid origin"):
+        load_route_file(route_file({"origin": [42.5, -83.1, 7], "destination": "auburn_hills_office"}), "metro_detroit_north")
+    with pytest.raises(ValueError, match="Out-of-range"):
+        load_route_file(route_file({"origin": [91, 181], "destination": "auburn_hills_office"}), "metro_detroit_north")
+
+
+def test_regression_cli_says_when_it_drops_or_replaces_something(tmp_path: Path, capsys) -> None:
+    """Stale fleet folders, ignored vehicle flags, weather fallbacks and missing basemaps are reported, not silent."""
+    import argparse
+    import warnings
+
+    import pytest
+
+    from drivecycle_gen import cli
+    from drivecycle_gen.elevation import ElevationFallbackWarning, MetroDetroitTerrainProvider
+    from drivecycle_gen.map_view import extract_vector_basemap
+    from drivecycle_gen.regions import METRO_DETROIT_NORTH
+    from drivecycle_gen.routing import OSMnxRouteProvider
+
+    # A smaller fleet must not be written next to an earlier run's extra drivers
+    out = tmp_path / "fleet"
+    for name in ("driver_001", "driver_002", "driver_003"):
+        (out / name).mkdir(parents=True)
+        (out / name / "schedule.json").write_text("{}")
+    (out / "notes").mkdir()
+    (out / "driver_notes.txt").write_text("mine")
+    with pytest.raises(ValueError, match=r"2 driver folder\(s\).*driver_002, driver_003.*--clean"):
+        cli._check_fleet_out_dir(out, ["driver_001"], clean=False)
+    assert (out / "driver_003" / "schedule.json").exists(), "a refused run deletes nothing"
+    cli._check_fleet_out_dir(out, ["driver_001", "driver_002", "driver_003"], clean=False)  # same fleet size: fine
+    cli._check_fleet_out_dir(out, ["driver_001"], clean=True)
+    assert sorted(p.name for p in out.iterdir()) == ["driver_001", "driver_notes.txt", "notes"]
+    assert "Removed 2 driver folder(s)" in capsys.readouterr().err
+    assert cli.main(["fleet", "--drivers", "0", "--out", str(out)]) == 2  # still validated before anything is touched
+    capsys.readouterr()
+
+    # Vehicle flags that cannot apply to the chosen type are pointed out
+    cli._warn_ignored_vehicle_flags(argparse.Namespace(vehicle_type="ice", ev_range_mi=300.0, plug_in="every_day", fuel_range_mi=400.0))
+    err = capsys.readouterr().err
+    assert "--ev-range-mi" in err and "--plug-in" in err and "--fuel-range-mi" not in err
+    cli._warn_ignored_vehicle_flags(argparse.Namespace(vehicle_type="bev", ev_range_mi=300.0, plug_in="every_day", fuel_range_mi=400.0))
+    err = capsys.readouterr().err
+    assert "--fuel-range-mi" in err and "--ev-range-mi" not in err
+    cli._warn_ignored_vehicle_flags(argparse.Namespace(vehicle_type=None, ev_range_mi=300.0, plug_in=None, fuel_range_mi=None))
+    assert capsys.readouterr().err == ""
+
+    # A weather fallback is said out loud as well as recorded
+    cli._warn_weather_fallback({"weather": "climatology", "weather_requested": "historical", "weather_fallback_used": True})
+    assert "'historical' could not be fetched" in capsys.readouterr().err
+    cli._warn_weather_fallback({"weather": "nasa_power", "weather_requested": "historical", "weather_fallback_used": False})
+    assert capsys.readouterr().err == ""
+
+    # The analytic terrain model describes Metro Detroit only
+    terrain = MetroDetroitTerrainProvider()
+    detroit = [(42.50, -83.16), (42.68, -83.23)]
+    colorado = [(39.74, -105.51), (39.70, -105.70)]
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        inside = terrain.get_elevations(detroit, reference_elevation_m=195.0)
+    assert inside[1] - inside[0] > 20.0, "inside Metro Detroit the modelled climb is kept"
+    with pytest.warns(ElevationFallbackWarning, match="only covers Metro Detroit.*1609 m"):
+        outside = terrain.get_elevations(colorado, reference_elevation_m=1609.0)
+    assert list(outside) == [1609.0, 1609.0]
+
+    # map-view without a cached street graph and without a network still writes a viewer, and says what is missing
+    class OfflineProvider(OSMnxRouteProvider):
+        def ensure_graph(self, region):
+            raise ConnectionError("no network")
+
+    cache = tmp_path / "cache"
+    with pytest.warns(UserWarning, match="Could not load the street map"):
+        basemap = extract_vector_basemap(METRO_DETROIT_NORTH, cache_dir=cache, provider=OfflineProvider(cache_dir=cache))
+    assert basemap["layers"] == {"0": [], "1": [], "2": [], "3": []} and len(basemap["anchors"]) == len(METRO_DETROIT_NORTH.anchors)
+    assert not (cache / "metro_detroit_north_basemap.json").exists(), "the stand-in basemap is not cached"
