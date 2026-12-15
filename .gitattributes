@@ -1,0 +1,4 @@
+# The launchers only run with the line endings of the system they are for
+*.bat      text eol=crlf
+*.command  text eol=lf
+*.sh       text eol=lf

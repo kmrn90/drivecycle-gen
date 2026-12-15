@@ -125,8 +125,11 @@ DRIVING_STYLES: dict[str, DrivingStyle] = {
 
 STYLE_ALIASES: dict[str, str] = {
     "gentle": "calm",
-    "mixed": "moderate",
 }
+
+# Names that ask for a driver drawn from the 25/55/20% calm/moderate/aggressive mix. "mixed" used to be
+# an alias for the moderate driver, which is not a mix.
+SAMPLED_STYLE_NAMES: tuple[str, ...] = ("sample", "mixed")
 
 TRAFFIC_PROFILES: dict[str, TrafficProfile] = {
     "free_flow": TrafficProfile(
@@ -401,7 +404,7 @@ def synthesize_drive_cycle(
     if rng is None:
         rng = np.random.default_rng(0)
     if isinstance(style, str):
-        style = sample_driver_style(rng) if style == "sample" else get_driving_style(style)
+        style = sample_driver_style(rng) if style in SAMPLED_STYLE_NAMES else get_driving_style(style)
 
     forced_traffic: TrafficProfile | None = None
     if isinstance(traffic, str):

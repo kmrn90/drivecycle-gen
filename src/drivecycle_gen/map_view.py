@@ -8,6 +8,7 @@ import warnings
 from pathlib import Path
 from typing import Any
 
+from drivecycle_gen.cachefile import read_json_cache, write_json_cache
 from drivecycle_gen.models import RegionSpec
 from drivecycle_gen.progress import SimulationCancelled
 from drivecycle_gen.regions import get_region
@@ -87,6 +88,15 @@ REGION_LABELS: dict[str, dict[str, Any]] = {
 }
 
 
+def _file_stamp(path: Path) -> str:
+    """Size and modification time of a file as text; empty when the file is not there."""
+    try:
+        st = path.stat()
+    except OSError:
+        return ""
+    return f"{st.st_size}:{st.st_mtime_ns}"
+
+
 def _simplify_polyline(coords: list[tuple[float, float]], max_pts: int = 8) -> list[list[float]]:
     if len(coords) <= max_pts:
         return [[round(lat, 5), round(lon, 5)] for lat, lon in coords]
@@ -101,19 +111,29 @@ def extract_vector_basemap(
     cache_dir: Path | str = "cache",
     provider: OSMnxRouteProvider | None = None,
     force: bool = False,
+    allow_download: bool = False,
 ) -> dict[str, Any]:
     """Extract and cache a compact vector road basemap (motorway..secondary) from the OSMnx graph.
 
     Falls back to a lightweight corridor basemap (cities, highway shields, bounding box)
     for multi-state road-trip regions that do not have a local OSMnx `.graphml` cache.
+    The street graph is only read from the cache (or the provider's memory): drawing a background is no
+    reason to download a whole region from OpenStreetMap unless `allow_download` asks for it.
     """
     cache_path = Path(cache_dir) / f"{region.name}_basemap.json"
-    if cache_path.exists() and not force:
-        return json.loads(cache_path.read_text())
-
     prov = provider or OSMnxRouteProvider(cache_dir=cache_dir)
+    # The basemap is cut from the street graph file. It records which file it came from (size and time), so
+    # a graph downloaded again later gets a new basemap instead of the old one for ever.
+    graph_stamp = _file_stamp(prov.graph_path(region))
+    if not force:
+        cached = read_json_cache(cache_path)
+        if isinstance(cached, dict) and isinstance(cached.get("layers"), dict):
+            if not graph_stamp or cached.get("graph_stamp") == graph_stamp:
+                return cached
+
     labels = REGION_LABELS.get(region.name, {"cities": [], "shields": []})
-    graph_exists = (region.name in getattr(prov, "_graphs", {})) or prov.graph_path(region).exists()
+    loaded_graphs = getattr(prov, "_graphs", {})
+    graph_exists = (region.name in loaded_graphs) or prov.graph_path(region).exists()
     # Corridor basemap without street lines: cities, highway shields, anchors and the bounding box
     light_basemap: dict[str, Any] = {
         "region": region.name,
@@ -136,6 +156,15 @@ def extract_vector_basemap(
     }
     if not graph_exists and (region.north - region.south > 1.0 or region.east - region.west > 1.0):
         return light_basemap
+    if not (graph_exists or "__injected__" in loaded_graphs or allow_download):
+        warnings.warn(
+            f"No cached street map for {region.name} in {Path(cache_dir)}; the viewer is written without "
+            "background streets. Pass the --cache-dir the trips were generated with, or --download-streets "
+            "to fetch the streets from OpenStreetMap.",
+            UserWarning,
+            stacklevel=2,
+        )
+        return light_basemap  # not cached: a later run with the street graph gets the real one
 
     try:
         G = prov.ensure_graph(region)
@@ -152,15 +181,21 @@ def extract_vector_basemap(
         return light_basemap  # not cached: a later run can still fetch the real one
 
     layers: dict[str, list[list[list[float]]]] = {"0": [], "1": [], "2": [], "3": []}
-    seen_undirected: set[tuple[int, int, int]] = set()
+    seen_undirected: set[tuple[int, int, int, int]] = set()
 
     for u, v, data in G.edges(data=True):
         hw = normalize_highway_type(data.get("highway"))
         tier = BASEMAP_TIERS.get(hw)
         if tier is None:
             continue
-        # Deduplicate reverse edges on two-way roads to keep basemap lean and crisp
-        edge_sig = (min(int(u), int(v)), max(int(u), int(v)), tier) if isinstance(u, int) and isinstance(v, int) else None
+        # Deduplicate reverse edges on two-way roads to keep basemap lean and crisp. The length is part of
+        # the signature: two different roads between the same pair of junctions are both drawn.
+        edge_len = int(round(float(data.get("length") or 0.0)))
+        edge_sig = (
+            (min(int(u), int(v)), max(int(u), int(v)), tier, edge_len)
+            if isinstance(u, int) and isinstance(v, int)
+            else None
+        )
         if edge_sig is not None:
             if edge_sig in seen_undirected:
                 continue
@@ -181,6 +216,7 @@ def extract_vector_basemap(
         "region": region.name,
         "display_name": region.display_name,
         "bbox": {"south": region.south, "north": region.north, "west": region.west, "east": region.east},
+        "graph_stamp": graph_stamp,
         "layers": layers,
         "anchors": [
             {
@@ -196,9 +232,45 @@ def extract_vector_basemap(
         "cities": labels["cities"],
         "shields": labels["shields"],
     }
-    cache_path.parent.mkdir(parents=True, exist_ok=True)
-    cache_path.write_text(json.dumps(basemap, separators=(",", ":")))
+    write_json_cache(cache_path, basemap, separators=(",", ":"))
     return basemap
+
+
+def _region_for_viewer(name: str, trips: list[dict[str, Any]]) -> RegionSpec:
+    """The region a manifest names; for a custom map route or a city fleet, one framed around its trips.
+
+    Those regions are built on the fly (`custom_bbox_...`, `city_fleet_...`) and are not in the built-in
+    table, so they are rebuilt here from where the trips actually went.
+    """
+    try:
+        return get_region(name)
+    except KeyError:
+        pass
+    lats: list[float] = []
+    lons: list[float] = []
+    for trip in trips:
+        trace = trip.get("trace") or {}
+        lats.extend(float(v) for v in trace.get("lat") or [])
+        lons.extend(float(v) for v in trace.get("lon") or [])
+    if not lats or len(lats) != len(lons):
+        raise ValueError(
+            f"Region {name!r} is not a built-in region and its trips carry no GPS trace to frame the map with."
+        )
+    pad_lat = max(0.01, 0.05 * (max(lats) - min(lats)))
+    pad_lon = max(0.0125, 0.05 * (max(lons) - min(lons)))
+    if name.startswith("city_fleet_"):
+        display = f"City Fleet · {name.removeprefix('city_fleet_').replace('_', ' ').title()}"
+    else:
+        display = "Custom Map Route"
+    return RegionSpec(
+        name=name,
+        display_name=display,
+        north=max(lats) + pad_lat,
+        south=min(lats) - pad_lat,
+        east=max(lons) + pad_lon,
+        west=min(lons) - pad_lon,
+        anchors={},
+    )
 
 
 def build_map_viewer_html(
@@ -206,6 +278,7 @@ def build_map_viewer_html(
     cache_dir: Path | str = "cache",
     provider: OSMnxRouteProvider | None = None,
     max_trips: int | None = None,
+    allow_download: bool = False,
 ) -> str:
     """Build a self-contained Google/Apple Maps-style HTML viewer for a generated schedule or fleet."""
     root = Path(schedule_dir)
@@ -224,8 +297,11 @@ def build_map_viewer_html(
             geo_rel = ev.get("cycle_files", {}).get("geo")
             if not geo_rel:
                 continue
+            if max_trips is not None and len(trips_payload) + len(collected) >= max_trips:
+                break
             geo_path = base_dir / geo_rel
             if not geo_path.exists():
+                missing_geo.append(str(geo_rel))
                 continue
             geo = json.loads(geo_path.read_text())
             gt = ev.get("ground_truth", {})
@@ -245,22 +321,21 @@ def build_map_viewer_html(
                     "trace": geo["trace"],
                 }
             )
-            if max_trips is not None and len(trips_payload) + len(collected) >= max_trips:
-                break
         return collected
 
+    if max_trips is not None and max_trips < 1:
+        raise ValueError(f"max_trips must be at least 1, got {max_trips}.")
+    missing_geo: list[str] = []
     trips_payload: list[dict[str, Any]] = []
     if sched_file.exists():
         manifest = json.loads(sched_file.read_text())
-        region = get_region(manifest["region"])
-        basemap = extract_vector_basemap(region, cache_dir=cache_dir, provider=provider)
+        region_name = str(manifest["region"])
         trips_payload.extend(_collect_schedule_trips(manifest, root))
         persona_label = manifest.get("ground_truth", {}).get("persona") or manifest.get("ground_truth", {}).get("mode", "")
         days_count = manifest["days"]
     elif fleet_file.exists():
         fleet_manifest = json.loads(fleet_file.read_text())
-        region = get_region(fleet_manifest["region"])
-        basemap = extract_vector_basemap(region, cache_dir=cache_dir, provider=provider)
+        region_name = str(fleet_manifest["region"])
         drivers = fleet_manifest.get("drivers") or []
         for d in drivers:
             if max_trips is not None and len(trips_payload) >= max_trips:
@@ -278,6 +353,15 @@ def build_map_viewer_html(
 
     if not trips_payload:
         raise ValueError(f"No geo trip traces found in {root}. Re-run generate/fleet to export *_geo.json files.")
+    if missing_geo:
+        warnings.warn(
+            f"{len(missing_geo)} trip(s) listed in the manifest have no map trace file and are left out of the "
+            f"viewer (first: {missing_geo[0]}).",
+            UserWarning,
+            stacklevel=2,
+        )
+    region = _region_for_viewer(region_name, trips_payload)
+    basemap = extract_vector_basemap(region, cache_dir=cache_dir, provider=provider, allow_download=allow_download)
 
     bundle = {
         "meta": {
@@ -307,8 +391,11 @@ def write_map_viewer(
     cache_dir: Path | str = "cache",
     provider: OSMnxRouteProvider | None = None,
     max_trips: int | None = None,
+    allow_download: bool = False,
 ) -> Path:
-    html = build_map_viewer_html(schedule_dir, cache_dir=cache_dir, provider=provider, max_trips=max_trips)
+    html = build_map_viewer_html(
+        schedule_dir, cache_dir=cache_dir, provider=provider, max_trips=max_trips, allow_download=allow_download
+    )
     out_path = Path(out_html)
     out_path.parent.mkdir(parents=True, exist_ok=True)
     out_path.write_text(html)
@@ -565,6 +652,14 @@ _HTML_TEMPLATE = r"""<!DOCTYPE html>
 
   function worldToScreen(wx, wy, w, h) {
     return [w * 0.5 + (wx - cam.cx) * cam.scale, h * 0.5 + (wy - cam.cy) * cam.scale];
+  }
+
+  // Zoom limits. A wide region is fitted at a scale far below 500, so a fixed [500, 90000] clamp made the
+  // first wheel notch jump 4-27x. The lower limit therefore follows the scale the view already has.
+  function clampScale(next, current) {
+    const lo = Math.min(500, current);
+    const hi = Math.max(90000, current);
+    return Math.max(lo, Math.min(hi, next));
   }
 
   function fitBounds(south, north, west, east, padFrac = 0.14) {
@@ -849,8 +944,8 @@ _HTML_TEMPLATE = r"""<!DOCTYPE html>
     document.documentElement.classList.toggle('light');
     drawMap();
   });
-  document.getElementById('zoomIn').addEventListener('click', () => { cam.scale *= 1.35; drawMap(); });
-  document.getElementById('zoomOut').addEventListener('click', () => { cam.scale /= 1.35; drawMap(); });
+  document.getElementById('zoomIn').addEventListener('click', () => { cam.scale = clampScale(cam.scale * 1.35, cam.scale); drawMap(); });
+  document.getElementById('zoomOut').addEventListener('click', () => { cam.scale = clampScale(cam.scale / 1.35, cam.scale); drawMap(); });
   document.getElementById('zoomReset').addEventListener('click', () => {
     fitBounds(BASE.bbox.south, BASE.bbox.north, BASE.bbox.west, BASE.bbox.east, 0.06);
     drawMap();
@@ -900,7 +995,7 @@ _HTML_TEMPLATE = r"""<!DOCTYPE html>
     const factor = e.deltaY < 0 ? 1.18 : 1 / 1.18;
     const wxBefore = cam.cx + (mx - rect.width * 0.5) / cam.scale;
     const wyBefore = cam.cy + (my - rect.height * 0.5) / cam.scale;
-    cam.scale = Math.max(500, Math.min(90000, cam.scale * factor));
+    cam.scale = clampScale(cam.scale * factor, cam.scale);
     cam.cx = wxBefore - (mx - rect.width * 0.5) / cam.scale;
     cam.cy = wyBefore - (my - rect.height * 0.5) / cam.scale;
     drawMap();

@@ -27,7 +27,8 @@ function extract(name) {
 }
 
 const NAMES = [
-  'SEGMENT_DEFAULT_ETW_LBS', 'STATIC_RUN_HINT',
+  'SEGMENT_DEFAULT_ETW_LBS', 'STATIC_RUN_HINT', 'KM_TO_MI', 'MI_TO_KM',
+  'isImp', 'distInputGet', 'distInputSet', 'setEvRangeUi', 'setAutoStopsUi',
   'getSelectedVehicleEtwLbs', 'ensureProfileRangeFields', 'setStatus', 'setCliText', 'refreshCliCommand',
   'applyViewerMode', 'loadPreset', 'runSimulation',
 ];
@@ -40,12 +41,12 @@ const parts = NAMES.map((name) => {
 const prelude = `
 var demoBundle = __bundle, appConfig = __bundle.config, isLive = false;
 var currentPayload = null, currentFleet = null;
-var activePresetId = null, activeMode = 'trip', preferredRegion = null, activeSimJob = null;
+var unitSystem = 'imperial', activePresetId = null, activeMode = 'trip', preferredRegion = null, activeSimJob = null;
 var originPt = null, destPt = null, customStops = [], pinsDirty = false, ptIdx = 0, hoverIdx = null;
 var __controls = { seedInput: { value: '83' } };
 function $(id) {
   if (!__controls[id]) {
-    const el = { value: '', checked: false, textContent: '', title: '', hidden: false, querySelector: () => null };
+    const el = { value: '', checked: false, textContent: '', title: '', hidden: false, dataset: {}, querySelector: () => null };
     el.classList = { add: () => { el.hidden = true; }, remove: () => { el.hidden = false; }, contains: () => el.hidden };
     __controls[id] = el;
   }

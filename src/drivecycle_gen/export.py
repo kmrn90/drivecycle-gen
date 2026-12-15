@@ -17,14 +17,28 @@ from drivecycle_gen.models import DriveCycle, SoakEventRecord, TripEventRecord
 from drivecycle_gen.scheduler import GeneratedFleet, GeneratedSchedule
 
 
-def export_cycle_npz(
-    cycle: DriveCycle,
-    path: Path | str,
-    grade_unit: Literal["percent", "fraction"] = "percent",
-) -> Path:
-    """Save a DriveCycle to compressed NumPy .npz format (including elevation & plug-in channels)."""
-    out_path = Path(path)
-    out_path.parent.mkdir(parents=True, exist_ok=True)
+def _channel(arr: np.ndarray | None, n: int) -> np.ndarray:
+    """A channel as float64, or zeros when the cycle does not carry it."""
+    return arr.astype(np.float64) if arr is not None else np.zeros(n, dtype=np.float64)
+
+
+# Optional channels, as (DriveCycle attribute, name in the file). The .mat name is the same with `cyc_` in front.
+_OPTIONAL_CHANNELS: tuple[tuple[str, str], ...] = (
+    ("wheel_power_kw", "wheel_power_kw"),
+    ("aux_power_kw", "aux_power_kw"),
+    ("battery_temp_c", "battery_temp_c"),
+    ("headwind_mps", "headwind_mps"),
+    ("crosswind_mps", "crosswind_mps"),
+    ("est_range_mi", "est_range_mi"),
+    ("ev_range_rem_mi", "ev_range_rem_mi"),
+    ("fuel_range_rem_mi", "fuel_range_rem_mi"),
+    ("energy_pct", "energy_pct"),
+    ("speed_limit_mps", "speed_limit"),
+)
+
+
+def _npz_payload(cycle: DriveCycle, grade_unit: Literal["percent", "fraction"]) -> dict[str, np.ndarray]:
+    """The arrays of a .npz export. One builder for the file and the in-memory writer, so they cannot drift."""
     grade = cycle.grade_pct if grade_unit == "percent" else (cycle.grade_pct / 100.0)
     n = len(cycle.time_s)
     payload: dict[str, np.ndarray] = {
@@ -32,53 +46,72 @@ def export_cycle_npz(
         "vel": cycle.vel_mps.astype(np.float64),
         "accel": cycle.accel_mps2.astype(np.float64),
         "grade": grade.astype(np.float64),
-        "elevation": (
-            cycle.elevation_m.astype(np.float64)
-            if cycle.elevation_m is not None
-            else np.zeros(n, dtype=np.float64)
-        ),
+        "elevation": _channel(cycle.elevation_m, n),
         "ambient_temp": cycle.ambient_temp_c.astype(np.float64),
-        "plugged_in": (
-            cycle.plugged_in.astype(np.float64)
-            if cycle.plugged_in is not None
-            else np.zeros(n, dtype=np.float64)
-        ),
-        "charger_kw": (
-            cycle.charger_kw.astype(np.float64)
-            if cycle.charger_kw is not None
-            else np.zeros(n, dtype=np.float64)
-        ),
-        "refueling": (
-            cycle.refueling.astype(np.float64)
-            if cycle.refueling is not None
-            else np.zeros(n, dtype=np.float64)
-        ),
+        "plugged_in": _channel(cycle.plugged_in, n),
+        "charger_kw": _channel(cycle.charger_kw, n),
+        "refueling": _channel(cycle.refueling, n),
         "dt": np.array([cycle.dt_s], dtype=np.float64),
+        # Says what `grade` holds, as the .mat's cyc_grade_unit does ("percent" or "fraction")
+        "grade_unit": np.array(grade_unit),
     }
-    if cycle.wheel_power_kw is not None:
-        payload["wheel_power_kw"] = cycle.wheel_power_kw.astype(np.float64)
-    if cycle.aux_power_kw is not None:
-        payload["aux_power_kw"] = cycle.aux_power_kw.astype(np.float64)
-    if cycle.battery_temp_c is not None:
-        payload["battery_temp_c"] = cycle.battery_temp_c.astype(np.float64)
-    if cycle.headwind_mps is not None:
-        payload["headwind_mps"] = cycle.headwind_mps.astype(np.float64)
-    if cycle.crosswind_mps is not None:
-        payload["crosswind_mps"] = cycle.crosswind_mps.astype(np.float64)
-    if cycle.est_range_mi is not None:
-        payload["est_range_mi"] = cycle.est_range_mi.astype(np.float64)
-    if cycle.ev_range_rem_mi is not None:
-        payload["ev_range_rem_mi"] = cycle.ev_range_rem_mi.astype(np.float64)
-    if cycle.fuel_range_rem_mi is not None:
-        payload["fuel_range_rem_mi"] = cycle.fuel_range_rem_mi.astype(np.float64)
-    if cycle.energy_pct is not None:
-        payload["energy_pct"] = cycle.energy_pct.astype(np.float64)
+    for attr, name in _OPTIONAL_CHANNELS:
+        arr = getattr(cycle, attr)
+        if arr is not None:
+            payload[name] = arr.astype(np.float64)
     if cycle.lat is not None and cycle.lon is not None:
         payload["lat"] = cycle.lat.astype(np.float64)
         payload["lon"] = cycle.lon.astype(np.float64)
-    if cycle.speed_limit_mps is not None:
-        payload["speed_limit"] = cycle.speed_limit_mps.astype(np.float64)
-    np.savez_compressed(out_path, **payload)
+    return payload
+
+
+def _mat_payload(cycle: DriveCycle, grade_unit: Literal["percent", "fraction"]) -> dict[str, object]:
+    """The variables of a .mat export (column vectors), carrying the same channels as the .npz."""
+    grade = cycle.grade_pct if grade_unit == "percent" else (cycle.grade_pct / 100.0)
+    n = len(cycle.time_s)
+
+    def col(arr: np.ndarray) -> np.ndarray:
+        return arr.reshape(-1, 1).astype(np.float64)
+
+    payload: dict[str, object] = {
+        "cyc_time": col(cycle.time_s),
+        "cyc_vel": col(cycle.vel_mps),
+        "cyc_accel": col(cycle.accel_mps2),
+        "cyc_grade": col(grade),
+        "cyc_elev": col(_channel(cycle.elevation_m, n)),
+        "cyc_amb_temp": col(cycle.ambient_temp_c),
+        "cyc_plugged_in": col(_channel(cycle.plugged_in, n)),
+        "cyc_charger_kw": col(_channel(cycle.charger_kw, n)),
+        "cyc_refueling": col(_channel(cycle.refueling, n)),
+        "cyc_dt": np.array([[cycle.dt_s]], dtype=np.float64),
+        "cyc_distance_m": np.array([[cycle.distance_m]], dtype=np.float64),
+        "cyc_duration_s": np.array([[cycle.duration_s]], dtype=np.float64),
+        "cyc_grade_unit": grade_unit,
+    }
+    for attr, name in _OPTIONAL_CHANNELS:
+        arr = getattr(cycle, attr)
+        if arr is not None:
+            payload[f"cyc_{name}"] = col(arr)
+    if cycle.lat is not None and cycle.lon is not None:
+        payload["cyc_lat"] = col(cycle.lat)
+        payload["cyc_lon"] = col(cycle.lon)
+    return payload
+
+
+def export_cycle_npz(
+    cycle: DriveCycle,
+    path: Path | str,
+    grade_unit: Literal["percent", "fraction"] = "percent",
+) -> Path:
+    """Save a DriveCycle to compressed NumPy .npz format (including elevation & plug-in channels).
+
+    Returns the file written. NumPy adds `.npz` to a name without it, so the returned path has it too.
+    """
+    out_path = Path(path)
+    if out_path.suffix != ".npz":
+        out_path = out_path.with_name(out_path.name + ".npz")
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    np.savez_compressed(out_path, **_npz_payload(cycle, grade_unit))
     return out_path
 
 
@@ -107,6 +140,9 @@ def export_cycle_geo_json(cycle: DriveCycle, path: Path | str, trace_step_s: flo
         json.dumps(
             {
                 "trip_id": cycle.trip_id,
+                # This file feeds the map viewer: its grade (`g`) is always in percent, whatever
+                # grade unit the cycle files beside it were exported with
+                "grade_unit": "percent",
                 "segments": cycle.route_segments_summary,
                 "trace": trace,
             },
@@ -124,58 +160,7 @@ def export_cycle_mat(
     """Save a DriveCycle to MATLAB .mat format as standard column vectors."""
     out_path = Path(path)
     out_path.parent.mkdir(parents=True, exist_ok=True)
-    grade = cycle.grade_pct if grade_unit == "percent" else (cycle.grade_pct / 100.0)
-    n = len(cycle.time_s)
-    mat_payload: dict[str, object] = {
-        "cyc_time": cycle.time_s.reshape(-1, 1).astype(np.float64),
-        "cyc_vel": cycle.vel_mps.reshape(-1, 1).astype(np.float64),
-        "cyc_accel": cycle.accel_mps2.reshape(-1, 1).astype(np.float64),
-        "cyc_grade": grade.reshape(-1, 1).astype(np.float64),
-        "cyc_elev": (
-            cycle.elevation_m.reshape(-1, 1).astype(np.float64)
-            if cycle.elevation_m is not None
-            else np.zeros((n, 1), dtype=np.float64)
-        ),
-        "cyc_amb_temp": cycle.ambient_temp_c.reshape(-1, 1).astype(np.float64),
-        "cyc_plugged_in": (
-            cycle.plugged_in.reshape(-1, 1).astype(np.float64)
-            if cycle.plugged_in is not None
-            else np.zeros((n, 1), dtype=np.float64)
-        ),
-        "cyc_charger_kw": (
-            cycle.charger_kw.reshape(-1, 1).astype(np.float64)
-            if cycle.charger_kw is not None
-            else np.zeros((n, 1), dtype=np.float64)
-        ),
-        "cyc_refueling": (
-            cycle.refueling.reshape(-1, 1).astype(np.float64)
-            if cycle.refueling is not None
-            else np.zeros((n, 1), dtype=np.float64)
-        ),
-        "cyc_dt": np.array([[cycle.dt_s]], dtype=np.float64),
-        "cyc_distance_m": np.array([[cycle.distance_m]], dtype=np.float64),
-        "cyc_duration_s": np.array([[cycle.duration_s]], dtype=np.float64),
-        "cyc_grade_unit": grade_unit,
-    }
-    if cycle.wheel_power_kw is not None:
-        mat_payload["cyc_wheel_power_kw"] = cycle.wheel_power_kw.reshape(-1, 1).astype(np.float64)
-    if cycle.aux_power_kw is not None:
-        mat_payload["cyc_aux_power_kw"] = cycle.aux_power_kw.reshape(-1, 1).astype(np.float64)
-    if cycle.battery_temp_c is not None:
-        mat_payload["cyc_battery_temp_c"] = cycle.battery_temp_c.reshape(-1, 1).astype(np.float64)
-    if cycle.headwind_mps is not None:
-        mat_payload["cyc_headwind_mps"] = cycle.headwind_mps.reshape(-1, 1).astype(np.float64)
-    if cycle.crosswind_mps is not None:
-        mat_payload["cyc_crosswind_mps"] = cycle.crosswind_mps.reshape(-1, 1).astype(np.float64)
-    if cycle.est_range_mi is not None:
-        mat_payload["cyc_est_range_mi"] = cycle.est_range_mi.reshape(-1, 1).astype(np.float64)
-    if cycle.ev_range_rem_mi is not None:
-        mat_payload["cyc_ev_range_rem_mi"] = cycle.ev_range_rem_mi.reshape(-1, 1).astype(np.float64)
-    if cycle.fuel_range_rem_mi is not None:
-        mat_payload["cyc_fuel_range_rem_mi"] = cycle.fuel_range_rem_mi.reshape(-1, 1).astype(np.float64)
-    if cycle.energy_pct is not None:
-        mat_payload["cyc_energy_pct"] = cycle.energy_pct.reshape(-1, 1).astype(np.float64)
-    savemat(out_path, mat_payload, do_compression=True)
+    savemat(out_path, _mat_payload(cycle, grade_unit), do_compression=True)
     return out_path
 
 
@@ -190,10 +175,16 @@ def stitch_continuous_cycle(
     with crisp 1 s boundary edges so `plugged_in`, `charger_kw`, and `refueling` transitions
     are razor-sharp while keeping 7-day files compact (~2-6 MB).
 
+    `soak_dt_s` must be a finite number of at least 1 second.
+
     Carries every signal the per-trip cycles do, including `ev_range_rem_mi`, `fuel_range_rem_mi`,
     `crosswind_mps`, `lat` and `lon`; while parked the vehicle holds its position and the ranges move
     only with charging and refuelling. Ambient temperature follows the soak's recorded profile.
     """
+    soak_step = float(soak_dt_s)
+    if not math.isfinite(soak_step) or soak_step < 1.0:
+        raise ValueError(f"soak_dt_s must be a finite number of at least 1 second, got {soak_dt_s!r}.")
+
     t0_wall = generated.manifest.start_time
     drive_dt = float(generated.manifest.dt_s)
     # A trip ends at the instant the next soak starts (and the reverse): samples closer than this are one
@@ -299,7 +290,7 @@ def stitch_continuous_cycle(
             # Exact wall-clock length: `duration_s` is rounded to 0.1 s, which left the soak's last sample
             # up to 50 ms before or after the first sample of the trip that follows it.
             dur = max(1.0, (ev.end_time - ev.start_time).total_seconds())
-            step = max(1.0, float(soak_dt_s))
+            step = soak_step
             # Build strictly increasing timestamps with crisp 1 s boundary edges for clean step transitions
             pts: list[float] = [0.0]
             if dur > 2.0:
@@ -313,6 +304,13 @@ def stitch_continuous_cycle(
                 pts.append(dur - 1.0)
             if dur > pts[-1] + 1e-6:
                 pts.append(dur)
+            # The charger switches off when the target is reached, usually between two soak samples.
+            # Sample that moment (and one second later), or the power stays on until the next sample:
+            # a 15 kWh stop on a 60 s grid integrated to 17.5 kWh.
+            chg_end_s = float(ev.ground_truth.get("charge_active_s", 0.0)) if (ev.plugged_in and ev.charger_kw > 0.0) else 0.0
+            if 0.0 < chg_end_s < dur:
+                pts = sorted({*pts, chg_end_s, min(dur, chg_end_s + 1.0)})
+                pts = [t for k, t in enumerate(pts) if k == 0 or t > pts[k - 1] + 1e-6]
             rel_t = np.asarray(pts, dtype=float)
             n = len(rel_t)
             frac = rel_t / max(dur, 1.0)
@@ -494,6 +492,11 @@ def export_schedule(
             stitched_files["csv"] = str(sp.relative_to(root))
         generated.manifest.ground_truth["stitched_cycle_files"] = stitched_files
         generated.manifest.ground_truth["soak_dt_s"] = soak_dt_s
+    else:
+        # Not written this time: an earlier export of the same schedule must not leave the manifest
+        # pointing at full_cycle files this folder does not have
+        generated.manifest.ground_truth.pop("stitched_cycle_files", None)
+        generated.manifest.ground_truth.pop("soak_dt_s", None)
 
     manifest_path = root / "schedule.json"
     manifest_path.write_text(generated.manifest.model_dump_json(indent=2))
@@ -545,61 +548,8 @@ def export_cycle_npz_bytes(
     grade_unit: Literal["percent", "fraction"] = "percent",
 ) -> bytes:
     """Serialize a DriveCycle to compressed NumPy .npz bytes in memory."""
-    grade = cycle.grade_pct if grade_unit == "percent" else (cycle.grade_pct / 100.0)
-    n = len(cycle.time_s)
-    payload: dict[str, np.ndarray] = {
-        "time": cycle.time_s.astype(np.float64),
-        "vel": cycle.vel_mps.astype(np.float64),
-        "accel": cycle.accel_mps2.astype(np.float64),
-        "grade": grade.astype(np.float64),
-        "elevation": (
-            cycle.elevation_m.astype(np.float64)
-            if cycle.elevation_m is not None
-            else np.zeros(n, dtype=np.float64)
-        ),
-        "ambient_temp": cycle.ambient_temp_c.astype(np.float64),
-        "plugged_in": (
-            cycle.plugged_in.astype(np.float64)
-            if cycle.plugged_in is not None
-            else np.zeros(n, dtype=np.float64)
-        ),
-        "charger_kw": (
-            cycle.charger_kw.astype(np.float64)
-            if cycle.charger_kw is not None
-            else np.zeros(n, dtype=np.float64)
-        ),
-        "refueling": (
-            cycle.refueling.astype(np.float64)
-            if cycle.refueling is not None
-            else np.zeros(n, dtype=np.float64)
-        ),
-        "dt": np.array([cycle.dt_s], dtype=np.float64),
-    }
-    if cycle.wheel_power_kw is not None:
-        payload["wheel_power_kw"] = cycle.wheel_power_kw.astype(np.float64)
-    if cycle.aux_power_kw is not None:
-        payload["aux_power_kw"] = cycle.aux_power_kw.astype(np.float64)
-    if cycle.battery_temp_c is not None:
-        payload["battery_temp_c"] = cycle.battery_temp_c.astype(np.float64)
-    if cycle.headwind_mps is not None:
-        payload["headwind_mps"] = cycle.headwind_mps.astype(np.float64)
-    if cycle.crosswind_mps is not None:
-        payload["crosswind_mps"] = cycle.crosswind_mps.astype(np.float64)
-    if cycle.est_range_mi is not None:
-        payload["est_range_mi"] = cycle.est_range_mi.astype(np.float64)
-    if cycle.ev_range_rem_mi is not None:
-        payload["ev_range_rem_mi"] = cycle.ev_range_rem_mi.astype(np.float64)
-    if cycle.fuel_range_rem_mi is not None:
-        payload["fuel_range_rem_mi"] = cycle.fuel_range_rem_mi.astype(np.float64)
-    if cycle.energy_pct is not None:
-        payload["energy_pct"] = cycle.energy_pct.astype(np.float64)
-    if cycle.lat is not None and cycle.lon is not None:
-        payload["lat"] = cycle.lat.astype(np.float64)
-        payload["lon"] = cycle.lon.astype(np.float64)
-    if cycle.speed_limit_mps is not None:
-        payload["speed_limit"] = cycle.speed_limit_mps.astype(np.float64)
     buf = io.BytesIO()
-    np.savez_compressed(buf, **payload)
+    np.savez_compressed(buf, **_npz_payload(cycle, grade_unit))
     return buf.getvalue()
 
 
@@ -607,60 +557,9 @@ def export_cycle_mat_bytes(
     cycle: DriveCycle,
     grade_unit: Literal["percent", "fraction"] = "percent",
 ) -> bytes:
-    """Serialize a DriveCycle to compressed MATLAB .mat bytes in memory."""
-    grade = cycle.grade_pct if grade_unit == "percent" else (cycle.grade_pct / 100.0)
-    n = len(cycle.time_s)
-    mat_payload: dict[str, object] = {
-        "cyc_time": cycle.time_s.reshape(-1, 1).astype(np.float64),
-        "cyc_vel": cycle.vel_mps.reshape(-1, 1).astype(np.float64),
-        "cyc_accel": cycle.accel_mps2.reshape(-1, 1).astype(np.float64),
-        "cyc_grade": grade.reshape(-1, 1).astype(np.float64),
-        "cyc_elev": (
-            cycle.elevation_m.reshape(-1, 1).astype(np.float64)
-            if cycle.elevation_m is not None
-            else np.zeros((n, 1), dtype=np.float64)
-        ),
-        "cyc_amb_temp": cycle.ambient_temp_c.reshape(-1, 1).astype(np.float64),
-        "cyc_plugged_in": (
-            cycle.plugged_in.reshape(-1, 1).astype(np.float64)
-            if cycle.plugged_in is not None
-            else np.zeros((n, 1), dtype=np.float64)
-        ),
-        "cyc_charger_kw": (
-            cycle.charger_kw.reshape(-1, 1).astype(np.float64)
-            if cycle.charger_kw is not None
-            else np.zeros((n, 1), dtype=np.float64)
-        ),
-        "cyc_refueling": (
-            cycle.refueling.reshape(-1, 1).astype(np.float64)
-            if cycle.refueling is not None
-            else np.zeros((n, 1), dtype=np.float64)
-        ),
-        "cyc_dt": np.array([[cycle.dt_s]], dtype=np.float64),
-        "cyc_distance_m": np.array([[cycle.distance_m]], dtype=np.float64),
-        "cyc_duration_s": np.array([[cycle.duration_s]], dtype=np.float64),
-        "cyc_grade_unit": grade_unit,
-    }
-    if cycle.wheel_power_kw is not None:
-        mat_payload["cyc_wheel_power_kw"] = cycle.wheel_power_kw.reshape(-1, 1).astype(np.float64)
-    if cycle.aux_power_kw is not None:
-        mat_payload["cyc_aux_power_kw"] = cycle.aux_power_kw.reshape(-1, 1).astype(np.float64)
-    if cycle.battery_temp_c is not None:
-        mat_payload["cyc_battery_temp_c"] = cycle.battery_temp_c.reshape(-1, 1).astype(np.float64)
-    if cycle.headwind_mps is not None:
-        mat_payload["cyc_headwind_mps"] = cycle.headwind_mps.reshape(-1, 1).astype(np.float64)
-    if cycle.crosswind_mps is not None:
-        mat_payload["cyc_crosswind_mps"] = cycle.crosswind_mps.reshape(-1, 1).astype(np.float64)
-    if cycle.est_range_mi is not None:
-        mat_payload["cyc_est_range_mi"] = cycle.est_range_mi.reshape(-1, 1).astype(np.float64)
-    if cycle.ev_range_rem_mi is not None:
-        mat_payload["cyc_ev_range_rem_mi"] = cycle.ev_range_rem_mi.reshape(-1, 1).astype(np.float64)
-    if cycle.fuel_range_rem_mi is not None:
-        mat_payload["cyc_fuel_range_rem_mi"] = cycle.fuel_range_rem_mi.reshape(-1, 1).astype(np.float64)
-    if cycle.energy_pct is not None:
-        mat_payload["cyc_energy_pct"] = cycle.energy_pct.reshape(-1, 1).astype(np.float64)
+    """Serialize a DriveCycle to MATLAB .mat bytes in memory."""
     buf = io.BytesIO()
-    savemat(buf, mat_payload, do_compression=True)
+    savemat(buf, _mat_payload(cycle, grade_unit), do_compression=True)
     return buf.getvalue()
 
 

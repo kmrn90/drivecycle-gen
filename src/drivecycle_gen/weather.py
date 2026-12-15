@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import json
 import math
 import threading
 import time
@@ -14,6 +13,7 @@ from pathlib import Path
 import numpy as np
 import requests
 
+from drivecycle_gen.cachefile import read_json_cache, write_json_cache
 from drivecycle_gen.models import WeatherCondition
 
 # Global physical temperature floor: never simulate colder than -30 degC
@@ -345,8 +345,8 @@ class OpenMeteoTemperatureProvider(TemperatureModel):
             return self._day_cache[date_str]
 
         cache_file = self.cache_dir / f"openmeteo_{self.lat:.2f}_{self.lon:.2f}_{date_str}.json"
-        if cache_file.exists():
-            cached = json.loads(cache_file.read_text())
+        cached = read_json_cache(cache_file)
+        if isinstance(cached, dict) and "temperature_2m" in cached:
             if cached.get("elevation") is not None:
                 self._grid_elev_m = float(cached["elevation"])
             temps = cached.get("temperature_2m")
@@ -373,7 +373,10 @@ class OpenMeteoTemperatureProvider(TemperatureModel):
             if not temps or len(temps) < 24 or any(v is None for v in temps[:24]):
                 raise ValueError("Incomplete hourly temperature response")
             temps_f = [float(v) for v in temps[:24]]
-            cache_file.write_text(json.dumps({"date": date_str, "elevation": self._grid_elev_m, "temperature_2m": temps_f}))
+            try:
+                write_json_cache(cache_file, {"date": date_str, "elevation": self._grid_elev_m, "temperature_2m": temps_f})
+            except OSError:
+                pass
             self._day_cache[date_str] = temps_f
             return temps_f
         except Exception:
@@ -526,11 +529,11 @@ class NasaPowerWeatherProvider(TemperatureModel):
 
         with _NASA_LOCK:
             data = _NASA_MEM_CACHE.get(cache_key)
-            if data is None and cache_file.exists():
-                try:
-                    data = json.loads(cache_file.read_text())
+            if data is None:
+                data = read_json_cache(cache_file)
+                if isinstance(data, dict) and "T2M" in data:
                     _NASA_MEM_CACHE[cache_key] = data
-                except Exception:
+                else:
                     data = None
 
         # Skip the remote request while this provider is cooling down after a recent failure
@@ -577,7 +580,7 @@ class NasaPowerWeatherProvider(TemperatureModel):
                 if data["T2M"]:
                     with _NASA_LOCK:
                         try:
-                            cache_file.write_text(json.dumps(data))
+                            write_json_cache(cache_file, data)
                         except Exception:
                             pass
                         _NASA_MEM_CACHE[cache_key] = data

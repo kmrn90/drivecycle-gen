@@ -7,8 +7,12 @@ automatically upgrading it from static demo mode to live local Python simulation
 
 from __future__ import annotations
 
+import errno
+import hashlib
 import json
+import math
 import mimetypes
+import os
 import socket
 import threading
 import time
@@ -19,18 +23,20 @@ from datetime import datetime, timedelta
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from socketserver import TCPServer
 from typing import Any
 from urllib.parse import parse_qs, urlparse
 
 import numpy as np
 
+from drivecycle_gen.app_window import AppWindowClosed, AppWindowWatch, hold_page_connection, is_same_studio
 from drivecycle_gen.city_fleet import build_city_fleet_region, expand_curated_fleet_region
 from drivecycle_gen.cli import parse_location, parse_stop_spec
 from drivecycle_gen.elevation import MetroDetroitTerrainProvider, OpenTopoDataProvider
-from drivecycle_gen.export import export_fleet_zip_bytes
+from drivecycle_gen.export import export_cycle_csv_bytes, export_fleet_zip_bytes, stitch_continuous_cycle
 from drivecycle_gen.fleet_stats import compute_fleet_analytics
 from drivecycle_gen.geocoding import geocode_search, reverse_geocode
-from drivecycle_gen.kinematics import DRIVING_STYLES, TRAFFIC_PROFILES, get_driving_style, sample_driver_style, synthesize_drive_cycle
+from drivecycle_gen.kinematics import DRIVING_STYLES, SAMPLED_STYLE_NAMES, TRAFFIC_PROFILES, get_driving_style, sample_driver_style, synthesize_drive_cycle
 from drivecycle_gen.models import DriveCycle, GeoPoint, RegionSpec, ScheduleManifest, SoakEventRecord, TripEventRecord, WaypointStop
 from drivecycle_gen.personas import DEFAULT_PLUG_IN_MIX, FLEET_ARCHETYPES, PERSONAS
 from drivecycle_gen.progress import ProgressReporter, SimulationCancelled, activate_progress
@@ -40,6 +46,7 @@ from drivecycle_gen.routing import (
     OSRMRouteProvider,
     RouteProvider,
     build_dynamic_bbox_region,
+    region_crosses_antimeridian,
     waypoints_span_km,
 )
 from drivecycle_gen.scheduler import GeneratedFleet, GeneratedSchedule, generate_fleet, generate_road_trip
@@ -49,19 +56,142 @@ from drivecycle_gen.weather import get_corridor_temperature_model, get_temperatu
 from drivecycle_gen.weather import SEASON_PRESETS, WEATHER_CONDITIONS, get_temperature_model
 
 _MAX_PROFILE_POINTS = 850
+# The largest request the page makes is a route with a few dozen stops: a few kB
+_MAX_POST_BYTES = 1_000_000
+
+_STOP_MODES = ("auto", "park", "charge", "refuel", "both", "hotel", "pass_through")
 
 
 def _locate_docs_dir() -> Path:
-    """Locate the `docs/` directory containing `index.html` and `demo_data.json`."""
+    """Locate the directory containing `index.html` and `demo_data.json`.
+
+    A checkout (or editable install) serves the repository's `docs/`. An installed wheel carries a copy
+    of the two files as `drivecycle_gen/ui/`, so `drivecycle-gen ui` works from any directory.
+    """
     here = Path(__file__).resolve()
     candidates = [
         here.parents[2] / "docs",
+        here.parent / "ui",
         Path.cwd() / "docs",
     ]
     for cand in candidates:
         if (cand / "index.html").exists():
             return cand
     return candidates[0]
+
+
+def _num(
+    body: dict[str, Any],
+    key: str,
+    default: float | None,
+    *,
+    lo: float | None = None,
+    hi: float | None = None,
+    gt: float | None = None,
+) -> float | None:
+    """A number from a request body, or `default` when the field is absent or empty.
+
+    Refuses anything that is not a finite number inside the stated range, naming the field. NaN and
+    infinity are valid for `float()` and used to travel through the simulator into the response, where
+    they are not valid JSON.
+    """
+    raw = body.get(key)
+    if raw is None or raw == "":
+        return default
+    try:
+        if isinstance(raw, bool):
+            raise TypeError
+        val = float(raw)
+    except (TypeError, ValueError):
+        raise ValueError(f"{key} must be a number, got {raw!r}.") from None
+    if not math.isfinite(val):
+        raise ValueError(f"{key} must be a finite number, got {raw!r}.")
+    if (lo is not None and val < lo) or (hi is not None and val > hi) or (gt is not None and val <= gt):
+
+        def fmt(bound: float) -> str:
+            return str(int(bound)) if bound == int(bound) else f"{bound:g}"
+
+        if gt is not None:
+            bounds = f"greater than {fmt(gt)}" + (f" and at most {fmt(hi)}" if hi is not None else "")
+        elif lo is not None and hi is not None:
+            bounds = f"in [{fmt(lo)}, {fmt(hi)}]"
+        elif lo is not None:
+            bounds = f"at least {fmt(lo)}"
+        else:
+            assert hi is not None
+            bounds = f"at most {fmt(hi)}"
+        raise ValueError(f"{key} must be {bounds}, got {raw!r}.")
+    return val
+
+
+def _int(body: dict[str, Any], key: str, default: int, *, lo: int, hi: int) -> int:
+    """A whole number from a request body within [lo, hi] (see `_num`)."""
+    val = _num(body, key, float(default), lo=float(lo), hi=float(hi))
+    assert val is not None
+    if val != int(val):
+        raise ValueError(f"{key} must be a whole number, got {body.get(key)!r}.")
+    return int(val)
+
+
+def _thermal_kwargs(body: dict[str, Any]) -> dict[str, Any]:
+    """The vehicle thermal settings of a request, validated against the ranges the vehicle model accepts."""
+    return {
+        "cold_idle_warmup_enabled": bool(body.get("cold_idle_warmup_enabled", True)),
+        "cold_idle_max_s": _num(body, "cold_idle_max_s", 120.0, lo=0.0, hi=300.0),
+        "cold_road_load_scale": _num(body, "cold_road_load_scale", 1.0, lo=0.0, hi=2.0),
+        "aux_cold_scale": _num(body, "aux_cold_scale", 1.0, lo=0.0, hi=40.0),
+        "aux_hot_scale": _num(body, "aux_hot_scale", 1.0, lo=0.0, hi=15.0),
+    }
+
+
+def _cli_tail(
+    body: dict[str, Any],
+    *,
+    load_factor: float | None,
+    trailer_lbs: float | None,
+    trailer_type: str,
+    cadence: str,
+    extra_notes: tuple[str, ...] = (),
+) -> str:
+    """The end of a "CLI equivalent": the load factor as simulated, then what the CLI cannot reproduce.
+
+    The UI has settings with no command-line flag (trailer aerodynamics, thermal tuning). They are listed
+    in a trailing shell comment, so the command still pastes and runs but does not claim to be the same run.
+    """
+    tail = f" --load-factor {round(float(load_factor), 3):g}" if load_factor is not None else ""
+    if cadence and cadence != "every_day":
+        tail += f" --plug-in {cadence}"
+    notes: list[str] = list(extra_notes)
+    if trailer_lbs:
+        notes.append(f"trailer {trailer_lbs:.0f} lb ({trailer_type}): its aerodynamic drag")
+    thermal = _thermal_kwargs(body)
+    changed = [
+        label
+        for label, key, default in (
+            ("cold idle warm-up off", "cold_idle_warmup_enabled", True),
+            ("cold idle limit", "cold_idle_max_s", 120.0),
+            ("cold road-load scale", "cold_road_load_scale", 1.0),
+            ("cold aux scale", "aux_cold_scale", 1.0),
+            ("hot aux scale", "aux_hot_scale", 1.0),
+        )
+        if thermal[key] != default
+    ]
+    if changed:
+        notes.append("thermal settings (" + ", ".join(changed) + ")")
+    if notes:
+        tail += "  # closest CLI command; not reproduced: " + "; ".join(notes)
+    return tail
+
+
+def _json_safe(obj: Any) -> Any:
+    """`obj` with every NaN / infinity replaced by None, so it can be sent as strict JSON."""
+    if isinstance(obj, float):
+        return obj if math.isfinite(obj) else None
+    if isinstance(obj, dict):
+        return {k: _json_safe(v) for k, v in obj.items()}
+    if isinstance(obj, (list, tuple)):
+        return [_json_safe(v) for v in obj]
+    return obj
 
 
 def _traffic_color_idx(ratio: float) -> int:
@@ -173,6 +303,9 @@ def serialize_schedule_for_ui(
 
             n_cyc = len(cyc.time_s)
             base_idx = np.linspace(0, n_cyc - 1, min(pts_per_leg, n_cyc)).astype(int)
+            # The fastest moment of the leg is always one of the plotted points: thinned evenly, the plot
+            # peaked below the "Peak" speed printed next to it
+            base_idx = np.unique(np.append(base_idx, int(np.argmax(cyc.vel_mps))))
             # Preserve exact stop-entry/exit and low-speed creep transitions so zoomed-in plots show true decel ramps
             if n_cyc > 4 and not dedupe_map_legs:
                 stopped = cyc.vel_mps < 0.15
@@ -562,12 +695,15 @@ class _StudioJob:
     status: str = "running"  # running | done | cancelled | error
     result: dict[str, Any] | None = None
     error: str | None = None
+    thread: threading.Thread | None = None
 
 
 class _StudioState:
     def __init__(self, cache_dir: str = "cache") -> None:
         self.cache_dir = cache_dir
         self.docs_dir = _locate_docs_dir()
+        # Tells this installation's server apart from another checkout's without giving away its path
+        self.instance = hashlib.sha256(str(self.docs_dir.resolve()).encode("utf-8")).hexdigest()[:16]
         self._lock = threading.Lock()
         self._jobs_lock = threading.Lock()
         self._providers: dict[str, RouteProvider] = {}
@@ -575,6 +711,31 @@ class _StudioState:
         self._active_job_id: str | None = None
         self._fleets: dict[str, tuple[GeneratedFleet, str, str]] = {}
         self._fleet_order: list[str] = []
+        # The last few trips / road trips at full resolution, so the page can export the real drive cycle
+        # (what it plots is a decimated profile)
+        self._runs: dict[str, tuple[GeneratedSchedule, str]] = {}
+        self._run_order: list[str] = []
+
+    def _remember_run(self, sched: GeneratedSchedule, label: str) -> str:
+        run_id = uuid.uuid4().hex[:10]
+        with self._jobs_lock:
+            self._runs[run_id] = (sched, label)
+            self._run_order.append(run_id)
+            while len(self._run_order) > 4:
+                self._runs.pop(self._run_order.pop(0), None)
+        return run_id
+
+    def export_run_csv(self, run_id: str) -> tuple[bytes, str] | None:
+        """The full-rate drive cycle of a recent trip (stops stitched in for a multi-leg trip) as CSV."""
+        with self._jobs_lock:
+            entry = self._runs.get(run_id)
+        if entry is None:
+            return None
+        sched, label = entry
+        cycles = list(sched.cycles.values())
+        has_soaks = any(isinstance(e, SoakEventRecord) for e in sched.manifest.events)
+        cycle = cycles[0] if (len(cycles) == 1 and not has_soaks) else stitch_continuous_cycle(sched)
+        return export_cycle_csv_bytes(cycle), f"drivecycle_{label}.csv"
 
     def get_provider(self, region_name: str = "metro_detroit_north", router: str = "auto") -> RouteProvider:
         use_osrm = router == "osrm" or (router == "auto" and region_name == "us_cross_country")
@@ -623,7 +784,9 @@ class _StudioState:
             span_km = waypoints_span_km(waypoints)
             if (high_detail_osmnx or router == "osmnx") and span_km <= 55.0:
                 dyn_reg = build_dynamic_bbox_region(waypoints, pad_deg=0.025, bottleneck_pool=all_bns)
-                return self.get_provider("custom_dem", router="osmnx"), dyn_reg, f"OSMnx · Local Street Graph ({span_km:.1f} km bbox)"
+                # A street graph cannot be downloaded for a box that runs across the antimeridian
+                if not region_crosses_antimeridian(dyn_reg):
+                    return self.get_provider("custom_dem", router="osmnx"), dyn_reg, f"OSMnx · Local Street Graph ({span_km:.1f} km bbox)"
 
         # Fast global road routing via cached OSRM + OpenTopoData DEM
         dyn_reg = build_dynamic_bbox_region(waypoints, pad_deg=0.05, bottleneck_pool=all_bns)
@@ -637,8 +800,10 @@ class _StudioState:
                     if anc_id in reg.anchors:
                         return reg.anchors[anc_id]
             if raw.get("lat") is not None and raw.get("lon") is not None:
-                lat = float(raw["lat"])
-                lon = float(raw["lon"])
+                lat = _num({f"{role} lat": raw["lat"]}, f"{role} lat", None, lo=-90.0, hi=90.0)
+                lon = _num({f"{role} lon": raw["lon"]}, f"{role} lon", None, lo=-180.0, hi=180.0)
+                if lat is None or lon is None:
+                    raise ValueError(f"Invalid {role} point specification: {raw!r}")
                 name = str(raw.get("name") or raw.get("label") or f"{lat:.4f}, {lon:.4f}").strip()
                 return GeoPoint(
                     id=f"{lat:.5f},{lon:.5f}",
@@ -662,13 +827,19 @@ class _StudioState:
         for idx, item in enumerate(raw_stops or []):
             if isinstance(item, str) and item.strip():
                 out.append(parse_stop_spec(item.strip(), region, role=f"stop{idx + 1}"))
-            elif isinstance(item, dict) and (item.get("location") or (item.get("lat") is not None and item.get("lon") is not None)):
+            elif isinstance(item, dict):
+                # `_parse_ui_point` understands an anchor id, coordinates or a location string, and raises
+                # for anything else. A stop given only as {"anchor_id": ...} used to be dropped without a word.
                 pt = self._parse_ui_point(item, region, f"stop{idx + 1}")
-                mode = str(item.get("mode", "auto"))
-                dwell = float(item["dwell_min"]) if item.get("dwell_min") not in (None, "") else None
+                mode = str(item.get("mode") or "auto")
+                if mode not in _STOP_MODES:
+                    raise ValueError(f"Unknown mode {mode!r} for stop #{idx + 1}; expected one of {', '.join(_STOP_MODES)}.")
+                dwell = _num(item, "dwell_min", None, lo=0.0, hi=7 * 24 * 60.0)
                 if mode == "pass_through" or (dwell is not None and dwell <= 0.0):
                     mode, dwell = "pass_through", 0.0
                 out.append(WaypointStop(point=pt, dwell_min=dwell, mode=mode))  # type: ignore[arg-type]
+            elif item not in (None, ""):
+                raise ValueError(f"Stop #{idx + 1} must be a location string or an object, got {item!r}.")
         return out
 
     def run_trip(self, body: dict[str, Any], progress: ProgressReporter | None = None) -> dict[str, Any]:
@@ -687,11 +858,11 @@ class _StudioState:
             traffic_val = None
         weather_mode = str(body.get("weather", "climatology"))
         condition = str(body.get("condition", "dry"))
-        load_factor = float(body.get("load_factor", 1.0))
-        seed = int(body.get("seed", 83))
+        load_factor = _num(body, "load_factor", 1.0, lo=1.0, hi=3.6)
+        seed = _int(body, "seed", 83, lo=0, hi=2**32 - 1)
         v_seg = str(body.get("vehicle_segment", "midsize_suv"))
         v_type = str(body.get("vehicle_type", "bev"))
-        ev_rng = float(body["ev_range_mi"]) if body.get("ev_range_mi") not in (None, "", 0, "0") else None
+        ev_rng = _num(body, "ev_range_mi", None, gt=0.0, hi=2000.0) if body.get("ev_range_mi") not in (None, "", 0, "0") else None
         cadence = str(body.get("plug_in_cadence", "every_day"))
         high_detail = bool(body.get("high_detail_osmnx", False))
         vspec = build_vehicle_spec(
@@ -699,13 +870,9 @@ class _StudioState:
             vehicle_type=v_type,  # type: ignore[arg-type]
             ev_range_mi=ev_rng,
             plug_in_cadence=cadence,  # type: ignore[arg-type]
-            cold_idle_warmup_enabled=bool(body.get("cold_idle_warmup_enabled", True)),
-            cold_idle_max_s=float(body.get("cold_idle_max_s", 120.0)),
-            cold_road_load_scale=float(body.get("cold_road_load_scale", 1.0)),
-            aux_cold_scale=float(body.get("aux_cold_scale", 1.0)),
-            aux_hot_scale=float(body.get("aux_hot_scale", 1.0)),
+            **_thermal_kwargs(body),
         )
-        trailer_lbs = float(body["trailer_weight_lbs"]) if body.get("trailer_weight_lbs") not in (None, "") else None
+        trailer_lbs = _num(body, "trailer_weight_lbs", None, lo=0.0, hi=12000.0)
         trailer_type = str(body.get("trailer_type") or "auto")
         if trailer_type not in ("auto", "flatbed", "boat_utility", "enclosed_camper", "tall_rv"):
             trailer_type = "auto"
@@ -802,15 +969,20 @@ class _StudioState:
                 f"drivecycle-gen trip --region {cli_reg} --from {orig.id} --to {dest.id}{cli_router_flag} "
                 f"--stops \"{';'.join(stop_cli_tokens)}\" "
                 f"--datetime {dt.strftime('%Y-%m-%dT%H:%M')} --style {style_name} --weather {weather_mode} "
-                f"--condition {condition} --load-factor {load_factor:.1f} --segment {v_seg} --vehicle-type {v_type} --seed {seed}"
+                f"--condition {condition} --segment {v_seg} --vehicle-type {v_type} --seed {seed}"
+                + (f" --ev-range-mi {ev_rng:g}" if ev_rng else "")
+                + (f" --traffic {traffic_val}" if traffic_val else "")
+                + f" --dt {sched.manifest.dt_s:g}"
+                + _cli_tail(body, load_factor=load_factor, trailer_lbs=trailer_lbs, trailer_type=trailer_type, cadence=cadence)
             )
             payload = serialize_schedule_for_ui(sched, title=f"{orig.name} → {dest.name}", cli_command=cmd)
             payload["router_used"] = router_used
+            payload["run_id"] = self._remember_run(sched, cli_reg)
             if progress is not None:
                 progress.report(100.0, "Complete", force=True)
             return payload
 
-        style_obj = sample_driver_style(rng) if style_name == "sample" else get_driving_style(style_name)
+        style_obj = sample_driver_style(rng) if style_name in SAMPLED_STYLE_NAMES else get_driving_style(style_name)
         temp_model = get_corridor_temperature_model(
             points=[(p.lat, p.lon) for p in all_pts],
             mode=weather_mode,
@@ -886,16 +1058,20 @@ class _StudioState:
             f"drivecycle-gen trip --region {cli_reg} --from {orig.id} --to {dest.id}{cli_router_flag} "
             + (f"--stops \"{';'.join(stop_cli_tokens)}\" " if stop_cli_tokens else "")
             + f"--datetime {dt.strftime('%Y-%m-%dT%H:%M')} --style {style_name} --weather {weather_mode} "
-            f"--condition {condition} --load-factor {load_factor:.1f} --segment {v_seg} --vehicle-type {v_type} --seed {seed}"
-            + (f" --ev-range-mi {ev_rng:.0f}" if ev_rng else "")
+            f"--condition {condition} --segment {v_seg} --vehicle-type {v_type} --seed {seed}"
+            + (f" --ev-range-mi {ev_rng:g}" if ev_rng else "")
             + (f" --traffic {traffic_val}" if traffic_val else "")
+            + f" --dt {cyc.dt_s:g}"
+            + _cli_tail(body, load_factor=load_factor, trailer_lbs=trailer_lbs, trailer_type=trailer_type, cadence=cadence)
         )
+        single = GeneratedSchedule(manifest=manifest, cycles={"ui_trip": cyc})
         payload = serialize_schedule_for_ui(
-            GeneratedSchedule(manifest=manifest, cycles={"ui_trip": cyc}),
+            single,
             title=f"{orig.name} → {dest.name}",
             cli_command=cmd,
         )
         payload["router_used"] = router_used
+        payload["run_id"] = self._remember_run(single, cli_reg)
         if progress is not None:
             progress.report(100.0, "Complete", force=True)
         return payload
@@ -916,35 +1092,31 @@ class _StudioState:
         rt_traffic = None if rt_traffic_raw in (None, "", "auto") else str(rt_traffic_raw)
         weather_mode = str(body.get("weather", "climatology"))
         condition = str(body.get("condition", "dry"))
-        load_factor = float(body.get("load_factor", 1.0))
+        load_factor = _num(body, "load_factor", 1.0, lo=1.0, hi=3.6)
         stop_mode = str(body.get("stop_mode", "both"))
         plug = stop_mode in ("charge", "both")
         refuel = stop_mode in ("refuel", "both")
-        stop_dwell = float(body.get("stop_min", 20.0))
+        stop_dwell = _num(body, "stop_min", 20.0, lo=0.0, hi=24 * 60.0)
         auto_km = body.get("auto_stops_km")
-        auto_km_f = float(auto_km) if auto_km not in (None, "", 0, "0") else None
+        auto_km_f = _num(body, "auto_stops_km", None, gt=0.0) if auto_km not in (None, "", 0, "0") else None
         max_hrs = body.get("max_drive_hours")
         span_km = waypoints_span_km(all_pts)
-        max_hrs_f = float(max_hrs) if max_hrs not in (None, "") else (9.5 if span_km > 650.0 else None)
+        max_hrs_f = _num(body, "max_drive_hours", None, lo=0.0, hi=24.0) if max_hrs not in (None, "") else (9.5 if span_km > 650.0 else None)
         snap_stops = bool(body.get("snap_stops", True))
         high_detail = bool(body.get("high_detail_osmnx", False))
-        seed = int(body.get("seed", 83))
+        seed = _int(body, "seed", 83, lo=0, hi=2**32 - 1)
         v_seg = str(body.get("vehicle_segment", "midsize_suv"))
         v_type = str(body.get("vehicle_type", "bev"))
-        ev_rng = float(body["ev_range_mi"]) if body.get("ev_range_mi") not in (None, "", 0, "0") else None
+        ev_rng = _num(body, "ev_range_mi", None, gt=0.0, hi=2000.0) if body.get("ev_range_mi") not in (None, "", 0, "0") else None
         cadence = str(body.get("plug_in_cadence", "every_day"))
         vspec = build_vehicle_spec(
             segment=v_seg,  # type: ignore[arg-type]
             vehicle_type=v_type,  # type: ignore[arg-type]
             ev_range_mi=ev_rng,
             plug_in_cadence=cadence,  # type: ignore[arg-type]
-            cold_idle_warmup_enabled=bool(body.get("cold_idle_warmup_enabled", True)),
-            cold_idle_max_s=float(body.get("cold_idle_max_s", 120.0)),
-            cold_road_load_scale=float(body.get("cold_road_load_scale", 1.0)),
-            aux_cold_scale=float(body.get("aux_cold_scale", 1.0)),
-            aux_hot_scale=float(body.get("aux_hot_scale", 1.0)),
+            **_thermal_kwargs(body),
         )
-        trailer_lbs = float(body["trailer_weight_lbs"]) if body.get("trailer_weight_lbs") not in (None, "") else None
+        trailer_lbs = _num(body, "trailer_weight_lbs", None, lo=0.0, hi=12000.0)
         trailer_type = str(body.get("trailer_type") or "auto")
         if trailer_type not in ("auto", "flatbed", "boat_utility", "enclosed_camper", "tall_rv"):
             trailer_type = "auto"
@@ -999,17 +1171,23 @@ class _StudioState:
             + (f"--auto-stops-km {auto_km_f:.0f} " if auto_km_f else "")
             + (f"--max-drive-hours {max_hrs_f:.1f} " if max_hrs_f else "")
             + ("--snap-stops " if snap_stops and ui_stops else "")
+            + ("" if plug else "--no-plug ")
+            + ("--refuel-stops " if refuel else "")
+            + ("" if use_overpass else "--no-overpass ")
             + f"--segment {v_seg} --vehicle-type {v_type} "
-            + (f"--ev-range-mi {ev_rng:.0f} " if ev_rng else "")
-            + f"--stop-min {stop_dwell:.0f} --datetime {dt.strftime('%Y-%m-%dT%H:%M')} "
+            + (f"--ev-range-mi {ev_rng:g} " if ev_rng else "")
+            + (f"--traffic {rt_traffic} " if rt_traffic else "")
+            + f"--stop-min {stop_dwell:g} --datetime {dt.strftime('%Y-%m-%dT%H:%M')} "
             f"--style {style_name} --weather {weather_mode} --condition {condition} "
-            f"--load-factor {load_factor:.1f} --seed {seed}"
+            f"--seed {seed} --dt {sched.manifest.dt_s:g}"
+            + _cli_tail(body, load_factor=load_factor, trailer_lbs=trailer_lbs, trailer_type=trailer_type, cadence=cadence)
         )
         payload = serialize_schedule_for_ui(
             sched,
             title=f"{orig.name} → {dest.name}",
             cli_command=cmd,
         )
+        payload["run_id"] = self._remember_run(sched, cli_reg)
         payload["router_used"] = router_used
         if progress is not None:
             progress.report(100.0, "Complete", force=True)
@@ -1018,16 +1196,16 @@ class _StudioState:
     def run_fleet(self, body: dict[str, Any], progress: ProgressReporter | None = None) -> dict[str, Any]:
         if progress is not None:
             progress.report(2.0, "Preparing fleet configuration…", force=True)
-        n_drivers = min(200, max(1, int(body.get("drivers", 6))))
-        days = min(14, max(1, int(body.get("days", 5))))
+        n_drivers = _int(body, "drivers", 6, lo=1, hi=200)
+        days = _int(body, "days", 5, lo=1, hi=14)
         start_dt = datetime.fromisoformat(str(body.get("start_date", "2026-04-06")))
         weather_mode = str(body.get("weather", "climatology"))
         condition = str(body.get("condition", "auto"))
-        towing_share = float(np.clip(float(body.get("towing_share", 0.0)), 0.0, 1.0))
-        seed = int(body.get("seed", 83))
+        towing_share = _num(body, "towing_share", 0.0, lo=0.0, hi=1.0)
+        seed = _int(body, "seed", 83, lo=0, hi=2**32 - 1)
         v_seg = str(body.get("vehicle_segment", "midsize_suv"))
         v_type = str(body.get("vehicle_type", "bev"))
-        ev_rng = float(body["ev_range_mi"]) if body.get("ev_range_mi") not in (None, "", 0, "0") else None
+        ev_rng = _num(body, "ev_range_mi", None, gt=0.0, hi=2000.0) if body.get("ev_range_mi") not in (None, "", 0, "0") else None
         cadence = str(body.get("plug_in_cadence", "every_day"))
         archetype_mix = body.get("archetype_mix") if isinstance(body.get("archetype_mix"), dict) else None
         plug_in_mix = body.get("plug_in_mix") if isinstance(body.get("plug_in_mix"), dict) else None
@@ -1036,20 +1214,20 @@ class _StudioState:
             vehicle_type=v_type,  # type: ignore[arg-type]
             ev_range_mi=ev_rng,
             plug_in_cadence=cadence,  # type: ignore[arg-type]
-            cold_idle_warmup_enabled=bool(body.get("cold_idle_warmup_enabled", True)),
-            cold_idle_max_s=float(body.get("cold_idle_max_s", 120.0)),
-            cold_road_load_scale=float(body.get("cold_road_load_scale", 1.0)),
-            aux_cold_scale=float(body.get("aux_cold_scale", 1.0)),
-            aux_hot_scale=float(body.get("aux_hot_scale", 1.0)),
+            **_thermal_kwargs(body),
         )
 
         location_mode = str(body.get("location_mode", "region"))
-        dispersion = int(np.clip(int(body.get("dispersion", 5)), 1, 10))
+        dispersion = _int(body, "dispersion", 5, lo=1, hi=10)
         dispersion_mode_raw = str(body.get("dispersion_mode", "both"))
         dispersion_mode = "residential_only" if dispersion_mode_raw == "residential_only" else "both"
         sw_raw = body.get("shared_workplace")
         shared_workplace = (
-            {"lat": float(sw_raw["lat"]), "lon": float(sw_raw["lon"]), "name": str(sw_raw.get("name") or "").strip()}
+{
+                "lat": _num(sw_raw, "lat", None, lo=-90.0, hi=90.0),
+                "lon": _num(sw_raw, "lon", None, lo=-180.0, hi=180.0),
+                "name": str(sw_raw.get("name") or "").strip(),
+            }
             if isinstance(sw_raw, dict) and sw_raw.get("lat") is not None and sw_raw.get("lon") is not None
             else None
         )
@@ -1058,10 +1236,11 @@ class _StudioState:
         poi_summary: dict[str, Any] | None = None
 
         if location_mode == "city" and isinstance(center_raw, dict) and center_raw.get("lat") is not None and center_raw.get("lon") is not None:
-            c_lat = float(center_raw["lat"])
-            c_lon = float(center_raw["lon"])
+            c_lat = _num(center_raw, "lat", None, lo=-90.0, hi=90.0)
+            c_lon = _num(center_raw, "lon", None, lo=-180.0, hi=180.0)
+            assert c_lat is not None and c_lon is not None
             c_name = str(center_raw.get("name") or f"{c_lat:.3f}, {c_lon:.3f}").strip()
-            rad_km = float(np.clip(float(body.get("radius_km", 28.0)), 10.0, 60.0))
+            rad_km = _num(body, "radius_km", 28.0, lo=10.0, hi=60.0)
             use_ov = bool(body.get("use_overpass", True))
             poi_rep = progress.subrange(2.0, 14.0) if progress is not None else None
             with activate_progress(poi_rep):
@@ -1082,7 +1261,7 @@ class _StudioState:
             provider = self.get_provider("us_cross_country", router="osrm")
             router_used = f"OSRM + Real POIs ({poi_summary.get('poi_source', 'osm_photon')})"
             flt_start = 15.0
-            cli_region_str = f"custom_city({c_name})"
+            cli_region_str = None  # a city fleet is built from live place data: the CLI has no command for it
         else:
             base_reg = get_region(str(body.get("region", "colorado_i70_corridor")))
             use_ov = bool(body.get("use_overpass", True))
@@ -1123,17 +1302,35 @@ class _StudioState:
                 dt_s=flt_dt,
                 seed=seed,
                 cache_dir=self.cache_dir,
-                workers=(int(body["workers"]) if body.get("workers") not in (None, "") else None),
+                workers=(_int(body, "workers", 1, lo=1, hi=256) if body.get("workers") not in (None, "") else None),
             )
         if progress is not None:
             progress.report(90.0, "Aggregating fleet stats & corridor volume map…", force=True)
-        cmd = (
-            f"drivecycle-gen fleet --region {cli_region_str} "
-            f"--drivers {n_drivers} --days {days} --start-date {start_dt.strftime('%Y-%m-%d')} "
-            f"--segment {v_seg} --vehicle-type {v_type} "
-            + (f"--towing-share {towing_share:.2f} " if towing_share > 0.0 else "")
-            + f"--weather {weather_mode} --condition {condition} --seed {seed}"
-        )
+        if cli_region_str is None:
+            cmd = (
+                f"# No CLI equivalent: a city fleet ({(poi_summary or {}).get('city_name') or 'custom city'}, "
+                f"{n_drivers} drivers, {days} days) is built by the UI from live map data. Start it with: drivecycle-gen ui"
+            )
+        else:
+            cmd = (
+                f"drivecycle-gen fleet --region {cli_region_str} "
+                f"--drivers {n_drivers} --days {days} --start-date {start_dt.strftime('%Y-%m-%d')} "
+                f"--segment {v_seg} --vehicle-type {v_type} "
+                + (f"--ev-range-mi {ev_rng:g} " if ev_rng else "")
+                + (f"--towing-share {towing_share:.2f} " if towing_share > 0.0 else "")
+                + f"--weather {weather_mode} --condition {condition} --seed {seed} --dt {flt_dt:g}"
+                + _cli_tail(
+                    body,
+                    load_factor=None,
+                    trailer_lbs=None,
+                    trailer_type="auto",
+                    cadence=cadence,
+                    extra_notes=(
+                        "the UI's dispersed homes and workplaces and its routine and plug-in mixes "
+                        "(the CLI fleet uses the region's built-in anchors and personas)",
+                    ),
+                )
+            )
         fleet_id = uuid.uuid4().hex[:10]
         with self._jobs_lock:
             self._fleets[fleet_id] = (fleet, cmd, router_used)
@@ -1264,8 +1461,8 @@ class _StudioState:
                         job.error = str(exc)
                         job.finished_at = time.monotonic()
 
-        t = threading.Thread(target=_worker, name=f"studio-job-{job_id}", daemon=True)
-        t.start()
+        job.thread = threading.Thread(target=_worker, name=f"studio-job-{job_id}", daemon=True)
+        job.thread.start()
         return self._job_snapshot(job, include_result=False)
 
     def get_job(self, job_id: str) -> dict[str, Any] | None:
@@ -1285,6 +1482,19 @@ class _StudioState:
                 job.status = "cancelled"
                 job.finished_at = time.monotonic()
             return self._job_snapshot(job, include_result=False)
+
+
+    def stop_jobs(self, timeout_s: float = 5.0) -> None:
+        """Cancel whatever is running and give it a moment to stop its worker processes."""
+        with self._jobs_lock:
+            jobs = list(self._jobs.values())
+        for job in jobs:
+            if job.status == "running":
+                self.cancel_job(job.job_id)
+        deadline = time.monotonic() + timeout_s
+        for job in jobs:
+            if job.thread is not None:
+                job.thread.join(timeout=max(0.0, deadline - time.monotonic()))
 
 
 _LOOPBACK_HOSTNAMES = frozenset({"127.0.0.1", "localhost", "::1"})
@@ -1311,7 +1521,9 @@ def _allowed_hostnames(bind_host: str) -> frozenset[str] | None:
     return frozenset(names)
 
 
-def _make_handler(state: _StudioState, bind_host: str = "127.0.0.1") -> type[BaseHTTPRequestHandler]:
+def _make_handler(
+    state: _StudioState, bind_host: str = "127.0.0.1", window: AppWindowWatch | None = None
+) -> type[BaseHTTPRequestHandler]:
     allowed_hosts = _allowed_hostnames(bind_host)
 
     class StudioHandler(BaseHTTPRequestHandler):
@@ -1341,7 +1553,12 @@ def _make_handler(state: _StudioState, bind_host: str = "127.0.0.1") -> type[Bas
             return None
 
         def _send_json(self, obj: Any, status: int = 200) -> None:
-            raw = json.dumps(obj).encode("utf-8")
+            try:
+                raw = json.dumps(obj, allow_nan=False).encode("utf-8")
+            except ValueError:
+                # A NaN or infinity somewhere in the result: `json.dumps` would write the bare word NaN,
+                # which no browser can parse. Send null in its place.
+                raw = json.dumps(_json_safe(obj), allow_nan=False).encode("utf-8")
             try:
                 self.send_response(status)
                 self.send_header("Content-Type", "application/json; charset=utf-8")
@@ -1401,7 +1618,20 @@ def _make_handler(state: _StudioState, bind_host: str = "127.0.0.1") -> type[Bas
 
         def _handle_get(self, parsed: Any) -> None:
             if parsed.path == "/api/health":
-                self._send_json({"status": "ok", "mode": "live"})
+                self._send_json(
+                    {"status": "ok", "mode": "live", "app_window": window is not None, "instance": state.instance}
+                )
+                return
+            if parsed.path == "/api/window" and window is not None:
+                key = str(self.headers.get("Sec-WebSocket-Key", "")).strip()
+                if str(self.headers.get("Upgrade", "")).lower() != "websocket" or not key.isascii() or not key:
+                    self._send_json({"error": "This address only accepts a WebSocket"}, status=400)
+                    return
+                self.close_connection = True
+                try:
+                    hold_page_connection(self.connection, key, window)
+                except OSError:
+                    pass  # the page was gone before the answer
                 return
             if parsed.path == "/api/config":
                 self._send_json(_config_payload())
@@ -1413,6 +1643,14 @@ def _make_handler(state: _StudioState, bind_host: str = "127.0.0.1") -> type[Bas
                     self._send_json({"error": f"Unknown job {job_id}"}, status=404)
                 else:
                     self._send_json(snap)
+                return
+            if parsed.path.startswith("/api/run/") and parsed.path.endswith("/cycle.csv"):
+                run_id = parsed.path[len("/api/run/") : -len("/cycle.csv")].strip("/")
+                exported_csv = state.export_run_csv(run_id)
+                if exported_csv is None:
+                    self._send_json({"error": f"Unknown or expired run {run_id}"}, status=404)
+                else:
+                    self._send_bytes(exported_csv[0], "text/csv; charset=utf-8", filename=exported_csv[1])
                 return
             if parsed.path.startswith("/api/fleet/") and parsed.path.endswith("/export.zip"):
                 fid = parsed.path[len("/api/fleet/") : -len("/export.zip")].strip("/")
@@ -1438,23 +1676,26 @@ def _make_handler(state: _StudioState, bind_host: str = "127.0.0.1") -> type[Bas
             if parsed.path == "/api/geocode":
                 qs = parse_qs(parsed.query)
                 q = str(qs.get("q", [""])[0]).strip()
-                lim = min(10, max(1, int(qs.get("limit", ["6"])[0])))
-                b_lat = float(qs["lat"][0]) if qs.get("lat") and qs["lat"][0] else None
-                b_lon = float(qs["lon"][0]) if qs.get("lon") and qs["lon"][0] else None
+                q1 = {k: v[0] for k, v in qs.items() if v}
+                lim = _int(q1, "limit", 6, lo=1, hi=10)
+                b_lat = _num(q1, "lat", None, lo=-90.0, hi=90.0)
+                b_lon = _num(q1, "lon", None, lo=-180.0, hi=180.0)
                 res = geocode_search(q, cache_dir=state.cache_dir, limit=lim, bias_lat=b_lat, bias_lon=b_lon)
                 self._send_json({"results": res})
                 return
             if parsed.path == "/api/reverse":
                 qs = parse_qs(parsed.query)
-                lat = float(qs.get("lat", ["42.3316"])[0])
-                lon = float(qs.get("lon", ["-83.0466"])[0])
+                q1 = {k: v[0] for k, v in qs.items() if v}
+                lat = _num(q1, "lat", 42.3316, lo=-90.0, hi=90.0)
+                lon = _num(q1, "lon", -83.0466, lo=-180.0, hi=180.0)
                 place = reverse_geocode(lat, lon, cache_dir=state.cache_dir)
                 self._send_json({"place": place})
                 return
             if parsed.path == "/api/stations":
                 qs = parse_qs(parsed.query)
-                lat = float(qs.get("lat", ["39.63"])[0])
-                lon = float(qs.get("lon", ["-106.07"])[0])
+                q1 = {k: v[0] for k, v in qs.items() if v}
+                lat = _num(q1, "lat", 39.63, lo=-90.0, hi=90.0)
+                lon = _num(q1, "lon", -106.07, lo=-180.0, hi=180.0)
                 kind = str(qs.get("kind", ["any"])[0])
                 use_ov = qs.get("overpass", ["1"])[0] != "0"
                 finder = StationFinder(cache_dir=state.cache_dir, use_overpass=use_ov)
@@ -1462,6 +1703,8 @@ def _make_handler(state: _StudioState, bind_host: str = "127.0.0.1") -> type[Bas
                 self._send_json({"station": st.model_dump() if st else None})
                 return
             rel = "index.html" if parsed.path in ("/", "") else parsed.path.lstrip("/")
+            if window is not None and rel == "index.html":
+                window.page_requested()
             target = (state.docs_dir / rel).resolve()
             if not target.is_relative_to(state.docs_dir.resolve()):
                 self.send_error(HTTPStatus.FORBIDDEN)
@@ -1475,13 +1718,31 @@ def _make_handler(state: _StudioState, bind_host: str = "127.0.0.1") -> type[Bas
                 self._send_json({"error": reason}, status=403)
                 return
             try:
-                length = int(self.headers.get("Content-Length", "0"))
+                try:
+                    length = int(self.headers.get("Content-Length", "0"))
+                except ValueError:
+                    self._send_json({"error": "Content-Length must be a whole number"}, status=400)
+                    return
+                if length > _MAX_POST_BYTES:
+                    # Nothing this page sends comes near the limit; the body is not read at all
+                    self.close_connection = True
+                    self._send_json(
+                        {"error": f"Request body is {length:,} bytes; the limit is {_MAX_POST_BYTES:,}."}, status=413
+                    )
+                    return
                 ctype = str(self.headers.get("Content-Type", "")).split(";", 1)[0].strip().lower()
                 if length > 0 and ctype != "application/json":
                     # A JSON content type forces a CORS preflight from other sites, which this server never grants
                     self._send_json({"error": "Content-Type must be application/json"}, status=415)
                     return
-                body = json.loads(self.rfile.read(length).decode("utf-8")) if length > 0 else {}
+                try:
+                    body = json.loads(self.rfile.read(length).decode("utf-8")) if length > 0 else {}
+                except ValueError as exc:  # json.JSONDecodeError and UnicodeDecodeError
+                    self._send_json({"error": f"Request body is not valid JSON: {exc}"}, status=400)
+                    return
+                if not isinstance(body, dict):
+                    self._send_json({"error": "Request body must be a JSON object"}, status=400)
+                    return
                 if parsed.path == "/api/jobs":
                     kind = str(body.get("kind", "trip"))
                     params = body.get("params") if isinstance(body.get("params"), dict) else body
@@ -1503,10 +1764,35 @@ def _make_handler(state: _StudioState, bind_host: str = "127.0.0.1") -> type[Bas
                     self._send_json(state.run_fleet(body))
                 else:
                     self._send_json({"error": f"Unknown endpoint {parsed.path}"}, status=404)
+            except (ValueError, KeyError, FileNotFoundError) as exc:
+                # The request asked for something that cannot be done: a bad value, an unknown region
+                msg = exc.args[0] if isinstance(exc, KeyError) and exc.args else exc
+                self._send_json({"error": str(msg)}, status=400)
             except Exception as exc:
-                self._send_json({"error": str(exc)}, status=400)
+                # Anything else is the simulator's failure (or a map service's), not the caller's
+                self._send_json({"error": f"{type(exc).__name__}: {exc}"}, status=500)
 
     return StudioHandler
+
+
+class _StudioServer(ThreadingHTTPServer):
+    # On Windows this option lets two programs listen on one port, and either may get the requests
+    allow_reuse_address = os.name != "nt"
+    window: AppWindowWatch | None = None
+
+    def server_bind(self) -> None:
+        # HTTPServer also looks up the machine's full network name here, which nothing uses. Where name
+        # lookups are slow, that held up every start by more than half a minute.
+        TCPServer.server_bind(self)
+        self.server_name, self.server_port = self.server_address[:2]
+
+    def service_actions(self) -> None:  # called about twice a second by serve_forever()
+        if self.window is not None and self.window.should_stop():
+            raise AppWindowClosed
+
+
+# How many ports after the requested one app mode tries when another program is using it
+_APP_PORT_TRIES = 20
 
 
 def serve_ui(
@@ -1514,21 +1800,50 @@ def serve_ui(
     port: int = 8765,
     cache_dir: str = "cache",
     open_browser: bool = True,
+    app: bool = False,
 ) -> None:
-    """Start the local DriveCycle Studio HTTP server."""
+    """Start the local DriveCycle Studio HTTP server.
+
+    With `app`, it behaves like a desktop program: it stops when its last browser window is closed, a second
+    start opens the one already running, and a port in use by another program is stepped over.
+    """
     state = _StudioState(cache_dir=cache_dir)
-    server = ThreadingHTTPServer((host, port), _make_handler(state, bind_host=host))
-    url = f"http://{host}:{port}"
+    window = AppWindowWatch() if app else None
+    handler = _make_handler(state, bind_host=host, window=window)
+    server: _StudioServer | None = None
+    for candidate in range(port, min(port + _APP_PORT_TRIES, 65536) if app else port + 1):
+        try:
+            server = _StudioServer((host, candidate), handler)
+            break
+        except OSError as exc:
+            if not app:
+                if exc.errno in (errno.EADDRINUSE, errno.EACCES):
+                    raise ValueError(f"Port {port} is already in use or not allowed; choose another with --port.") from exc
+                raise
+            url = f"http://{host}:{candidate}"
+            if is_same_studio(url, state.instance):
+                print(f"DriveCycle Studio is already running at {url}")
+                if open_browser:
+                    webbrowser.open(url)
+                return
+    if server is None:
+        raise ValueError(f"No free port between {port} and {port + _APP_PORT_TRIES - 1}; choose another with --port.")
+    server.window = window
+    url = f"http://{host}:{server.server_address[1]}"
     print(f"DriveCycle Studio running at {url} (serving {state.docs_dir})")
-    print("Press Ctrl+C to stop.")
+    print("Close its browser window, or press Ctrl+C here, to stop it." if app else "Press Ctrl+C to stop.", flush=True)
     if open_browser:
-        threading.Timer(0.6, lambda: webbrowser.open(url)).start()
+        # The socket is already listening, so a browser that asks early just waits for the loop to start
+        threading.Thread(target=webbrowser.open, args=(url,), daemon=True).start()
     try:
         server.serve_forever()
+    except AppWindowClosed:
+        print("Browser window closed: DriveCycle Studio has stopped.")
     except KeyboardInterrupt:
         print("\nShutting down DriveCycle Studio.")
     finally:
         server.server_close()
+        state.stop_jobs()
 
 
 if __name__ == "__main__":

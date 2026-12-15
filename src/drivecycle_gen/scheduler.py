@@ -6,6 +6,7 @@ import math
 import multiprocessing
 import os
 import traceback
+import warnings
 from concurrent.futures import FIRST_COMPLETED, ProcessPoolExecutor, ThreadPoolExecutor, as_completed, wait
 from dataclasses import dataclass
 from datetime import datetime, timedelta
@@ -14,6 +15,7 @@ from typing import Any, Literal
 import numpy as np
 
 from drivecycle_gen.kinematics import (
+    SAMPLED_STYLE_NAMES,
     get_driving_style,
     sample_driver_style,
     synthesize_drive_cycle,
@@ -227,6 +229,17 @@ def _apply_charge_soak(
         "range_mi_start": round(start_rng, 1),
         "range_mi_end": round(end_rng, 1),
     }
+
+
+def _routine_charge_target(vehicle: VehicleSpec, charger_kw: float) -> float:
+    """State of charge at which an everyday charging session ends.
+
+    On AC (home, workplace) that is the vehicle's daily charge limit, `daily_charge_target_frac`; the
+    field used to be ignored and every session ran to 100%. A DC fast session ends at 85%.
+    """
+    if charger_kw > 22.0:
+        return 0.85
+    return float(np.clip(vehicle.daily_charge_target_frac, 0.2, 1.0))
 
 
 _CADENCE_DAYS = {"every_day": 1, "every_other_day": 2, "every_3_days": 3}
@@ -546,7 +559,7 @@ def generate_schedule(
         resolved_override = driving_style_override
     elif isinstance(driving_style_override, str):
         resolved_override = (
-            sample_driver_style(rng) if driving_style_override == "sample" else get_driving_style(driving_style_override)
+            sample_driver_style(rng) if driving_style_override in SAMPLED_STYLE_NAMES else get_driving_style(driving_style_override)
         )
 
     events: list[TripEventRecord | SoakEventRecord] = []
@@ -626,7 +639,7 @@ def generate_schedule(
                     )
                     plug_reason = "persona_prob" if plugged else "persona_skip"
 
-                target_soc = 1.0 if charger_kw <= 22.0 else 0.85
+                target_soc = _routine_charge_target(vspec, charger_kw)
                 cur_ev_frac, chg_stats = _apply_charge_soak(
                     vehicle=vspec,
                     cur_ev_frac=cur_ev_frac,
@@ -979,7 +992,7 @@ def generate_schedule(
             soak_dur_s=soak_dur_s,
             plugged=plugged,
             charger_kw=charger_kw,
-            target_soc=1.0 if charger_kw <= 22.0 else 0.85,
+            target_soc=_routine_charge_target(vspec, charger_kw),
         )
         amb_fin_s, amb_fin_e, amb_fin_soak, amb_fin_profile = _soak_ambient(
             temp_model, cur_time, soak_dur_s, last_elev_m, loc.lat, loc.lon, vspec.vehicle_type
@@ -1682,7 +1695,7 @@ def generate_road_trip(
     if isinstance(style, DrivingStyle):
         style_obj = style
     else:
-        style_obj = sample_driver_style(rng) if style == "sample" else get_driving_style(style)
+        style_obj = sample_driver_style(rng) if style in SAMPLED_STYLE_NAMES else get_driving_style(style)
 
     norm_wps = _normalize_waypoints(waypoints)
     has_manual_stops = len(norm_wps) > 2
@@ -1705,6 +1718,8 @@ def generate_road_trip(
 
     if auto_vehicle_stops is None:
         auto_vehicle_stops = (plug_at_stops or refuel_at_stops) and auto_stop_interval_km is None
+    if not math.isfinite(float(stop_dwell_min)) or stop_dwell_min < 0.0:
+        raise ValueError(f"stop_dwell_min must be a finite number of minutes >= 0, got {stop_dwell_min!r}.")
 
     # Enable realistic 9.5 hr daily driving cap automatically on cross-country routes unless explicitly disabled (<= 0)
     if max_daily_drive_hours is None and region.name == "us_cross_country":
@@ -2374,6 +2389,12 @@ def generate_fleet(
     pool = personas or _compatible_personas_for_region(region)
     if not pool and not driver_anchors:
         raise ValueError(f"No built-in personas compatible with region {region.name!r}")
+    if not pool and driver_anchors and len(driver_anchors) < n_drivers:
+        # The drivers past the end of the list would be drawn from the region's personas, and there are none
+        raise ValueError(
+            f"driver_anchors describes {len(driver_anchors)} driver(s) but n_drivers is {n_drivers}, and region "
+            f"{region.name!r} has no built-in personas to fill the rest. Give one entry per driver."
+        )
 
     rng = np.random.default_rng(seed)
     # Towing has its own random stream, so changing `towing_share` changes who tows and nothing else:
@@ -2422,6 +2443,15 @@ def generate_fleet(
                 rng=rng,
                 shift_work_id=str(da["shift_work_id"]) if da.get("shift_work_id") else None,
             )
+            if persona_obj.archetype != arch_name:
+                warnings.warn(
+                    f"Unknown archetype {arch_name!r} for driver {idx}; using {persona_obj.archetype!r}. "
+                    f"Known archetypes: {', '.join(FLEET_ARCHETYPES)}.",
+                    UserWarning,
+                    stacklevel=2,
+                )
+            # Count and label the routine that was built, not the name that was asked for
+            arch_name = persona_obj.archetype
             persona_label = arch_name
         elif archetype_mix:
             base_per = get_persona(str(pool[int(rng.integers(0, len(pool)))]))

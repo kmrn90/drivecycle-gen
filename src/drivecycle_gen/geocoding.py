@@ -9,13 +9,13 @@ repeat queries. Zero API keys required.
 from __future__ import annotations
 
 import hashlib
-import json
 import re
 from pathlib import Path
 from typing import Any
 
 import requests
 
+from drivecycle_gen.cachefile import read_json_cache, write_json_cache
 from drivecycle_gen.regions import REGIONS
 
 _USER_AGENT = "drivecycle-gen/0.1 (+https://github.com/kmrn90/drivecycle-gen)"
@@ -144,6 +144,8 @@ def geocode_search(
     q = query.strip()
     if not q:
         return []
+    # A limit of 0 or below used to cut the list from the wrong end (`results[:-1]`)
+    limit = max(1, min(50, int(limit)))
 
     # Direct lat,lon coordinates
     m = _COORD_RE.match(q)
@@ -169,13 +171,12 @@ def geocode_search(
     b_key = f"{bias_lat:.1f},{bias_lon:.1f}" if (bias_lat is not None and bias_lon is not None) else "none"
     cache_hash = hashlib.sha256(f"{q.lower()}|{limit}|{b_key}".encode()).hexdigest()[:16]
     cache_file = cdir / f"search_{cache_hash}.json"
-    if cache_file.exists():
-        try:
-            return json.loads(cache_file.read_text())
-        except Exception:
-            pass
+    cached = read_json_cache(cache_file)
+    if isinstance(cached, list) and cached:
+        return cached
 
     results: list[dict[str, Any]] = []
+    answered = False  # did a search service answer at all (even with nothing)?
     # 1. Try Photon (fast OSM autocomplete)
     try:
         params: dict[str, Any] = {"q": q, "limit": limit, "lang": "en"}
@@ -190,8 +191,12 @@ def geocode_search(
         )
         if resp.ok:
             data = resp.json()
+            answered = True
             for feat in data.get("features") or []:
-                item = _format_photon_feature(feat)
+                try:
+                    item = _format_photon_feature(feat)
+                except Exception:
+                    continue  # one unreadable result does not cost the rest of the list
                 if item:
                     results.append(item)
     except Exception:
@@ -207,8 +212,13 @@ def geocode_search(
                 timeout=timeout_s,
             )
             if resp.ok:
-                for raw in resp.json():
-                    item = _format_nominatim_item(raw)
+                rows = resp.json()
+                answered = True
+                for raw in rows:
+                    try:
+                        item = _format_nominatim_item(raw)
+                    except Exception:
+                        continue
                     if item:
                         results.append(item)
         except Exception:
@@ -224,9 +234,11 @@ def geocode_search(
                 existing.add(key)
 
     results = results[:limit]
-    if results:
+    # Built-in anchors offered while offline are an answer for now, not for ever: stored, they would keep
+    # hiding the real search results once the network is back
+    if results and answered:
         try:
-            cache_file.write_text(json.dumps(results))
+            write_json_cache(cache_file, results)
         except Exception:
             pass
     return results
@@ -244,11 +256,9 @@ def reverse_geocode(
     cdir = Path(cache_dir) / "geocoder"
     cdir.mkdir(parents=True, exist_ok=True)
     cache_file = cdir / f"rev_{lat_r:.4f}_{lon_r:.4f}.json"
-    if cache_file.exists():
-        try:
-            return json.loads(cache_file.read_text())
-        except Exception:
-            pass
+    cached = read_json_cache(cache_file)
+    if isinstance(cached, dict) and cached.get("label"):
+        return cached
 
     result: dict[str, Any] | None = None
     try:
@@ -295,7 +305,7 @@ def reverse_geocode(
         result["lat"] = round(float(lat), 5)
         result["lon"] = round(float(lon), 5)
         try:
-            cache_file.write_text(json.dumps(result))
+            write_json_cache(cache_file, result)
         except Exception:
             pass
 

@@ -9,6 +9,7 @@ import math
 import os
 import re
 import threading
+import warnings
 from abc import ABC, abstractmethod
 from pathlib import Path
 from typing import Any
@@ -23,8 +24,9 @@ from drivecycle_gen.elevation import (
     OpenTopoDataProvider,
     compute_smoothed_grades,
 )
+from drivecycle_gen.cachefile import read_json_cache, write_json_cache
 from drivecycle_gen.models import GeoPoint, RegionSpec, Route, RouteSegment, RoutingCostConfig
-from drivecycle_gen.progress import check_active_cancelled
+from drivecycle_gen.progress import check_active_cancelled, sleep_or_cancel
 from drivecycle_gen.weather import climate_reference_elevation_m
 
 _OSMNX_LOCK = threading.Lock()
@@ -51,20 +53,45 @@ DEFAULT_SPEED_MPH: dict[str, float] = {
 }
 
 
+class NoRouteError(ValueError):
+    """The two points cannot be joined by road in the street network that was searched."""
+
+
+# A posted limit outside this range is a tagging mistake ("0", "999") rather than a road rule
+_MAXSPEED_MIN_MPS = 5.0 * KPH_TO_MPS
+_MAXSPEED_MAX_MPS = 160.0 * KPH_TO_MPS
+_MAXSPEED_RE = re.compile(r"(\d+(?:\.\d+)?)\s*(mph|km/h|kmh|kph|knots)?")
+_MAXSPEED_UNIT_MPS = {"mph": MPH_TO_MPS, "knots": 0.514444}
+
+
+def _maxspeed_value_mps(raw: Any) -> float | None:
+    """One OSM maxspeed value in m/s, or None when it is not a usable number ("walk", "none", "0", True)."""
+    if isinstance(raw, bool):
+        return None
+    if isinstance(raw, (int, float)):
+        mps = float(raw) * KPH_TO_MPS
+    elif isinstance(raw, str):
+        m = _MAXSPEED_RE.fullmatch(raw.strip().lower())
+        if m is None:
+            return None
+        mps = float(m.group(1)) * _MAXSPEED_UNIT_MPS.get(m.group(2) or "", KPH_TO_MPS)
+    else:
+        return None
+    return mps if _MAXSPEED_MIN_MPS <= mps <= _MAXSPEED_MAX_MPS else None
+
+
 def parse_maxspeed_mps(raw: Any, highway_type: str) -> float:
-    """Parse OSM maxspeed tag into m/s, falling back to road-class defaults."""
-    if isinstance(raw, list) and raw:
-        raw = raw[0]
-    if isinstance(raw, (int, float)) and raw > 0:
-        return float(raw) * KPH_TO_MPS
-    if isinstance(raw, str):
-        s = raw.strip().lower()
-        m = re.search(r"(\d+(?:\.\d+)?)", s)
-        if m:
-            val = float(m.group(1))
-            if "mph" in s:
-                return val * MPH_TO_MPS
-            return val * KPH_TO_MPS
+    """Parse OSM maxspeed tag into m/s, falling back to road-class defaults.
+
+    Takes the first usable value of a list or of a "30;50" tag. Anything that is not a plain speed in a
+    sane range (words, country codes, zero, negative or absurd numbers) gets the road-class default.
+    """
+    values = raw if isinstance(raw, (list, tuple)) else [raw]
+    for value in values:
+        for part in re.split(r"[;,|]", value) if isinstance(value, str) else [value]:
+            mps = _maxspeed_value_mps(part)
+            if mps is not None:
+                return mps
     mph = DEFAULT_SPEED_MPH.get(highway_type, 35.0)
     return mph * MPH_TO_MPS
 
@@ -163,6 +190,35 @@ def _edge_entry_exit_bearings(
     b = _bearing_deg(lat_u, lon_u, lat_v, lon_v)
     return b, b
 
+
+def _segment_bearings(seg: RouteSegment) -> tuple[float, float]:
+    """(entry, exit) bearing of a route segment, from its polyline when it has one."""
+    pts = seg.geometry if len(seg.geometry) >= 2 else [(seg.start_lat, seg.start_lon), (seg.end_lat, seg.end_lon)]
+    return (
+        _bearing_deg(pts[0][0], pts[0][1], pts[1][0], pts[1][1]),
+        _bearing_deg(pts[-2][0], pts[-2][1], pts[-1][0], pts[-1][1]),
+    )
+
+
+def _region_extent_km(region: RegionSpec) -> tuple[float, float]:
+    """(east-west, north-south) size of a region's bounding box in km, at its middle latitude."""
+    mid_lat = 0.5 * (region.north + region.south)
+    width_km = abs(region.east - region.west) * 111.32 * max(0.05, math.cos(math.radians(mid_lat)))
+    height_km = abs(region.north - region.south) * 111.13
+    return width_km, height_km
+
+
+_STOP_SIGN_RE = re.compile(r"(?<![a-z_])stop(?![a-z_])")
+
+
+def _node_is_stop_sign(node_highway: Any) -> bool:
+    """True for an OSM node tagged `highway=stop`. `bus_stop` and `stop_position` are not stop signs."""
+    return bool(_STOP_SIGN_RE.search(str(node_highway or "").lower()))
+
+
+# A waypoint further than this from every road of a region's street graph is outside the region
+_MAX_SNAP_DISTANCE_M = 25_000.0
+_ROUTE_WEIGHTS = ("travel_time", "length")
 
 _FREEWAY_ROUTING_CLASSES = {"motorway", "motorway_link"}
 
@@ -282,6 +338,13 @@ class RouteProvider(ABC):
                 if "snapped to the same node" in str(exc):
                     continue
                 raise
+            if all_segs and sub.segments:
+                # The turn made at the via-point itself. Each leg is routed on its own and ends with no
+                # turn, so an out-and-back used to reverse direction at full speed.
+                signed = _signed_turn_deg(_segment_bearings(all_segs[-1])[1], _segment_bearings(sub.segments[0])[0])
+                all_segs[-1] = all_segs[-1].model_copy(
+                    update={"turn_angle_deg": round(abs(signed), 2), "signed_turn_deg": round(signed, 2)}
+                )
             all_segs.extend(sub.segments)
             total_dist += sub.total_distance_m
             est_dur += sub.estimated_duration_s
@@ -349,6 +412,7 @@ class OSMnxRouteProvider(RouteProvider):
         self.use_turn_and_signal_penalties = use_turn_and_signal_penalties
         self._graphs: dict[str, nx.MultiDiGraph] = {}
         self._adj_cache: dict[int, tuple[dict[Any, tuple[float, float, bool, bool]], dict[Any, list[tuple[Any, float, str, float, float]]]]] = {}
+        self._vmax_cache: dict[int, float] = {}
         self._route_cache: dict[tuple[str, str, str, str], Route] = {}
         if graph is not None:
             self._graphs["__injected__"] = graph
@@ -358,7 +422,10 @@ class OSMnxRouteProvider(RouteProvider):
 
     @staticmethod
     def _is_corridor_region(region: RegionSpec) -> bool:
-        return (region.north - region.south) > 0.75 or (region.east - region.west) > 0.90
+        # Measured on the ground, not in degrees: a degree of longitude is 74 km at Detroit and 57 km at
+        # Stockholm, where a 50 km request used to be handed the major-roads-only graph
+        width_km, height_km = _region_extent_km(region)
+        return height_km > 83.0 or width_km > 74.0
 
     OVERPASS_MIRRORS: tuple[str, ...] = (
         "https://overpass-api.de/api",
@@ -378,7 +445,11 @@ class OSMnxRouteProvider(RouteProvider):
             orig_timeout = ox.settings.requests_timeout
             orig_area = ox.settings.max_query_area_size
             orig_rl = ox.settings.overpass_rate_limit
+            orig_cache = ox.settings.cache_folder
             try:
+                # OSMnx keeps its own copy of every Overpass answer; put it with the rest of this
+                # provider's cache instead of ./cache in whatever directory the program was started from
+                ox.settings.cache_folder = str(self.cache_dir)
                 ox.settings.requests_timeout = 20
                 ox.settings.overpass_rate_limit = False
                 if single_tile:
@@ -396,13 +467,15 @@ class OSMnxRouteProvider(RouteProvider):
                 ox.settings.requests_timeout = orig_timeout
                 ox.settings.max_query_area_size = orig_area
                 ox.settings.overpass_rate_limit = orig_rl
+                ox.settings.cache_folder = orig_cache
             assert last_exc is not None
             raise last_exc
 
     def _download_corridor_graph(self, region: RegionSpec) -> nx.MultiDiGraph:
         """Build a compact interstate corridor graph in a single Overpass query."""
         bbox = (region.west, region.south, region.east, region.north)
-        wide = (region.east - region.west) > 2.5 or (region.north - region.south) > 2.0
+        width_km, height_km = _region_extent_km(region)
+        wide = width_km > 213.0 or height_km > 222.0
         hwy_filter = (
             '["highway"~"motorway|motorway_link|trunk|trunk_link"]'
             if wide
@@ -428,9 +501,19 @@ class OSMnxRouteProvider(RouteProvider):
         import osmnx as ox
 
         path = self.graph_path(region)
+        G = None
         if path.exists() and not force_download:
-            G = ox.load_graphml(path)
-        else:
+            try:
+                G = ox.load_graphml(path)
+            except Exception as exc:
+                # A street-graph file cut short by an interrupted download would fail on every later run
+                warnings.warn(
+                    f"The cached street graph {path} could not be read ({type(exc).__name__}); downloading it again.",
+                    UserWarning,
+                    stacklevel=2,
+                )
+                path.unlink(missing_ok=True)
+        if G is None:
             if self._is_corridor_region(region):
                 G = self._download_corridor_graph(region)
             else:
@@ -440,7 +523,10 @@ class OSMnxRouteProvider(RouteProvider):
                     lambda o: o.graph_from_bbox(bbox=bbox, network_type="drive", simplify=True)
                 )
             G = self._enrich_graph_speeds(G)
-            ox.save_graphml(G, path)
+            # Saved under a temporary name first: the file gets its real name only once it is complete
+            part_path = path.with_name(path.name + ".part")
+            ox.save_graphml(G, part_path)
+            os.replace(part_path, path)
 
         if not self._has_travel_times(G):
             G = self._enrich_graph_speeds(G)
@@ -495,10 +581,12 @@ class OSMnxRouteProvider(RouteProvider):
                 float(d["y"]),
                 float(d["x"]),
                 "traffic_signals" in hw_node,
-                "stop" in hw_node,
+                _node_is_stop_sign(hw_node),
             )
 
         adj: dict[Any, list[tuple[Any, float, str, float, float]]] = {}
+        vmax = 0.0
+        bonus = min(1.0, max(0.05, float(self.cost_config.freeway_bonus_factor)))
         for u in G.nodes:
             lat_u, lon_u, _, _ = nodes_info[u]
             out_list: list[tuple[Any, float, str, float, float]] = []
@@ -512,8 +600,11 @@ class OSMnxRouteProvider(RouteProvider):
                 lat_v, lon_v, _, _ = nodes_info[v]
                 b_in, b_out = _edge_entry_exit_bearings(lat_u, lon_u, lat_v, lon_v, best_edge.get("geometry"))
                 out_list.append((v, tt, hw, b_in, b_out))
+                # Fastest way the search can cover ground on this edge (the freeway bonus shortens its cost)
+                vmax = max(vmax, _haversine_m(lat_u, lon_u, lat_v, lon_v) / max(tt * (bonus if hw == "motorway" else 1.0), 1e-6))
             adj[u] = out_list
 
+        self._vmax_cache[gid] = vmax
         self._adj_cache[gid] = (nodes_info, adj)
         return nodes_info, adj
 
@@ -528,7 +619,9 @@ class OSMnxRouteProvider(RouteProvider):
         nodes_info, adj = self._build_fast_adjacency(G)
         dest_lat, dest_lon, _, _ = nodes_info[dest_node]
         cos_ref = math.cos(math.radians(dest_lat))
-        inv_vmax = 1.0 / 38.0  # Admissible upper-bound speed (m/s) for Euclidean/equirectangular A* heuristic
+        # The straight-line heuristic must never overestimate: divide by the fastest edge of this graph
+        # (at least 38 m/s), not by a fixed 38 m/s that a 160 km/h road exceeds
+        inv_vmax = 1.0 / max(38.0, self._vmax_cache.get(id(G), 38.0))
         cfg = self.cost_config
 
         def h_sec(n: Any) -> float:
@@ -611,9 +704,19 @@ class OSMnxRouteProvider(RouteProvider):
             if cache_key in self._route_cache:
                 return self._route_cache[cache_key]
 
+        if weight not in _ROUTE_WEIGHTS:
+            # networkx treats an unknown weight as 1 per edge and quietly returns the route with fewest edges
+            raise ValueError(f"Unknown routing weight {weight!r}; expected one of {', '.join(_ROUTE_WEIGHTS)}.")
         G = self.ensure_graph(region)
         orig_node = self._nearest_node(G, origin.lat, origin.lon)
         dest_node = self._nearest_node(G, destination.lat, destination.lon)
+        for role, pt, node in (("Origin", origin, orig_node), ("Destination", destination, dest_node)):
+            snap_m = _haversine_m(pt.lat, pt.lon, float(G.nodes[node]["y"]), float(G.nodes[node]["x"]))
+            if snap_m > _MAX_SNAP_DISTANCE_M:
+                raise NoRouteError(
+                    f"{role} {pt.name or pt.id!r} ({pt.lat:.4f}, {pt.lon:.4f}) is {snap_m / 1000.0:.0f} km from the "
+                    f"nearest road of the {region.display_name} street network: it lies outside this region."
+                )
         if orig_node == dest_node:
             raise ValueError(f"Origin {origin.id!r} and destination {destination.id!r} snapped to the same node.")
 
@@ -629,9 +732,17 @@ class OSMnxRouteProvider(RouteProvider):
                     ).digest()
                     route_seed = int.from_bytes(h[:4], "little")
                 route_rng = np.random.default_rng(route_seed)
-            node_path, pen_cache = self._shortest_path_with_penalties(G, orig_node, dest_node, route_rng=route_rng)
-        else:
-            node_path = nx.shortest_path(G, orig_node, dest_node, weight=weight)
+        try:
+            if self.use_turn_and_signal_penalties and weight == "travel_time":
+                node_path, pen_cache = self._shortest_path_with_penalties(G, orig_node, dest_node, route_rng=route_rng)
+            else:
+                node_path = nx.shortest_path(G, orig_node, dest_node, weight=weight)
+        except (nx.NetworkXNoPath, nx.NodeNotFound):
+            raise NoRouteError(
+                f"No drivable route from {origin.name or origin.id!r} ({origin.lat:.4f}, {origin.lon:.4f}) to "
+                f"{destination.name or destination.id!r} ({destination.lat:.4f}, {destination.lon:.4f}) in the "
+                f"{region.display_name} street network: the roads nearest to the two points are not connected."
+            ) from None
         coords = [(float(G.nodes[n]["y"]), float(G.nodes[n]["x"])) for n in node_path]
 
         raw_edges: list[dict[str, Any]] = []
@@ -680,7 +791,7 @@ class OSMnxRouteProvider(RouteProvider):
 
             end_node_hw = str(G.nodes[v].get("highway", "")).lower()
             has_signal = "traffic_signals" in end_node_hw
-            has_stop_sign = "stop" in end_node_hw
+            has_stop_sign = _node_is_stop_sign(end_node_hw)
             sig_pen_s = 0.0
             turn_pen_s = 0.0
             if i + 1 < len(entry_bearings):
@@ -695,7 +806,11 @@ class OSMnxRouteProvider(RouteProvider):
                     sig_pen_s, turn_pen_s = _turn_and_signal_penalty_components(
                         signed_turn, has_signal, has_stop_sign, hw, next_hw, self.cost_config, rng=route_rng
                     )
-                est_time += sig_pen_s + turn_pen_s
+                if self.use_turn_and_signal_penalties:
+                    est_time += sig_pen_s + turn_pen_s
+                else:
+                    # Penalties are switched off: they are neither routed with nor counted in the estimate
+                    sig_pen_s, turn_pen_s = 0.0, 0.0
             else:
                 signed_turn = 0.0
                 turn_angle = 0.0
@@ -771,9 +886,12 @@ def _infer_osrm_highway_type(
         is_ramp = avg_speed_mps < 24.6 and (distance_m is None or distance_m < 5000.0)
     if "motorway" in classes or re.search(r"\bI[-\s]?\d+", ref_u):
         return "motorway_link" if is_ramp else "motorway"
-    if re.search(r"\bUS[-\s]?\d+", ref_u) or avg_speed_mps >= 23.5:
+    # A US route is a trunk road where it is driven like one. Through a town centre at 25-40 mph it is a
+    # primary street: classing every "US nn" as trunk gave Main Street a 50 mph limit.
+    us_route = bool(re.search(r"\bUS[-\s]?\d+", ref_u))
+    if avg_speed_mps >= 23.5 or (us_route and avg_speed_mps >= 20.0):
         return "trunk_link" if is_ramp else "trunk"
-    if avg_speed_mps >= 16.5:
+    if avg_speed_mps >= 16.5 or (us_route and avg_speed_mps >= 11.0):
         return "primary"
     if avg_speed_mps >= 12.0:
         return "secondary"
@@ -794,6 +912,9 @@ def _infer_osrm_speed_limit_mps(hw: str, avg_speed_mps: float) -> float:
         "tertiary": (11.176, 17.882),       # 25 - 40 mph
         "residential": (11.176, 15.646),    # 25 - 35 mph
     }
+    if hw == "ferry":
+        # Not a road: the "limit" is the boat's own speed, so the crossing takes the time OSRM gives it
+        return float(np.clip(avg_speed_mps, 2.0, 15.0))
     lo, hi = bounds.get(hw, (11.176, 24.587))
     if avg_speed_mps <= 1.0:
         return DEFAULT_SPEED_MPH.get(hw, 35.0) * MPH_TO_MPS
@@ -848,7 +969,9 @@ class OSRMRouteProvider(RouteProvider):
         base_url: str | None = None,
         timeout_s: float = 25.0,
         cost_config: RoutingCostConfig | None = None,
+        retry_delays_s: tuple[float, ...] = (1.5, 4.0),
     ) -> None:
+        self.retry_delays_s = tuple(float(d) for d in retry_delays_s)
         self.cache_dir = Path(cache_dir) / "osrm"
         self.cache_dir.mkdir(parents=True, exist_ok=True)
         self.elevation_provider = elevation_provider or MetroDetroitTerrainProvider()
@@ -863,8 +986,9 @@ class OSRMRouteProvider(RouteProvider):
         coord_str = ";".join(f"{p.lon:.5f},{p.lat:.5f}" for p in waypoints)
         key = hashlib.sha256(f"{self.base_url}|{coord_str}".encode()).hexdigest()[:20]
         cache_file = self.cache_dir / f"osrm_{key}.json"
-        if cache_file.exists():
-            return json.loads(cache_file.read_text())
+        cached = read_json_cache(cache_file)
+        if isinstance(cached, dict) and cached.get("routes"):
+            return cached
 
         url = f"{self.base_url}/route/v1/driving/{coord_str}"
         params = {
@@ -873,12 +997,49 @@ class OSRMRouteProvider(RouteProvider):
             "steps": "true",
             "annotations": "false",
         }
-        resp = requests.get(url, params=params, timeout=(6.0, self.timeout_s))
-        resp.raise_for_status()
-        payload = resp.json()
-        if payload.get("code") != "Ok" or not payload.get("routes"):
-            raise RuntimeError(f"OSRM routing failed ({payload.get('code')}): {payload.get('message', 'no route')}")
-        cache_file.write_text(json.dumps(payload))
+        attempt = 0
+        while True:
+            check_active_cancelled()
+            resp = requests.get(url, params=params, timeout=(6.0, self.timeout_s))
+            status = int(getattr(resp, "status_code", 200))
+            # A busy server (rate limit, gateway errors) is worth another try; an offline machine is not, and
+            # a connection error is left to the caller straight away.
+            if status not in (429, 502, 503, 504) or attempt >= len(self.retry_delays_s):
+                break
+            delay_s = self.retry_delays_s[attempt]
+            try:
+                delay_s = max(delay_s, min(float((getattr(resp, "headers", None) or {}).get("Retry-After", "")), 20.0))
+            except (TypeError, ValueError):
+                pass
+            sleep_or_cancel(delay_s)
+            attempt += 1
+
+        # OSRM reports "no route" as HTTP 400 with a JSON body, so read the body before judging the status
+        try:
+            payload = resp.json()
+        except ValueError:
+            payload = None
+        if not isinstance(payload, dict):
+            raise RuntimeError(
+                f"OSRM routing failed: {self.base_url} answered HTTP {status} without a route "
+                f"({'rate limited' if status == 429 else 'not a JSON response'}). Try again in a moment."
+            )
+        code = str(payload.get("code") or "")
+        if code in ("NoRoute", "NoSegment"):
+            first, last = waypoints[0], waypoints[-1]
+            raise NoRouteError(
+                f"No drivable route from {first.name or first.id!r} ({first.lat:.4f}, {first.lon:.4f}) to "
+                f"{last.name or last.id!r} ({last.lat:.4f}, {last.lon:.4f}): "
+                f"{payload.get('message') or 'the points are not joined by road'} (OSRM {code})."
+            )
+        if status >= 400 or code != "Ok" or not payload.get("routes"):
+            raise RuntimeError(
+                f"OSRM routing failed (HTTP {status}, {code or 'no code'}): {payload.get('message', 'no route')}"
+            )
+        try:
+            write_json_cache(cache_file, payload)
+        except OSError:
+            pass
         return payload
 
     def _build_route_from_osrm(
@@ -892,6 +1053,25 @@ class OSRMRouteProvider(RouteProvider):
         raw_steps: list[dict[str, Any]] = []
         for leg in osrm_route.get("legs", []):
             raw_steps.extend(leg.get("steps", []))
+
+        # Average speed of each step. OSRM rounds durations to 0.1 s, so the speed of a step a few metres
+        # long says nothing (11 m at 30 m/s came out as a 25 mph side street): such a step takes the speed
+        # of the nearest step long enough to measure.
+        step_speeds: list[float] = []
+        measured: list[bool] = []
+        for step in raw_steps:
+            dist = float(step.get("distance", 0.0))
+            dur = float(step.get("duration", 0.0))
+            ok = dur >= 2.0 and dist >= 30.0
+            measured.append(ok)
+            step_speeds.append(dist / dur if ok else dist / max(dur, 1.0))
+        for k, ok in enumerate(measured):
+            if ok:
+                continue
+            near = next((j for d in range(1, len(raw_steps)) for j in (k - d, k + d) if 0 <= j < len(raw_steps) and measured[j]), None)
+            if near is not None:
+                step_speeds[k] = step_speeds[near]
+        ferry_m = 0.0
 
         # Flatten OSRM steps into ~4 km max sub-segments with exact geometry, road class, and maneuvers
         sub_records: list[dict[str, Any]] = []
@@ -913,8 +1093,12 @@ class OSRMRouteProvider(RouteProvider):
                     classes.add(str(cls))
             ref = str(step.get("ref") or "")
             name = str(step.get("name") or ref or "")
-            avg_spd = step_dist / max(step_dur, 1.0)
-            hw = _infer_osrm_highway_type(classes, ref, man_type, avg_spd, distance_m=step_dist)
+            avg_spd = step_speeds[s_idx]
+            if str(step.get("mode") or "") == "ferry" or "ferry" in classes:
+                hw = "ferry"
+                ferry_m += step_dist
+            else:
+                hw = _infer_osrm_highway_type(classes, ref, man_type, avg_spd, distance_m=step_dist)
             spd_limit = _infer_osrm_speed_limit_mps(hw, avg_spd)
             name_tunnel, name_bridge = _structure_from_road_name(name)
             is_tunnel = ("tunnel" in classes) or name_tunnel
@@ -1035,6 +1219,15 @@ class OSRMRouteProvider(RouteProvider):
                 )
             )
 
+        if ferry_m > 0.0:
+            warnings.warn(
+                f"The route from {waypoints[0].name or waypoints[0].id!r} to {waypoints[-1].name or waypoints[-1].id!r} "
+                f"includes {ferry_m / 1000.0:.1f} km by ferry. The simulator has no ferry model: the crossing is driven "
+                "at the boat's speed and uses energy as if it were a road.",
+                UserWarning,
+                stacklevel=2,
+            )
+
         return Route(
             origin_id=waypoints[0].id,
             destination_id=waypoints[-1].id,
@@ -1066,7 +1259,11 @@ class OSRMRouteProvider(RouteProvider):
             raise ValueError("OSRMRouteProvider.route_through requires at least 2 waypoints")
         cache_key = (region.name, *(f"{p.lat:.5f},{p.lon:.5f}" for p in waypoints)) if rng is None else None
         if cache_key is not None and cache_key in self._route_cache:
-            return self._route_cache[cache_key]
+            hit = self._route_cache[cache_key]
+            if (hit.origin_id, hit.destination_id) != (waypoints[0].id, waypoints[-1].id):
+                # Same coordinates asked for under other names: same road, but this request's ids
+                hit = hit.model_copy(update={"origin_id": waypoints[0].id, "destination_id": waypoints[-1].id})
+            return hit
         payload = self._fetch_osrm_json(waypoints)
         route = self._build_route_from_osrm(waypoints, region, payload, rng=rng)
         if cache_key is not None:
@@ -1079,8 +1276,29 @@ def waypoints_span_km(waypoints: list[GeoPoint]) -> float:
     if len(waypoints) < 2:
         return 0.0
     lats = [p.lat for p in waypoints]
-    lons = [p.lon for p in waypoints]
+    lons = _unwrap_lons([p.lon for p in waypoints])
     return _haversine_m(min(lats), min(lons), max(lats), max(lons)) / 1000.0
+
+
+def _unwrap_lons(lons: list[float]) -> list[float]:
+    """Longitudes of points that straddle the antimeridian (Fiji, the Aleutians), measured the short way round.
+
+    The returned values may run past +/-180 on one side; their middle stays in range.
+    """
+    if not lons or max(lons) - min(lons) <= 180.0:
+        return list(lons)
+    out = [lo + 360.0 if lo < 0.0 else lo for lo in lons]
+    if 0.5 * (min(out) + max(out)) > 180.0:
+        out = [lo - 360.0 for lo in out]
+    return out
+
+
+_BBOX_GRID_DEG = 0.05
+
+
+def region_crosses_antimeridian(region: RegionSpec) -> bool:
+    """True when a region's box runs past +/-180 degrees (see `build_dynamic_bbox_region`)."""
+    return region.east > 180.0 or region.west < -180.0
 
 
 def build_dynamic_bbox_region(
@@ -1094,11 +1312,15 @@ def build_dynamic_bbox_region(
     high-detail OSMnx local street-graph downloads (< 50 km span).
     """
     lats = [p.lat for p in waypoints]
-    lons = [p.lon for p in waypoints]
-    south = round(min(lats) - pad_deg, 3)
-    north = round(max(lats) + pad_deg, 3)
-    west = round(min(lons) - pad_deg * 1.25, 3)
-    east = round(max(lons) + pad_deg * 1.25, 3)
+    # Across the antimeridian the box is measured the short way round, not 360 degrees wide
+    lons = _unwrap_lons([p.lon for p in waypoints])
+    # Edges are moved outward to a 0.05 degree grid. Rounded to 0.001 degree, the box (and with it the name
+    # of the cached street graph) changed whenever a pin moved 100 m, and every trip downloaded a new graph.
+    grid = _BBOX_GRID_DEG
+    south = round(max(-90.0, math.floor((min(lats) - pad_deg) / grid) * grid), 3)
+    north = round(min(90.0, math.ceil((max(lats) + pad_deg) / grid) * grid), 3)
+    west = round(math.floor((min(lons) - pad_deg * 1.25) / grid) * grid, 3)
+    east = round(math.ceil((max(lons) + pad_deg * 1.25) / grid) * grid, 3)
     bbox_key = hashlib.sha256(f"{south:.3f},{north:.3f},{west:.3f},{east:.3f}".encode()).hexdigest()[:10]
 
     # Collect any curated bottlenecks that intersect the route's bounding box

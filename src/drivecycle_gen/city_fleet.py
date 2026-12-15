@@ -3,8 +3,8 @@
 from __future__ import annotations
 
 import hashlib
-import json
 import math
+import time
 import os
 import re
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -14,6 +14,7 @@ from typing import Any, Literal
 import numpy as np
 import requests
 
+from drivecycle_gen.cachefile import read_json_cache, write_json_cache
 from drivecycle_gen.geocoding import reverse_geocode
 from drivecycle_gen.models import GeoPoint, RegionSpec
 from drivecycle_gen.personas import FLEET_ARCHETYPES, sample_weighted_key
@@ -44,7 +45,10 @@ def _workplace_charger_kw(
                 st = finder.find_nearest(lat, lon, kind="ev_dc_fast", max_radius_km=0.6)
             if st is not None:
                 return 7.2
-            return 0.0
+            # "No charger here" only counts when the station service answered. While it is down the lookup
+            # finds nothing anywhere, and that used to leave every checked workplace without a charger.
+            if time.monotonic() >= finder._outage_until:
+                return 0.0
         except Exception:
             pass
     return 7.2 if float(rng.random()) < WORKPLACE_CHARGER_PROB else 0.0
@@ -154,20 +158,32 @@ def _sample_feasible_land_point(
     shared_workplace: dict[str, Any] | None = None,
     existing_same: list[tuple[float, float]] | None = None,
     use_osrm: bool = True,
+    near_known_land: bool = False,
     max_attempts: int = 10,
 ) -> tuple[float, float, str]:
     """Sample a geographically feasible point on drivable land respecting land-use separation.
 
     When real land POIs (`land_seeds`) exist, candidates stay anchored to known land sectors rather than
     sampling blindly in a 360-degree circle (which shoots into lakes/oceans for coastal cities like Chicago).
+
+    `near_known_land` says the seeds are real places: a point that gets no road check (`use_osrm=False`, past
+    the per-fleet limit on road lookups) is then placed beside one of them, or it could end up in a lake. A
+    fully offline fleet has only made-up seeds, so it keeps spreading over the whole circle.
     """
     best_pt: tuple[float, float, str] | None = None
     best_dist_m = 1e9
+    # (a cross-country region's seeds span the continent: only the ones around this centre count)
+    local_seeds = [s for s in land_seeds if _haversine_km(center_lat, center_lon, s[0], s[1]) <= 1.5 * rad_km]
+    unchecked_near_land = near_known_land and not use_osrm and bool(local_seeds)
     for attempt in range(max_attempts):
-        use_seed = len(land_seeds) >= 6 and (attempt % 3 == 2)
+        use_seed = unchecked_near_land or (len(local_seeds) >= 6 and (attempt % 3 == 2))
         if use_seed:
-            s_lat, s_lon = land_seeds[int(rng.integers(0, len(land_seeds)))]
-            jitter_km = float(rng.uniform(1.5, min(6.5, rad_km * 0.30))) if role == "home" else float(rng.uniform(1.2, min(5.0, rad_km * 0.25)))
+            s_lat, s_lon = local_seeds[int(rng.integers(0, len(local_seeds)))]
+            if unchecked_near_land:
+                # A little wider each try, to get clear of the workplace the seed may be
+                jitter_km = float(rng.uniform(0.4, 1.2 + 0.25 * attempt))
+            else:
+                jitter_km = float(rng.uniform(1.5, min(6.5, rad_km * 0.30))) if role == "home" else float(rng.uniform(1.2, min(5.0, rad_km * 0.25)))
             ang = float(rng.uniform(0.0, 2.0 * math.pi))
             cand_lat, cand_lon = _offset_latlon(s_lat, s_lon, jitter_km, ang)
         else:
@@ -190,7 +206,9 @@ def _sample_feasible_land_point(
                 shared_workplace=shared_workplace, existing_same=existing_same,
             ):
                 return slat, slon, rname
-            if d_m >= 0 and d_m < best_dist_m and _is_land_use_compatible(
+            # A home is never left on a road it was turned away from for being a freeway or highway
+            on_highway = role == "home" and bool(rname) and bool(_NON_RESIDENTIAL_ROAD_RE.search(rname))
+            if d_m >= 0 and not on_highway and d_m < best_dist_m and _is_land_use_compatible(
                 slat, slon, role,
                 workplaces=workplaces, stores=stores,
                 shared_workplace=shared_workplace, existing_same=None,
@@ -202,8 +220,8 @@ def _sample_feasible_land_point(
 
     if best_pt is not None:
         return best_pt
-    if land_seeds:
-        s_lat, s_lon = land_seeds[int(rng.integers(0, len(land_seeds)))]
+    if local_seeds:
+        s_lat, s_lon = local_seeds[int(rng.integers(0, len(local_seeds)))]
         cand_lat, cand_lon = _offset_latlon(s_lat, s_lon, 0.85, float(rng.uniform(0.0, 2.0 * math.pi)))
         return cand_lat, cand_lon, ""
     ang = float(rng.uniform(0.0, 2.0 * math.pi))
@@ -243,8 +261,11 @@ def _photon_bbox_query(
     osm_tag: str,
     limit: int = 12,
     timeout_s: float = 5.0,
-) -> list[dict[str, Any]]:
-    """Query Photon OSM search index bounded to `bbox_lonlat` (minLon,minLat,maxLon,maxLat) and `osm_tag`."""
+) -> list[dict[str, Any]] | None:
+    """Query Photon OSM search index bounded to `bbox_lonlat` (minLon,minLat,maxLon,maxLat) and `osm_tag`.
+
+    Returns None when the service did not answer, which is not the same as answering with no places.
+    """
     try:
         resp = requests.get(
             "https://photon.komoot.io/api",
@@ -253,7 +274,7 @@ def _photon_bbox_query(
             timeout=(3.0, timeout_s),
         )
         if not resp.ok:
-            return []
+            return None
         out: list[dict[str, Any]] = []
         for f in resp.json().get("features") or []:
             coords = (f.get("geometry") or {}).get("coordinates") or []
@@ -269,7 +290,37 @@ def _photon_bbox_query(
             })
         return out
     except Exception:
-        return []
+        return None
+
+
+def _has_pois(pois: Any) -> bool:
+    """A POI set worth using: the same test decides what is written to the cache and what is read back."""
+    return isinstance(pois, dict) and bool(pois.get("workplaces") or pois.get("stores"))
+
+
+def _pois_within(pois: dict[str, Any], lat: float, lon: float, radius_km: float) -> dict[str, Any] | None:
+    """The part of a POI set cached for another centre that lies inside the area asked for now."""
+
+    def near(rows: Any) -> list[dict[str, Any]]:
+        kept = []
+        for row in rows or []:
+            try:
+                if _haversine_km(lat, lon, float(row["lat"]), float(row["lon"])) <= radius_km:
+                    kept.append(row)
+            except (KeyError, TypeError, ValueError):
+                continue
+        return kept
+
+    trimmed = {
+        **pois,
+        "center_lat": lat,
+        "center_lon": lon,
+        "radius_km": radius_km,
+        "workplaces": near(pois.get("workplaces")),
+        "stores": near(pois.get("stores")),
+        "neighborhoods": near(pois.get("neighborhoods")),
+    }
+    return trimmed if _has_pois(trimmed) else None
 
 
 def discover_city_pois(
@@ -294,35 +345,33 @@ def discover_city_pois(
     rad_r = int(round(max(8.0, min(60.0, float(radius_km)))))
     key = hashlib.sha256(f"pois_v3|{lat_r}|{lon_r}|{rad_r}".encode()).hexdigest()[:16]
     cache_file = cdir / f"pois_{key}.json"
-    if cache_file.exists():
-        try:
-            cached = json.loads(cache_file.read_text())
-            if cached.get("workplaces") and cached.get("stores"):
-                return cached
-        except Exception:
-            pass
+    # Whatever was good enough to write is good enough to read: a city where only workplaces (or only
+    # stores) were found used to be stored and then queried again, all 29 requests, on every call
+    cached = read_json_cache(cache_file)
+    if _has_pois(cached):
+        return cached
     # Also remember any legacy v2 or nearby cached POI file as an instant fallback if Photon/Overpass is down
     nearby_fallback: dict[str, Any] | None = None
     key_v2 = hashlib.sha256(f"pois_v2|{lat_r}|{lon_r}|{rad_r}".encode()).hexdigest()[:16]
-    v2_file = cdir / f"pois_{key_v2}.json"
-    if v2_file.exists():
-        try:
-            cand = json.loads(v2_file.read_text())
-            if cand.get("workplaces") and cand.get("stores"):
-                nearby_fallback = cand
-        except Exception:
-            pass
+    cand_v2 = read_json_cache(cdir / f"pois_{key_v2}.json")
+    if _has_pois(cand_v2):
+        nearby_fallback = cand_v2
     if nearby_fallback is None:
+        # A file cached for a nearby centre covers a different area (and maybe a larger radius): only the
+        # places inside the area asked for now may be used, or a workplace turns up 75 km away
         best_d = 25.0
         for p in sorted(cdir.glob("pois_*.json")):
             try:
-                cand = json.loads(p.read_text())
-                if not (cand.get("workplaces") and cand.get("stores")):
+                cand = read_json_cache(p)
+                if not _has_pois(cand):
                     continue
                 d_km = _haversine_km(lat_r, lon_r, float(cand.get("center_lat", 999.0)), float(cand.get("center_lon", 999.0)))
-                if d_km < best_d:
+                if d_km >= best_d:
+                    continue
+                trimmed = _pois_within(cand, lat_r, lon_r, float(rad_r))
+                if trimmed is not None:
                     best_d = d_km
-                    nearby_fallback = cand
+                    nearby_fallback = trimmed
             except Exception:
                 continue
 
@@ -330,6 +379,8 @@ def discover_city_pois(
     stores: list[dict[str, Any]] = []
     neighborhoods: list[dict[str, Any]] = []
     source = "synthetic"
+    photon_unanswered = 0
+    photon_jobs = 0
 
     if use_overpass:
         dlat = min(rad_r, 40) / 111.32
@@ -370,24 +421,31 @@ def discover_city_pois(
             ("hood", "lake", "place:suburb", 12),
         ]
 
+        photon_jobs = len(jobs)
+        answers: list[list[dict[str, Any]] | None] = [None] * len(jobs)
         with ThreadPoolExecutor(max_workers=4) as pool:
             futs = {
-                pool.submit(_photon_bbox_query, q, bbox_ph, tag, lim, 5.0): kind
-                for kind, q, tag, lim in jobs
+                pool.submit(_photon_bbox_query, q, bbox_ph, tag, lim, 5.0): job_idx
+                for job_idx, (_kind, q, tag, lim) in enumerate(jobs)
             }
             for fut in as_completed(futs):
                 check_active_cancelled()
-                kind = futs[fut]
                 try:
-                    rows = fut.result()
+                    answers[futs[fut]] = fut.result()
                 except Exception:
-                    rows = []
-                if kind == "work":
-                    workplaces.extend(rows)
-                elif kind == "store":
-                    stores.extend(rows)
-                else:
-                    neighborhoods.extend(rows)
+                    answers[futs[fut]] = None
+        # Merged in the order the queries are listed, not the order the answers arrived in: the lists are
+        # cut to a limit below, so arrival order used to decide which places a fleet was built from
+        for (kind, _q, _tag, _lim), rows in zip(jobs, answers):
+            if rows is None:
+                photon_unanswered += 1
+                continue
+            if kind == "work":
+                workplaces.extend(rows)
+            elif kind == "store":
+                stores.extend(rows)
+            else:
+                neighborhoods.extend(rows)
 
         workplaces = _dedupe_pois(workplaces, min_sep_km=0.55, limit=48)
         stores = _dedupe_pois(stores, min_sep_km=0.55, limit=36)
@@ -456,9 +514,12 @@ def discover_city_pois(
         "stores": stores,
         "neighborhoods": neighborhoods,
     }
-    if source != "synthetic" and (workplaces or stores):
+    # A set built while a good part of the queries went unanswered is used for this run but not kept, so
+    # one bad minute at the search service does not become the city's permanent place list
+    mostly_answered = photon_unanswered * 4 <= photon_jobs
+    if source != "synthetic" and _has_pois(result) and mostly_answered:
         try:
-            cache_file.write_text(json.dumps(result))
+            write_json_cache(cache_file, result)
         except Exception:
             pass
     return result
@@ -535,7 +596,7 @@ def build_city_fleet_region(
         wlat, wlon, _ = _sample_feasible_land_point(
             center_lat, center_lon, rad_km, "work", rng,
             land_seeds=land_seeds, existing_same=existing_w,
-            use_osrm=(use_overpass and idx_w < 14),
+            use_osrm=(use_overpass and idx_w < 14), near_known_land=use_overpass,
         )
         workplaces.append({
             "name": f"{short_city} {dir_labels[idx_w % len(dir_labels)]} Business Park",
@@ -552,7 +613,7 @@ def build_city_fleet_region(
         slat, slon, _ = _sample_feasible_land_point(
             center_lat, center_lon, rad_km, "store", rng,
             land_seeds=land_seeds, existing_same=existing_s,
-            use_osrm=(use_overpass and idx_s < 14),
+            use_osrm=(use_overpass and idx_s < 14), near_known_land=use_overpass,
         )
         stores.append({
             "name": f"{short_city} {store_fallbacks[idx_s % len(store_fallbacks)]}",
@@ -671,7 +732,7 @@ def build_city_fleet_region(
                 center_lat, center_lon, rad_km, "home", rng,
                 land_seeds=land_seeds, workplaces=wp_dicts, stores=st_dicts,
                 shared_workplace=shared_wp_dict, existing_same=placed_homes,
-                use_osrm=(use_overpass and h_i < 24),
+                use_osrm=(use_overpass and h_i < 24), near_known_land=use_overpass,
             )
             if road_nm and any(ch.isalpha() for ch in road_nm):
                 hname = f"Home ({road_nm})"
@@ -805,6 +866,12 @@ def build_city_fleet_region(
     return region, driver_anchors, poi_summary
 
 
+# Curated home/work/errand anchors farther than this from the fleet centre belong to another city
+_METRO_ANCHOR_KM = 100.0
+# Farthest out-of-town destination (straight line, one way) a fleet driver takes as a weekend excursion
+_MAX_EXCURSION_KM = 300.0
+
+
 def expand_curated_fleet_region(
     base_region: RegionSpec,
     n_drivers: int,
@@ -829,8 +896,17 @@ def expand_curated_fleet_region(
     elif base_region.name == "metro_detroit_north":
         c_lat, c_lon, rad_km, city_label = 42.50, -83.14, 18.0, "Troy, MI"
     else:
-        c_lat = 0.5 * (base_region.north + base_region.south)
-        c_lon = 0.5 * (base_region.east + base_region.west)
+        # A corridor or cross-country region spans states; its fleet lives where its home anchors are,
+        # not at the middle of the bounding box (Kansas, for the cross-country region: 1,800 km commutes)
+        core = [a for a in base_region.anchors.values() if a.location_type == "home"] or [
+            a for a in base_region.anchors.values() if a.location_type in ("work", "errand")
+        ]
+        if core:
+            c_lat = float(np.median([a.lat for a in core]))
+            c_lon = float(np.median([a.lon for a in core]))
+        else:
+            c_lat = 0.5 * (base_region.north + base_region.south)
+            c_lon = 0.5 * (base_region.east + base_region.west)
         rad_km = 20.0
         city_label = base_region.display_name
 
@@ -849,10 +925,24 @@ def expand_curated_fleet_region(
     anchors: dict[str, GeoPoint] = dict(base_region.anchors)
 
     # Base curated work, store, home, and excursion IDs
-    base_works = [a for a in base_region.anchors.values() if a.location_type == "work"]
-    base_stores = [a for a in base_region.anchors.values() if a.location_type == "errand"]
-    base_homes = [a for a in base_region.anchors.values() if a.location_type == "home"]
-    base_excursions = [a for a in base_region.anchors.values() if a.location_type in ("other", "charger")]
+    # Only the anchors of the fleet's own metro area: the cross-country region also has homes and offices in
+    # Denver, and pairing a Detroit home with a Denver office is a 1,850 km commute
+    def _metro(kind: str) -> list[GeoPoint]:
+        return [
+            a for a in base_region.anchors.values()
+            if a.location_type == kind and _haversine_km(c_lat, c_lon, a.lat, a.lon) <= _METRO_ANCHOR_KM
+        ]
+
+    base_works = _metro("work")
+    base_stores = _metro("errand")
+    base_homes = _metro("home")
+    # Curated regions mark their out-of-town destinations "highway_dest". A weekend excursion is a day trip,
+    # so only the ones within reach of the fleet's home area qualify.
+    base_excursions = [
+        a for a in base_region.anchors.values()
+        if a.location_type in ("highway_dest", "other", "charger")
+        and _haversine_km(c_lat, c_lon, a.lat, a.lon) <= _MAX_EXCURSION_KM
+    ]
 
     target_works = 1 if disp_mode == "residential_only" else max(len(base_works), int(round(disp * 2.2)))
     target_stores = max(len(base_stores), int(round(5 + disp * 1.2)))
@@ -977,7 +1067,7 @@ def expand_curated_fleet_region(
                 c_lat, c_lon, rad_km, "home", rng,
                 land_seeds=land_seeds_c, workplaces=wp_dicts_c, stores=st_dicts_c,
                 shared_workplace=shared_wp_c, existing_same=placed_homes_c,
-                use_osrm=(use_overpass and h_idx < 16),
+                use_osrm=(use_overpass and h_idx < 16), near_known_land=use_overpass,
             )
             hlat = float(np.clip(hlat, base_region.south + 0.015, base_region.north - 0.015))
             hlon = float(np.clip(hlon, base_region.west + 0.015, base_region.east - 0.015))

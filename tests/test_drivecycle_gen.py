@@ -1037,7 +1037,7 @@ def test_multistop_via_dwell_hybrid_auto_stops_and_overnight_hotels(tmp_path: Pa
 
     v_bev = build_vehicle_spec("midsize_suv", "bev", ev_range_mi=260.0)
     mid_lunch = WaypointStop(
-        point=GeoPoint(id="mid_lunch", name="Midway Lunch Stop", lat=41.5, lon=-89.5),
+        point=GeoPoint(id="mid_lunch", name="Midway Lunch Stop", lat=41.5, lon=float(xc_lons[5])),
         dwell_min=45.0,
         mode="park",
     )
@@ -4473,7 +4473,7 @@ def test_regression_cli_says_when_it_drops_or_replaces_something(tmp_path: Path,
 
     cache = tmp_path / "cache"
     with pytest.warns(UserWarning, match="Could not load the street map"):
-        basemap = extract_vector_basemap(METRO_DETROIT_NORTH, cache_dir=cache, provider=OfflineProvider(cache_dir=cache))
+        basemap = extract_vector_basemap(METRO_DETROIT_NORTH, cache_dir=cache, provider=OfflineProvider(cache_dir=cache), allow_download=True)
     assert basemap["layers"] == {"0": [], "1": [], "2": [], "3": []} and len(basemap["anchors"]) == len(METRO_DETROIT_NORTH.anchors)
     assert not (cache / "metro_detroit_north_basemap.json").exists(), "the stand-in basemap is not cached"
 
@@ -4812,8 +4812,1267 @@ def test_regression_fleet_towing_template_zip_paths_and_worker_failures() -> Non
         procs = list(pool._processes.values())
         assert procs and all(p.is_alive() for p in procs)
         _stop_fleet_workers(pool)
-        for p in procs:
-            p.join(timeout=10)
+        # Asked repeatedly: the pool's own thread waits on the same processes, and while it collects one that
+        # has exited, is_alive() briefly answers True (and join() returns early)
+        deadline = time.monotonic() + 10.0
+        while any(p.is_alive() for p in procs) and time.monotonic() < deadline:
+            time.sleep(0.01)
         assert not any(p.is_alive() for p in procs)
     finally:
         pool.shutdown(wait=False, cancel_futures=True)
+
+
+class _FakeHttp:
+    """Minimal stand-in for a `requests` response."""
+
+    def __init__(self, status: int, payload=None, headers: dict | None = None) -> None:
+        self.status_code = status
+        self.ok = status < 400
+        self._payload = payload
+        self.headers = headers or {}
+
+    def json(self):
+        if self._payload is None:
+            raise ValueError("not JSON")
+        return self._payload
+
+
+def test_regression_odd_speed_tags_unreachable_points_and_osrm_errors(tmp_path: Path, monkeypatch) -> None:
+    """Bad maxspeed tags get the class default, and a route that cannot be found says so in plain words."""
+    import pytest
+
+    import drivecycle_gen.routing as routing_mod
+    from drivecycle_gen.routing import NoRouteError, OSRMRouteProvider
+
+    # Speed tags that are not a usable speed fall back to the road class (primary: 45 mph)
+    default = 45.0 * 0.44704
+    for tag in ("0", "walk", True, "none", "signals", "-5", "999", None, "", "DE:urban"):
+        assert parse_maxspeed_mps(tag, "primary") == default, tag
+    assert abs(parse_maxspeed_mps("50 km/h", "primary") - 50 / 3.6) < 1e-9
+    assert abs(parse_maxspeed_mps(["25 mph", "35 mph"], "primary") - 25 * 0.44704) < 1e-9
+    assert abs(parse_maxspeed_mps("walk;30 mph", "primary") - 30 * 0.44704) < 1e-9
+    assert abs(parse_maxspeed_mps(40, "primary") - 40 / 3.6) < 1e-9
+
+    def line_graph(maxspeed) -> nx.MultiDiGraph:
+        G = nx.MultiDiGraph()
+        for i in range(4):
+            G.add_node(i, y=42.50 + 0.01 * i, x=-83.10)
+        for u, v in ((0, 1), (1, 2), (2, 3)):
+            G.add_edge(u, v, length=1100.0, highway="primary", maxspeed=maxspeed, name="Main")
+            G.add_edge(v, u, length=1100.0, highway="primary", maxspeed=maxspeed, name="Main")
+        # A second piece of road with no link to the first
+        G.add_node(10, y=42.60, x=-83.10)
+        G.add_node(11, y=42.61, x=-83.10)
+        G.add_edge(10, 11, length=1100.0, highway="primary", name="Island Rd")
+        G.add_edge(11, 10, length=1100.0, highway="primary", name="Island Rd")
+        return G
+
+    a = GeoPoint(id="a", name="Start", lat=42.50, lon=-83.10)
+    b = GeoPoint(id="b", name="End", lat=42.53, lon=-83.10)
+    island = GeoPoint(id="island", name="Island", lat=42.61, lon=-83.10)
+    # maxspeed="0" used to fail route construction with a pydantic error
+    route = OSMnxRouteProvider(graph=line_graph("0")).route(a, b, METRO_DETROIT_NORTH)
+    assert {round(seg.speed_limit_mps, 4) for seg in route.segments} == {round(default, 4)}
+    # An unreachable destination used to leak networkx.NetworkXNoPath ("No path between 0 and 11")
+    for penalties in (True, False):
+        prov = OSMnxRouteProvider(graph=line_graph("35 mph"), use_turn_and_signal_penalties=penalties)
+        with pytest.raises(NoRouteError, match="No drivable route from 'Start' .* to 'Island' .* not connected"):
+            prov.route(a, island, METRO_DETROIT_NORTH)
+    assert issubclass(NoRouteError, ValueError), "reported as a problem with the input, not a crash"
+
+    # OSRM: the error body is read before the HTTP status, a busy server is retried, HTML is not parsed as JSON
+    answers: list[_FakeHttp] = []
+    asked: list[str] = []
+
+    def fake_get(url, **kwargs):
+        asked.append(url)
+        return answers.pop(0)
+
+    waits: list[float] = []
+    monkeypatch.setattr(routing_mod.requests, "get", fake_get)
+    monkeypatch.setattr(routing_mod, "sleep_or_cancel", lambda s: waits.append(float(s)))
+    osrm = OSRMRouteProvider(cache_dir=tmp_path / "cache")
+
+    answers[:] = [_FakeHttp(400, {"code": "NoRoute", "message": "Impossible route between points"})]
+    with pytest.raises(NoRouteError, match="No drivable route from 'Start' .* Impossible route between points"):
+        osrm._fetch_osrm_json([a, b])
+    answers[:] = [_FakeHttp(200, None)]  # an HTML error page served with status 200
+    with pytest.raises(RuntimeError, match="HTTP 200 without a route"):
+        osrm._fetch_osrm_json([a, b])
+    answers[:] = [_FakeHttp(429, None)] * 3
+    with pytest.raises(RuntimeError, match="rate limited"):
+        osrm._fetch_osrm_json([a, b])
+    assert len(waits) == 2 and not list(osrm.cache_dir.glob("*.json")), "failures are retried, and never cached"
+
+    good = {"code": "Ok", "routes": [{"legs": []}]}
+    answers[:] = [_FakeHttp(429, {"message": "Too Many Requests"}, {"Retry-After": "7"}), _FakeHttp(200, good)]
+    waits.clear()
+    assert osrm._fetch_osrm_json([a, b]) == good and waits == [7.0]
+    (cache_file,) = osrm.cache_dir.glob("osrm_*.json")
+    asked.clear()
+    assert osrm._fetch_osrm_json([a, b]) == good and asked == [], "the answer is served from the cache"
+
+    # A cache file cut short by an interrupted run is fetched again instead of failing every later call
+    cache_file.write_text(cache_file.read_text()[:9])
+    answers[:] = [_FakeHttp(200, good)]
+    assert osrm._fetch_osrm_json([a, b]) == good and len(asked) == 1
+    assert json_loads_file(cache_file) == good
+
+
+def json_loads_file(path: Path):
+    import json
+
+    return json.loads(path.read_text())
+
+
+def test_regression_cache_files_recover_and_offline_search_is_not_kept(tmp_path: Path, monkeypatch) -> None:
+    """Cache files are written whole or not at all, a damaged one is refetched, and offline answers are not stored."""
+    import requests
+
+    import drivecycle_gen.geocoding as geocoding_mod
+    from drivecycle_gen.cachefile import read_json_cache, write_json_cache
+    from drivecycle_gen.elevation import OpenTopoDataProvider
+    from drivecycle_gen.map_view import extract_vector_basemap
+
+    # The helper: nothing is left behind by a failed write, and an unreadable file reads as "not cached"
+    target = tmp_path / "c" / "data.json"
+    write_json_cache(target, {"a": 1})
+    assert read_json_cache(target) == {"a": 1}
+    try:
+        write_json_cache(target, {"a": {1, 2}})  # a set cannot be written as JSON
+    except TypeError:
+        pass
+    assert read_json_cache(target) == {"a": 1} and [f.name for f in target.parent.iterdir()] == ["data.json"]
+    target.write_text('{"a": [1, 2')
+    assert read_json_cache(target) is None and not target.exists()
+    assert read_json_cache(tmp_path / "c" / "missing.json") is None
+
+    # Elevation: a truncated file used to raise JSONDecodeError on every later lookup
+    coords = [(40.0 + 0.001 * i, -105.0) for i in range(6)]
+    calls, _ = _patch_elevation_service(monkeypatch, lambda ds, n, k: _dem_ok(ds, n))
+    dem = OpenTopoDataProvider(cache_dir=tmp_path / "elev", min_request_interval_s=0.0)
+    first = dem.get_elevations(coords)
+    (elev_file,) = (tmp_path / "elev").rglob("*.json")
+    elev_file.write_text(elev_file.read_text()[:15])
+    assert list(dem.get_elevations(coords)) == list(first) and len(calls) == 2
+    assert list(dem.get_elevations(coords)) == list(first) and len(calls) == 2, "and it is cached again"
+
+    # Basemap: the same for the map viewer's cached background
+    bm_cache = tmp_path / "bm"
+    bm_cache.mkdir()
+    (bm_cache / "metro_detroit_north_basemap.json").write_text('{"region": "metro_detr')
+    basemap = extract_vector_basemap(METRO_DETROIT_NORTH, cache_dir=bm_cache, provider=OSMnxRouteProvider(graph=_build_synthetic_detroit_graph()))
+    assert sum(len(v) for v in basemap["layers"].values()) > 0
+    assert json_loads_file(bm_cache / "metro_detroit_north_basemap.json") == basemap
+
+    # Geocoder: built-in anchors offered while offline used to be stored for good, hiding real results later
+    def offline(*args, **kwargs):
+        raise requests.exceptions.ConnectionError("offline")
+
+    monkeypatch.setattr(geocoding_mod.requests, "get", offline)
+    while_offline = geocoding_mod.geocode_search("troy", cache_dir=tmp_path / "geo", limit=5)
+    assert while_offline and {r["source"] for r in while_offline} == {"anchor"}
+    assert not list((tmp_path / "geo").rglob("search_*.json"))
+
+    feature = {"geometry": {"coordinates": [-73.69, 42.73]}, "properties": {"name": "Troy", "state": "New York", "country": "United States", "osm_key": "place", "osm_value": "city"}}
+    monkeypatch.setattr(geocoding_mod.requests, "get", lambda *a, **k: _FakeHttp(200, {"features": [feature]}))
+    online = geocoding_mod.geocode_search("troy", cache_dir=tmp_path / "geo", limit=5)
+    assert online[0]["source"] == "photon" and abs(online[0]["lat"] - 42.73) < 1e-6
+    monkeypatch.setattr(geocoding_mod.requests, "get", offline)
+    assert geocoding_mod.geocode_search("troy", cache_dir=tmp_path / "geo", limit=5) == online, "a real answer is kept"
+
+
+def test_regression_elevation_samples_long_routes_by_distance_and_fills_gaps(tmp_path: Path, monkeypatch) -> None:
+    """A long route is sampled along the road, and a single missing value does not discard the dataset."""
+    import drivecycle_gen.elevation as elevation_mod
+    from drivecycle_gen.elevation import OpenTopoDataProvider
+
+    # A constant 5% climb with very uneven node spacing (15 m in town, 400 m on the open road), 1,500 nodes.
+    # Sampling every k-th node and interpolating by node count reported grades from 1.4% to over 100%.
+    rng = np.random.default_rng(1)
+    dist = np.concatenate([[0.0], np.cumsum(rng.choice([15.0, 400.0], 1499))])
+    coords = [(40.0 + d / 111_194.9, -100.0) for d in dist]
+    asked: list[int] = []
+
+    def slope(url, json=None, timeout=None, **kwargs):
+        pts = [float(p.split(",")[0]) for p in json["locations"].split("|")]
+        asked.append(len(pts))
+        return _FakeElevationResponse(200, [{"elevation": 1000.0 + 0.05 * (lat - 40.0) * 111_194.9} for lat in pts])
+
+    monkeypatch.setattr(elevation_mod.requests, "post", slope)
+    dem = OpenTopoDataProvider(cache_dir=tmp_path / "elev", min_request_interval_s=0.0)
+    elev = dem.get_elevations(coords)
+    assert sum(asked) <= 380
+    grades = np.diff(elev) / np.diff(dist) * 100.0
+    assert float(np.max(np.abs(elev - (1000.0 + 0.05 * dist)))) < 0.5
+    assert 4.8 < float(grades.min()) <= float(grades.max()) < 5.2, (grades.min(), grades.max())
+
+    # One null among 20 points: the value is filled from its neighbours. It used to throw away the 10 m
+    # dataset and store the 90 m one in its place.
+    def one_void(dataset, n, call_no):
+        base = {"ned10m": 1609.0, "srtm90m": 900.0}[dataset]
+        return _FakeElevationResponse(200, [{"elevation": None if i == 3 else base + 2.0 * i} for i in range(n)])
+
+    calls, _ = _patch_elevation_service(monkeypatch, one_void)
+    short = [(39.7 + 0.001 * i, -105.0) for i in range(20)]
+    dem2 = OpenTopoDataProvider(cache_dir=tmp_path / "elev2", min_request_interval_s=0.0)
+    filled = dem2.get_elevations(short)
+    assert calls == ["ned10m"] and dem2.lookup_stats["primary"] == 1
+    assert np.allclose(filled, 1609.0 + 2.0 * np.arange(20))
+
+    # A dataset that is mostly empty here still gives way to the next one
+    def no_coverage(dataset, n, call_no):
+        if dataset == "ned10m":
+            return _FakeElevationResponse(200, [{"elevation": None if i % 2 else 5.0} for i in range(n)])
+        return _dem_ok(dataset, n)
+
+    calls, _ = _patch_elevation_service(monkeypatch, no_coverage)
+    dem3 = OpenTopoDataProvider(cache_dir=tmp_path / "elev3", min_request_interval_s=0.0)
+    assert float(dem3.get_elevations(short)[0]) == 1500.0 and calls == ["ned10m", "srtm90m"]
+
+
+def test_regression_station_lookup_radius_cells_outages_and_charger_tags(tmp_path: Path) -> None:
+    """The station search honours the radius asked for, forgets an outage, and reads charger tags correctly."""
+    from drivecycle_gen.stations import StationFinder, _parse_plugs, _parse_power_kw
+
+    # Charger output tags
+    assert _parse_power_kw({"socket:type2_combo:output": "2 x 150 kW"}) == 150.0  # was 2 kW
+    assert _parse_power_kw({"socket:type2:output": "3x22kW"}) == 22.0
+    assert _parse_power_kw({"socket:type2:output": "150000"}) == 150.0  # watts; was 150,000 kW
+    assert _parse_power_kw({"maxpower": "22000"}) == 22.0
+    assert _parse_power_kw({"socket:ccs:output": "50 kW;150 kW"}) == 150.0
+    assert _parse_power_kw({"socket:type2:output": "11000 W"}) == 11.0
+    assert _parse_power_kw({"maxpower": "7.4"}) == 7.4
+    assert _parse_power_kw({"charging_station:output": "350kW"}) == 350.0
+    # "This station has no CHAdeMO socket" is not a DC fast charger (it was read as 150 kW)
+    assert _parse_power_kw({"socket:chademo": "no"}) == 7.2 and _parse_plugs({"socket:chademo": "no"}, False) == ["CCS1"]
+    assert _parse_power_kw({"socket:type1_combo": "0"}) == 7.2
+    assert _parse_power_kw({"socket:chademo": "2"}) == 150.0 and _parse_plugs({"socket:chademo": "2"}, False) == ["CHAdeMO"]
+    assert _parse_plugs({"name": "Tesla Supercharger", "socket:type1": "no"}, False) == ["NACS"]
+
+    asked: list[tuple[float, float, int]] = []
+
+    class Finder(StationFinder):
+        answer: list | None = []
+
+        def _fetch_overpass(self, lat, lon, radius_m, kind, limit):
+            asked.append((lat, lon, radius_m))
+            return self.answer
+
+    # The radius asked for is the radius searched: 20, 28 and 35 km were all cut to 15 km
+    finder = Finder(cache_dir=tmp_path / "st")
+    for km in (12.0, 20.0, 28.0, 35.0):
+        finder.find_nearest(46.0 + km / 100.0, -100.0, kind="fuel", max_radius_km=km)
+    assert [r for _, _, r in asked] == [12_800, 20_800, 28_800, 35_800]
+
+    # A fuel station 30 km out is found when 35 km is asked for (the scheduler's last resort)
+    far = {"type": "node", "id": 7, "lat": 48.27, "lon": -100.0, "tags": {"amenity": "fuel", "name": "Far Fuel"}}
+    finder.answer = [far]
+    found = finder.find_nearest(48.0, -100.0, kind="fuel", max_radius_km=35.0)
+    assert found is not None and found.name == "Far Fuel" and 29.0 < found.detour_km < 31.0
+    assert finder.find_nearest(48.0, -100.0, kind="fuel", max_radius_km=12.0) is None
+
+    # Points in the same cache cell share one answer, fetched around the cell centre with a margin, so it
+    # holds for each of them; distances are measured from the point that asked
+    asked.clear()
+    near = {"type": "node", "id": 1, "lat": 46.005, "lon": -100.0, "tags": {"amenity": "fuel", "name": "A"}}
+    finder.answer = [near]
+    north = finder.find_nearest(46.0049, -100.0, kind="fuel")
+    south = finder.find_nearest(45.9951, -100.0, kind="fuel")
+    assert asked == [(46.0, -100.0, 12_800)]
+    assert north.detour_km == 0.01 and south.detour_km == 1.1
+    assert len(list((tmp_path / "st").rglob("ov3_46.00_-100.00_fuel_12000.json"))) == 1
+
+    # No server answering is not "no stations here": it used to be remembered for the life of the finder
+    asked.clear()
+    outage = Finder(cache_dir=tmp_path / "st2")
+    outage.answer = None
+    assert outage.find_nearest(47.0, -100.0, kind="fuel") is None
+    assert outage.find_nearest(47.0, -100.0, kind="fuel") is None and len(asked) == 1, "no hammering during the outage"
+    outage.answer = [{"type": "node", "id": 2, "lat": 47.001, "lon": -100.0, "tags": {"amenity": "fuel", "name": "B"}}]
+    outage._outage_until = 0.0  # the cooldown has passed
+    assert outage.find_nearest(47.0, -100.0, kind="fuel").name == "B"
+
+
+def test_regression_city_pois_cache_order_and_curated_fleet_regions(tmp_path: Path, monkeypatch) -> None:
+    """Place discovery is repeatable and cached consistently; curated fleets stay in their own metro area."""
+    import json
+    import random
+    import time
+
+    import requests
+
+    import drivecycle_gen.city_fleet as city_fleet_mod
+    from drivecycle_gen import US_CROSS_COUNTRY
+    from drivecycle_gen.city_fleet import _haversine_km, discover_city_pois, expand_curated_fleet_region
+
+    def no_overpass(*args, **kwargs):
+        raise requests.exceptions.ConnectionError("offline")
+
+    monkeypatch.setattr(city_fleet_mod.requests, "post", no_overpass)
+
+    # A cached set for another centre is cut to the area asked for (a workplace 75.7 km out was returned)
+    cdir = tmp_path / "poi" / "city_pois"
+    cdir.mkdir(parents=True)
+    other_centre = {
+        "center_lat": 42.5, "center_lon": -83.1, "radius_km": 60, "source": "osm_photon",
+        "workplaces": [{"name": "Far Works", "lat": 43.03, "lon": -83.1, "category": "office"}, {"name": "Near Works", "lat": 42.36, "lon": -83.06, "category": "office"}],
+        "stores": [{"name": "Far Store", "lat": 42.5, "lon": -83.1, "category": "mall"}],
+        "neighborhoods": [],
+    }
+    (cdir / "pois_other.json").write_text(json.dumps(other_centre))
+    offline = discover_city_pois(42.35, -83.05, radius_km=10.0, cache_dir=tmp_path / "poi", use_overpass=False)
+    assert [w["name"] for w in offline["workplaces"]] == ["Near Works"] and offline["stores"] == []
+    assert (offline["center_lat"], offline["center_lon"], offline["radius_km"]) == (42.35, -83.05, 10.0)
+
+    # What is written to the cache is read back: a city with offices but no stores repeated all 29 queries
+    queries: list[str] = []
+
+    def offices_only(q, bbox, tag, limit, timeout):
+        queries.append(q)
+        return [{"name": f"Office {q}", "lat": 45.0 + 0.01 * (len(queries) % 7), "lon": -93.0, "category": "office"}] if tag == "office" else []
+
+    monkeypatch.setattr(city_fleet_mod, "_photon_bbox_query", offices_only)
+    first = discover_city_pois(45.0, -93.0, radius_km=10.0, cache_dir=tmp_path / "poi2")
+    assert len(queries) == 29 and first["workplaces"] and not first["stores"]
+    assert discover_city_pois(45.0, -93.0, radius_km=10.0, cache_dir=tmp_path / "poi2") == first and len(queries) == 29
+
+    # A run where the search service mostly failed is used but not kept as the city's place list
+    def flaky(q, bbox, tag, limit, timeout):
+        return [{"name": "Lone Office", "lat": 45.0, "lon": -93.0, "category": "office"}] if q == "tech" else None
+
+    monkeypatch.setattr(city_fleet_mod, "_photon_bbox_query", flaky)
+    partial = discover_city_pois(44.0, -93.0, radius_km=10.0, cache_dir=tmp_path / "poi3")
+    assert [w["name"] for w in partial["workplaces"]] == ["Lone Office"]
+    assert not list((tmp_path / "poi3" / "city_pois").glob("*.json"))
+
+    # The same places whatever order the answers arrive in (results were appended as threads finished)
+    def slow(q, bbox, tag, limit, timeout):
+        time.sleep(random.random() * 0.01)
+        shift = sum(map(ord, q)) % 11
+        return [{"name": f"{q} {i}", "lat": 45.0 + 0.004 * i + 0.0001 * shift, "lon": -93.0 + 0.004 * shift, "category": tag} for i in range(6)]
+
+    monkeypatch.setattr(city_fleet_mod, "_photon_bbox_query", slow)
+    runs = {json.dumps(discover_city_pois(45.0, -93.0, radius_km=10.0, cache_dir=tmp_path / f"order{i}"), sort_keys=True) for i in range(5)}
+    assert len(runs) == 1
+
+    # Curated regions: excursions are the region's out-of-town destinations (the lookup matched no anchor
+    # type curated regions use, so every "excursion" was the first office)
+    def expand(region, n=8):
+        return expand_curated_fleet_region(region, n_drivers=n, rng=np.random.default_rng(3), cache_dir=tmp_path / "cf", use_overpass=False)
+
+    def km(reg, a_id, b_id):
+        return _haversine_km(reg.anchors[a_id].lat, reg.anchors[a_id].lon, reg.anchors[b_id].lat, reg.anchors[b_id].lon)
+
+    for region in (METRO_DETROIT_NORTH, COLORADO_I70_CORRIDOR):
+        reg, drivers, summary = expand(region)
+        excursions = {d["road_trip_legs"][0] for d in drivers}
+        assert excursions and all(reg.anchors[e].location_type == "highway_dest" for e in excursions), excursions
+        assert {e["id"] for e in summary["excursions"]} >= excursions
+    assert len({d["road_trip_legs"][0] for d in expand(COLORADO_I70_CORRIDOR)[1]}) >= 4
+
+    # The cross-country region's fleet lives around its Detroit homes, not at the middle of the map in
+    # Kansas with offices 1,800 km from home
+    reg, drivers, summary = expand(US_CROSS_COUNTRY, n=12)
+    assert abs(summary["center_lat"] - 42.46) < 0.2 and abs(summary["center_lon"] + 83.15) < 0.2
+    assert max(km(reg, d["home_id"], d["work_id"]) for d in drivers) < 60.0
+    assert max(km(reg, d["home_id"], d["road_trip_legs"][0]) for d in drivers) < 330.0
+    assert all(reg.anchors[d["road_trip_legs"][0]].location_type == "highway_dest" for d in drivers)
+
+
+def test_regression_map_viewer_custom_regions_without_unasked_downloads(tmp_path: Path) -> None:
+    """The viewer opens custom-route output and never downloads a street graph just to draw a background."""
+    import warnings
+
+    import pytest
+
+    from drivecycle_gen.map_view import build_map_viewer_html, extract_vector_basemap
+    from drivecycle_gen.routing import build_dynamic_bbox_region
+    from drivecycle_gen.vehicle import build_vehicle_spec
+
+    prov = OSMnxRouteProvider(graph=_build_synthetic_detroit_graph())
+    start = GeoPoint(id="p_a", name="Start", lat=42.49, lon=-83.14)
+    end = GeoPoint(id="p_b", name="End", lat=42.60, lon=-83.20)
+    region = build_dynamic_bbox_region([start, end])
+    assert region.name.startswith("custom_bbox_")
+    trip = generate_road_trip([start, end], region, prov, start_time=datetime(2026, 7, 11, 8, 30), vehicle=build_vehicle_spec("midsize_suv", "ice"), use_overpass=False, auto_vehicle_stops=False, dt_s=1.0, seed=3, cache_dir=str(tmp_path / "cache"))
+    out_dir = tmp_path / "out"
+    export_schedule(trip, out_dir, formats=("csv",))
+
+    class NoDownload(OSMnxRouteProvider):
+        def ensure_graph(self, region, force_download=False):
+            raise AssertionError("the viewer tried to download the street graph")
+
+    # Used to fail with KeyError: Unknown region 'custom_bbox_...'
+    with pytest.warns(UserWarning, match="No cached street map for custom_bbox_.*--download-streets"):
+        html_text = build_map_viewer_html(out_dir, cache_dir=tmp_path / "cache", provider=NoDownload(cache_dir=tmp_path / "cache"))
+    assert "Custom Map Route" in html_text and "rt_leg01" in html_text
+    assert not list((tmp_path / "cache").glob("*_basemap.json")), "the street-less stand-in is not cached"
+
+    # With the provider the trip was routed with, the streets are drawn and nothing is warned about
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        with_streets = build_map_viewer_html(out_dir, cache_dir=tmp_path / "cache", provider=prov)
+    assert len(with_streets) > len(html_text)
+
+    # A built-in region with an empty cache: no download unless asked for
+    with pytest.warns(UserWarning, match="No cached street map for metro_detroit_north"):
+        basemap = extract_vector_basemap(METRO_DETROIT_NORTH, cache_dir=tmp_path / "empty", provider=NoDownload(cache_dir=tmp_path / "empty"))
+    assert sum(len(v) for v in basemap["layers"].values()) == 0 and len(basemap["anchors"]) == len(METRO_DETROIT_NORTH.anchors)
+    # Asked for, the download is attempted (here it fails, which is reported as before)
+    with pytest.warns(UserWarning, match="Could not load the street map"):
+        extract_vector_basemap(METRO_DETROIT_NORTH, cache_dir=tmp_path / "empty", provider=NoDownload(cache_dir=tmp_path / "empty"), allow_download=True)
+
+
+def _ui_state_with_synthetic_roads(tmp_path: Path):
+    """A UI server state that routes on the synthetic Detroit grid (no network)."""
+    from drivecycle_gen.web import _StudioState
+
+    state = _StudioState(cache_dir=str(tmp_path / "cache"))
+    provider = OSMnxRouteProvider(graph=_build_synthetic_detroit_graph())
+    state._providers = {"analytic": provider, "dem": provider, "osrm": provider}
+    return state
+
+
+def test_regression_ui_api_refuses_bad_numbers_and_keeps_every_stop(tmp_path: Path) -> None:
+    """W23/W24: NaN and out-of-range inputs are named and refused, answers are strict JSON, anchor stops are kept."""
+    import http.client
+    import json
+    import threading
+    from http.server import ThreadingHTTPServer
+
+    import pytest
+
+    from drivecycle_gen.web import _json_safe, _make_handler
+
+    state = _ui_state_with_synthetic_roads(tmp_path)
+    base = {
+        "region": "metro_detroit_north",
+        "origin": {"anchor_id": "royal_oak_home"},
+        "destination": {"anchor_id": "troy_office"},
+        "datetime": "2026-04-06T07:45",
+        "seed": 5,
+    }
+    for field, value in (
+        ("load_factor", float("nan")),
+        ("load_factor", 99),
+        ("seed", -3),
+        ("seed", 2.5),
+        ("ev_range_mi", float("inf")),
+        ("aux_cold_scale", float("nan")),
+        ("trailer_weight_lbs", "abc"),
+        ("trailer_weight_lbs", 50000),
+    ):
+        with pytest.raises(ValueError, match=field):
+            state.run_trip({**base, field: value})
+    with pytest.raises(ValueError, match="from lat"):
+        state.run_trip({**base, "origin": {"lat": float("nan"), "lon": -83.1}})
+    with pytest.raises(ValueError, match="from lat"):
+        state.run_trip({**base, "origin": {"lat": 95, "lon": -83.1}})
+    for field, value in (("drivers", 0), ("days", float("nan")), ("towing_share", 1.5), ("dispersion", 99)):
+        with pytest.raises(ValueError, match=field):
+            state.run_fleet({"region": "metro_detroit_north", field: value})
+
+    # A stop given only by its anchor id is a stop (it used to vanish); one that says nothing is refused
+    out = state.run_trip({**base, "stops": [{"anchor_id": "birmingham_errands", "dwell_min": 10, "mode": "park"}]})
+    assert len(out["legs"]) == 2 and [s["duration_min"] for s in out["stops"]] == [10.0]
+    assert "birmingham_errands:10m:park" in out["cli_command"]
+    with pytest.raises(ValueError, match="stop1"):
+        state.run_trip({**base, "stops": [{"dwell_min": 10}]})
+    with pytest.raises(ValueError, match="Unknown mode"):
+        state.run_trip({**base, "stops": [{"anchor_id": "birmingham_errands", "mode": "nap"}]})
+    with pytest.raises(ValueError, match="Stop #1"):
+        state.run_trip({**base, "stops": [42]})
+
+    # Whatever a result holds, the server answers in JSON a browser can parse
+    assert _json_safe({"a": [1.0, float("nan"), {"b": float("-inf")}], "c": "x"}) == {"a": [1.0, None, {"b": None}], "c": "x"}
+    state.get_job = lambda job_id: {"id": job_id, "result": {"mean": float("nan"), "ok": 1.5}}  # type: ignore[method-assign]
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _make_handler(state, bind_host="127.0.0.1"))
+    port = server.server_address[1]
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+
+    def get(path: str) -> tuple[int, str, bytes]:
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+        conn.request("GET", path)
+        resp = conn.getresponse()
+        body = resp.read()
+        conn.close()
+        return resp.status, resp.getheader("Content-Type") or "", body
+
+    def strict(raw: bytes):
+        def refuse(token: str):
+            raise AssertionError(f"{token} is not JSON")
+
+        return json.loads(raw, parse_constant=refuse)
+
+    try:
+        status, _, body = get("/api/jobs/job1")
+        assert status == 200 and strict(body)["result"] == {"mean": None, "ok": 1.5}
+        status, _, body = get("/api/stations?lat=nan&lon=-83.1")
+        assert status == 400 and "lat" in strict(body)["error"]
+        status, _, body = get("/api/reverse?lat=42.3&lon=999")
+        assert status == 400 and "lon" in strict(body)["error"]
+
+        # W11: the full-rate drive cycle of a recent run, not the profile the page plots
+        status, ctype, body = get(f"/api/run/{out['run_id']}/cycle.csv")
+        rows = body.decode().splitlines()
+        assert status == 200 and ctype.startswith("text/csv")
+        assert rows[0].startswith("time_s,vel_mps,accel_mps2,grade_pct") and "refueling" in rows[0]
+        assert len(rows) - 1 > 4 * len(out["prof"]["dist_km"])
+        times = [float(r.split(",")[0]) for r in rows[1:]]
+        assert min(b - a for a, b in zip(times, times[1:])) == pytest.approx(0.2)
+        assert times[-1] > 600.0  # the 10-minute stop is part of the exported cycle
+        assert get("/api/run/nope/cycle.csv")[0] == 404
+    finally:
+        server.shutdown()
+        server.server_close()
+
+    # Only the last few runs are kept
+    ids = [state.run_trip(base)["run_id"] for _ in range(5)]
+    assert state.export_run_csv(ids[0]) is None and state.export_run_csv(ids[-1]) is not None
+    assert state.export_run_csv(out["run_id"]) is None
+
+
+def test_regression_ui_cli_equivalent_says_what_was_simulated(tmp_path: Path) -> None:
+    """W15: the command shown for a UI run carries the settings the CLI has, and says which it cannot reproduce."""
+    from drivecycle_gen.cli import _build_parser as build_parser
+
+    state = _ui_state_with_synthetic_roads(tmp_path)
+    base = {
+        "region": "metro_detroit_north",
+        "origin": {"anchor_id": "royal_oak_home"},
+        "destination": {"anchor_id": "troy_office"},
+        "datetime": "2026-04-06T07:45",
+        "seed": 5,
+    }
+    towing = state.run_trip(
+        {
+            **base,
+            "stops": [{"anchor_id": "birmingham_errands", "dwell_min": 10, "mode": "park"}],
+            "ev_range_mi": 210,
+            "traffic": "rush_hour",
+            "trailer_weight_lbs": 1700,
+            "trailer_type": "enclosed_camper",
+            "aux_cold_scale": 1.5,
+            "plug_in_cadence": "every_other_day",
+        }
+    )
+    cmd = towing["cli_command"]
+    command, _, note = cmd.partition("  # ")
+    assert "--ev-range-mi 210" in command and "--traffic rush_hour" in command and "--plug-in every_other_day" in command
+    # 1700 lb behind a 4750 lb vehicle is 1.358, which used to be printed as 1.4
+    assert "--load-factor 1.358" in command and "--load-factor 1.4" not in command
+    assert "not reproduced" in note and "trailer 1700 lb" in note and "cold aux scale" in note
+    # What is before the comment is a command the CLI accepts
+    import shlex
+
+    args = build_parser().parse_args(shlex.split(command)[1:])
+    assert args.ev_range_mi == 210.0 and args.traffic == "rush_hour" and args.load_factor == 1.358
+
+    plain = state.run_trip(base)["cli_command"]
+    assert "#" not in plain and "--plug-in" not in plain
+    build_parser().parse_args(shlex.split(plain)[1:])
+
+
+def test_regression_ui_page_presets_tabs_exports_and_copy() -> None:
+    """W9-W22 in the page: its own functions, lifted out of docs/index.html and run under Node."""
+    import json
+    import shutil
+    import subprocess
+
+    import pytest
+
+    root = Path(__file__).resolve().parents[1]
+    ui = (root / "docs" / "index.html").read_text()
+    # W19: a touch drag on a plot selects a range instead of being taken over by the browser half-way
+    assert "#profCanvas, #energyCanvas { touch-action: pan-y; }" in ui
+    assert "canvas.addEventListener('pointercancel'" in ui
+    # W10: one function switches tabs, and the tab buttons use it
+    assert "addEventListener('click', () => switchMode(btn.dataset.mode))" in ui
+    # W22: the old fallback read 0 degC as "no temperature"
+    assert "Number(tempC) || 20.0" not in ui
+
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("Node.js is needed to execute the page's functions")
+    proc = subprocess.run(
+        [node, str(root / "tests" / "ui_page_harness.js"), str(root / "docs")],
+        capture_output=True,
+        text=True,
+        timeout=120,
+    )
+    assert proc.returncode == 0, proc.stderr
+    res = json.loads(proc.stdout)
+
+    # W22: freezing is not room temperature
+    assert res["hvac_kw"]["at_0c"] > 2.0 > res["hvac_kw"]["at_20c"] == res["hvac_kw"]["no_value"]
+
+    # W9: the fleet preset sets the controls to the fleet it shows
+    fp = res["fleet_preset"]
+    assert fp["has_params"], "docs/demo_data.json: the sample fleet records what it was built with"
+    assert (fp["mode"], fp["region"], fp["segment"], fp["vehicle_type"]) == ("fleet", "colorado_i70_corridor", "midsize_suv", "bev")
+    assert (fp["ev_range"], fp["condition"], fp["towing_pct"]) == ("280", "auto", "20")
+    assert (fp["drivers"], fp["days"], fp["start_date"]) == ("6", "7", "2026-01-19")
+
+    # W13: MAT / NPZ cannot be made for a precomputed fleet, and the page says so instead of sending CSV
+    opts = res["sample_fleet_export_options"]
+    assert opts[0].startswith("Plot profiles CSV") and all(o.endswith("[disabled]") for o in opts[1:4])
+    assert res["sample_fleet_mat_export"]["downloads"] == 0 and "precomputed fleet" in res["sample_fleet_mat_export"]["status"]
+    assert not any("[disabled]" in o for o in res["held_fleet_export_options"])
+    assert res["held_fleet_export_options"][0] == "Drive cycles CSV (.zip)"
+
+    # W11: the browser's archive is named for what it holds and its entries carry a real date
+    bz = res["browser_zip"]
+    assert bz["file"].endswith("_plot_profiles.zip") and bz["names"][0] == "README.txt"
+    assert "drivers/driver_001/plot_profile.csv" in bz["names"] and not any("full_cycle" in n for n in bz["names"])
+    assert bz["year"] >= 2026 and "not full drive cycles" in bz["status"]
+    assert res["zip_stamp"] == {"date": ((2026 - 1980) << 9) | (12 << 5) | 15, "time": (10 << 11) | (30 << 5) | 4}
+
+    # W10: Fleet shows a fleet; leaving it brings back the route and its preset, not a driver's week
+    in_fleet, back = res["tabs"]["in_fleet"], res["tabs"]["back"]
+    assert in_fleet["mode"] == "fleet" and in_fleet["calls"] == ["renderFleet {}"]
+    assert (in_fleet["vehicle_type"], in_fleet["condition"]) == ("bev", "auto")
+    assert back["mode"] == "trip" and back["preset"] == "detroit_rush" and back["shown"].startswith("Metro Detroit")
+    # ... with the vehicle and surface the route was made with, not the fleet's
+    assert (back["vehicle_type"], back["condition"]) == ("ice", "rain")
+
+    # W20: a units change keeps the selected driver, zoom and cursor
+    assert res["units_change"] == ['renderFleet {"keepView":true}']
+
+    # W14: a fleet the simulator dropped is reported, for a driver and for an export
+    assert "no longer held by the simulator" in res["expired_driver"]["status"] and res["expired_driver"]["selected"] is None
+    assert "no longer held by the simulator" in res["expired_export"] and "HTTP 404" not in res["expired_export"]
+    assert "HTTP 500" in res["failed_driver"]
+
+    # W21: "Copied!" only when it was
+    cp = res["copy"]
+    assert (cp["ok"], cp["fallback"], cp["none"], cp["rejected"]) == ("Copied!", "Copied!", "Copy failed", "Copy failed")
+    assert cp["written"] == ["drivecycle-gen trip"] and "copy it by hand" in cp["status"]
+
+    # W16: in the viewer a moved pin changes the command, and the page says the result is still the preset
+    vp = res["viewer_pin"]
+    assert "still the precomputed one" in vp["status"] and vp["shown"] in vp["status"]
+    assert "Click Run Simulation" not in vp["status"] and "my_pin" in vp["command"]
+
+
+def test_regression_installed_package_carries_the_ui_page(tmp_path: Path, monkeypatch) -> None:
+    """W25: `drivecycle-gen ui` finds its page in an installed wheel, not only in a checkout."""
+    import tomllib
+
+    from drivecycle_gen import web
+
+    root = Path(__file__).resolve().parents[1]
+    wheel = tomllib.loads((root / "pyproject.toml").read_text())["tool"]["hatch"]["build"]["targets"]["wheel"]
+    assert wheel["force-include"] == {
+        "docs/index.html": "drivecycle_gen/ui/index.html",
+        "docs/demo_data.json": "drivecycle_gen/ui/demo_data.json",
+    }
+
+    # An installed copy: the module in site-packages, the page beside it, and no docs/ anywhere near
+    site = tmp_path / "site-packages" / "drivecycle_gen"
+    (site / "ui").mkdir(parents=True)
+    (site / "ui" / "index.html").write_text("<html></html>")
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    monkeypatch.chdir(elsewhere)
+    monkeypatch.setattr(web, "__file__", str(site / "web.py"))
+    assert web._locate_docs_dir() == site / "ui"
+
+
+def test_regression_low_severity_scheduler_export_and_style_findings(tmp_path: Path) -> None:
+    """P31 and S26-S33: the mixed style, fleet driver lists, export files, charge limits and progress order."""
+    import json
+    import threading
+
+    import pytest
+
+    from drivecycle_gen import scheduler as sched_mod
+    from drivecycle_gen.export import export_cycle_npz, export_schedule, stitch_continuous_cycle
+    from drivecycle_gen.fleet_stats import compute_fleet_analytics
+    from drivecycle_gen.progress import ProgressReporter
+    from drivecycle_gen.scheduler import GeneratedFleet, generate_fleet, generate_road_trip, generate_schedule
+    from drivecycle_gen.vehicle import build_vehicle_spec
+
+    region = METRO_DETROIT_NORTH
+    provider = OSMnxRouteProvider(graph=_build_synthetic_detroit_graph())
+    home, office = region.anchors["royal_oak_home"], region.anchors["troy_office"]
+
+    # P31: "mixed" draws a driver from the mix; it was a second name for the moderate driver
+    route = provider.route(home, office, region)
+    tiers = {
+        synthesize_drive_cycle(route, "t", datetime(2026, 4, 6, 8), style="mixed", rng=np.random.default_rng(i)).metadata["driving_tier"]
+        for i in range(12)
+    }
+    assert tiers == {"calm", "moderate", "aggressive"}
+
+    # S26: the fleet reports the routine it built, and says when the driver list cannot be completed
+    anchors = [{"home_id": "royal_oak_home", "work_id": "troy_office", "archetype": "space_pirate"}]
+    with pytest.warns(UserWarning, match="Unknown archetype 'space_pirate'"):
+        fleet = generate_fleet(region=region, route_provider=provider, n_drivers=1, days=1, driver_anchors=anchors, seed=3, workers=1)
+    assert fleet.fleet_manifest["archetype_counts"] == {"standard_commuter": 1}
+    assert fleet.fleet_manifest["drivers"][0]["persona"] == "standard_commuter"
+    original = sched_mod._compatible_personas_for_region
+    sched_mod._compatible_personas_for_region = lambda _region: []
+    try:
+        with pytest.raises(ValueError, match="driver_anchors describes 1 driver"):
+            generate_fleet(region=region, route_provider=provider, n_drivers=3, days=1, driver_anchors=anchors, seed=3, workers=1)
+    finally:
+        sched_mod._compatible_personas_for_region = original
+
+    sched = generate_schedule(
+        region=region,
+        route_provider=provider,
+        persona="nightly_commuter",
+        days=2,
+        seed=4,
+        start_date=datetime(2026, 4, 6),
+        vehicle=build_vehicle_spec("midsize_suv", "bev"),
+    )
+    sched.manifest.grade_unit = "fraction"
+    charges = [e for e in sched.manifest.events if isinstance(e, SoakEventRecord) and e.ground_truth.get("energy_added_kwh", 0.0) > 0.0]
+    assert charges
+
+    # S29: a BEV's everyday AC charging stops at its daily limit (90%), which was never applied; a PHEV fills up
+    assert build_vehicle_spec("midsize_suv", "bev").daily_charge_target_frac == 0.90
+    assert {e.ground_truth["energy_pct_end"] for e in charges} == {90.0}
+    assert build_vehicle_spec("midsize_suv", "phev").daily_charge_target_frac == 1.0
+
+    # S28: the exported charger power integrates to the energy the manifest reports (0.90 AC efficiency)...
+    stitched = stitch_continuous_cycle(sched, soak_dt_s=60.0)
+    claimed_kwh = sum(e.ground_truth["energy_added_kwh"] for e in charges)
+    exported_kwh = float(np.trapezoid(stitched.charger_kw, stitched.time_s)) / 3600.0 * 0.90
+    assert exported_kwh == pytest.approx(claimed_kwh, abs=0.02)
+    # ... and a soak step that cannot be used is refused instead of becoming 1 s
+    for bad in (0.0, 0.5, float("nan")):
+        with pytest.raises(ValueError, match="soak_dt_s"):
+            stitch_continuous_cycle(sched, soak_dt_s=bad)
+
+    # S27 / S30: files say what they hold and the manifest lists only what was written
+    export_schedule(sched, tmp_path / "a", formats=("npz", "mat"))
+    full_npz = np.load(tmp_path / "a" / "full_cycle.npz")
+    assert str(full_npz["grade_unit"]) == "fraction" and float(np.max(np.abs(full_npz["grade"]))) < 0.5
+    first_trip = sorted((tmp_path / "a" / "trips").glob("*.mat"))[0]
+    trip_mat = loadmat(first_trip)
+    trip_npz = np.load(first_trip.with_suffix(".npz"))
+    for name in ("lat", "lon", "speed_limit"):
+        assert np.allclose(trip_mat[f"cyc_{name}"].ravel(), trip_npz[name])
+    geo = json.loads(next((tmp_path / "a" / "trips").glob("*_geo.json")).read_text())
+    assert geo["grade_unit"] == "percent"
+    export_schedule(sched, tmp_path / "b", formats=("npz",), export_stitched=False)
+    manifest_b = json.loads((tmp_path / "b" / "schedule.json").read_text())
+    assert "stitched_cycle_files" not in manifest_b["ground_truth"] and not (tmp_path / "b" / "full_cycle.npz").exists()
+    written = export_cycle_npz(next(iter(sched.cycles.values())), tmp_path / "c" / "cycle_a")
+    assert written.name == "cycle_a.npz" and written.exists()
+
+    # S31: a negative dwell is named, not passed to the random generator
+    with pytest.raises(ValueError, match="stop_dwell_min"):
+        generate_road_trip(
+            waypoints=[home, office], region=region, route_provider=provider, start_time=datetime(2026, 4, 6, 8),
+            stop_dwell_min=-5.0, auto_stop_interval_km=3.0, seed=1,
+        )
+
+    # S32: a later update cannot overtake an earlier one on its way to the callback
+    seen: list[float] = []
+    reporter = ProgressReporter()
+
+    def on_update(pct: float, _stage: str) -> None:
+        if pct == 10.0:
+            other = threading.Thread(target=lambda: reporter.report(20.0, force=True))
+            other.start()
+            other.join(timeout=0.5)
+        seen.append(pct)
+
+    reporter._on_update = on_update
+    reporter.report(10.0, force=True)
+    deadline = datetime.now().timestamp() + 5.0
+    while len(seen) < 2 and datetime.now().timestamp() < deadline:
+        threading.Event().wait(0.01)
+    assert seen == [10.0, 20.0]
+
+    # S33: an empty fleet has no driver-days
+    empty = GeneratedFleet(fleet_manifest={"n_drivers": 0, "days": 7, "drivers": []}, schedules={})
+    daily = compute_fleet_analytics(empty, region)["daily_distance"]
+    assert sum(daily["counts"]) == 0 and daily["mean_km"] == 0.0
+
+
+def test_regression_low_severity_routing_findings(tmp_path: Path, monkeypatch) -> None:
+    """R23-R27, R31, R32: via-point turns, cache ids, OSRM step classes, stop signs, snapping, boxes, weights."""
+    import math
+    import warnings
+
+    import pytest
+
+    import drivecycle_gen.routing as routing_mod
+    from drivecycle_gen import OSRMRouteProvider, US_CROSS_COUNTRY
+    from drivecycle_gen.routing import NoRouteError, build_dynamic_bbox_region
+
+    def pt(pid: str, lat: float, lon: float) -> GeoPoint:
+        return GeoPoint(id=pid, name=pid, lat=lat, lon=lon)
+
+    prov = OSMnxRouteProvider(graph=_build_synthetic_detroit_graph())
+    anchors = METRO_DETROIT_NORTH.anchors
+    home, city = anchors["royal_oak_home"], anchors["downtown_detroit"]
+
+    # R23: an out-and-back route turns round at the via-point (each leg used to end with "no turn")
+    one_way = prov.route(home, city, METRO_DETROIT_NORTH)
+    back = prov.route_through([home, city, home], METRO_DETROIT_NORTH)
+    join = back.segments[len(one_way.segments) - 1]
+    assert join.turn_angle_deg > 170.0 and abs(join.signed_turn_deg) > 170.0
+    assert one_way.segments[-1].turn_angle_deg == 0.0 and back.segments[-1].turn_angle_deg == 0.0
+
+    # R24: the same coordinates asked for under other names get their own ids back from the memory cache
+    a, z = (42.60, -83.20), (42.06, -83.20)
+    osrm = OSRMRouteProvider(cache_dir=tmp_path / "osrm")
+    payload = {"routes": [{"legs": [{"steps": [
+        _osrm_step("depart", _osrm_line(*a, *z), 60_000, 2000, 0, 180), _osrm_arrive(*z, 180),
+    ]}]}]}
+    fetched: list[int] = []
+    monkeypatch.setattr(osrm, "_fetch_osrm_json", lambda wps: (fetched.append(1), payload)[1])
+    first = osrm.route_through([pt("A", *a), pt("Z", *z)], US_CROSS_COUNTRY)
+    second = osrm.route_through([pt("home", *a), pt("work", *z)], US_CROSS_COUNTRY)
+    assert (first.origin_id, first.destination_id) == ("A", "Z")
+    assert (second.origin_id, second.destination_id) == ("home", "work") and len(fetched) == 1
+    assert second.total_distance_m == first.total_distance_m
+
+    # R25: a step too short to time takes its neighbours' speed; a US route through town is a street;
+    # a ferry is a ferry
+    p0, p1, p2, p3, p4, p5 = (42.60, -83.20), (42.33, -83.20), (42.3299, -83.20), (42.06, -83.20), (42.033, -83.20), (41.979, -83.20)
+    ferry = _osrm_step("continue", _osrm_line(*p4, *p5), 6000, 1200, 180, 180, classes=("ferry",), ref="", name="Lake Ferry")
+    ferry["mode"] = "ferry"
+    legs = [{"steps": [
+        _osrm_step("depart", _osrm_line(*p0, *p1), 30_000, 1000, 0, 180),
+        _osrm_step("new name", _osrm_line(*p1, *p2, n=2), 11, 0.4, 180, 180, classes=(), ref="", name="Connector"),
+        _osrm_step("continue", _osrm_line(*p2, *p3), 30_000, 1000, 180, 180),
+        _osrm_step("new name", _osrm_line(*p3, *p4), 3000, 230, 180, 180, classes=(), ref="US 23", name="Main St"),
+        ferry,
+        _osrm_arrive(*p5, 180),
+    ]}]
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        mixed = OSRMRouteProvider(cache_dir=tmp_path / "osrm2")._build_route_from_osrm(
+            [pt("a", *p0), pt("z", *p5)], US_CROSS_COUNTRY, {"routes": [{"legs": legs}]}, rng=np.random.default_rng(1)
+        )
+    by_name = {}
+    for seg in mixed.segments:
+        by_name.setdefault(seg.road_name, seg)
+    assert by_name["Connector"].highway_type in ("trunk", "motorway") and by_name["Connector"].speed_limit_mps > 24.0
+    assert by_name["Main St"].highway_type == "primary" and by_name["Main St"].speed_limit_mps < 18.0  # was trunk, 50 mph
+    assert by_name["Lake Ferry"].highway_type == "ferry" and abs(by_name["Lake Ferry"].speed_limit_mps - 5.0) < 0.01
+    assert any("6.0 km by ferry" in str(w.message) for w in caught)
+    crossing = synthesize_drive_cycle(
+        route=mixed, trip_id="ferry", dt_out_s=1.0, rng=np.random.default_rng(1), start_time=datetime(2026, 7, 11, 10, 0)
+    )
+    assert float(crossing.time_s[-1]) > 2750.0  # the boat's pace; 2,334 s when the ferry was a 25 mph street
+
+    # R26: a bus stop is not a stop sign ...
+    assert routing_mod._node_is_stop_sign("stop") and routing_mod._node_is_stop_sign(["crossing", "stop"])
+    assert not routing_mod._node_is_stop_sign("bus_stop") and not routing_mod._node_is_stop_sign("stop_position")
+    line = nx.MultiDiGraph()
+    for node, (lat, tag) in enumerate([(42.50, None), (42.51, "bus_stop"), (42.52, None)], start=1):
+        line.add_node(node, y=lat, x=-83.20, **({"highway": tag} if tag else {}))
+    for u, v in ((1, 2), (2, 3), (2, 1), (3, 2)):
+        line.add_edge(u, v, length=1112.0, highway="tertiary", maxspeed="35 mph", speed_mps=15.6, travel_time=71.0, name="Elm St")
+    elm = OSMnxRouteProvider(graph=line).route(pt("s", 42.50, -83.20), pt("t", 42.52, -83.20), METRO_DETROIT_NORTH)
+    assert [seg.has_stop_sign for seg in elm.segments] == [False, False]
+    # ... and a point 370 km outside the street graph is refused, not snapped to its edge (was a 43 km route)
+    with pytest.raises(NoRouteError, match="outside this region"):
+        prov.route(pt("Chicago", 41.88, -87.63), city, METRO_DETROIT_NORTH)
+
+    # R27: a 45 km request at 62 degrees north is a city, not a corridor (thresholds were in degrees)
+    lon_span = 45.0 / (111.32 * math.cos(math.radians(62.0)))
+    north = build_dynamic_bbox_region([pt("a", 62.0, 10.0), pt("b", 62.1, 10.0 + lon_span)], pad_deg=0.025)
+    assert not OSMnxRouteProvider._is_corridor_region(north)
+    assert OSMnxRouteProvider._is_corridor_region(COLORADO_I70_CORRIDOR)
+    assert not OSMnxRouteProvider._is_corridor_region(METRO_DETROIT_NORTH)
+    # ... two points either side of the antimeridian are 21 km apart, not 359.9 degrees
+    fiji = build_dynamic_bbox_region([pt("a", -16.8, 179.9), pt("b", -16.8, -179.9)], pad_deg=0.025)
+    assert fiji.east - fiji.west < 1.0 and routing_mod.region_crosses_antimeridian(fiji)
+    assert not routing_mod.region_crosses_antimeridian(north)
+    # ... and moving a pin 130 m keeps the same street graph (its name is made from the box)
+    box1 = build_dynamic_bbox_region([pt("a", 42.512, -83.212), pt("b", 42.563, -83.137)], pad_deg=0.025)
+    box2 = build_dynamic_bbox_region([pt("a", 42.5132, -83.2136), pt("b", 42.563, -83.137)], pad_deg=0.025)
+    assert box1.name == box2.name and (box1.south, box1.west) == (box2.south, box2.west)
+    assert box1.south <= 42.512 - 0.025 and box1.north >= 42.563 + 0.025
+
+    # R31: with penalties switched off the estimate is the driving time alone
+    plain = OSMnxRouteProvider(graph=_build_synthetic_detroit_graph(), use_turn_and_signal_penalties=False)
+    quiet = plain.route(home, city, METRO_DETROIT_NORTH)
+    assert abs(quiet.estimated_duration_s - sum(s.length_m / s.speed_limit_mps for s in quiet.segments)) < 0.05
+    assert all(s.routing_signal_penalty_s == 0.0 and s.routing_turn_penalty_s == 0.0 for s in quiet.segments)
+    # ... an unknown weight is refused (networkx would count edges instead)
+    with pytest.raises(ValueError, match="Unknown routing weight 'bogus'"):
+        prov.route(home, city, METRO_DETROIT_NORTH, weight="bogus")
+    # ... and the search stays optimal on a road faster than 38 m/s (it took the slower direct road)
+    fast = nx.MultiDiGraph()
+    for node, lat in ((1, 42.50), (2, 42.545), (3, 42.59)):
+        fast.add_node(node, y=lat, x=-83.20)
+    for u, v, length, tt, name in ((1, 2, 5000.0, 112.5, "Fast Rd"), (2, 3, 5000.0, 112.5, "Fast Rd"), (1, 3, 10_000.0, 235.0, "Direct Rd")):
+        fast.add_edge(u, v, length=length, highway="trunk", maxspeed="160", speed_mps=length / tt, travel_time=tt, name=name)
+    best = OSMnxRouteProvider(graph=fast).route(pt("s", 42.50, -83.20), pt("t", 42.59, -83.20), METRO_DETROIT_NORTH)
+    assert [s.road_name for s in best.segments] == ["Fast Rd", "Fast Rd"] and abs(best.estimated_duration_s - 225.0) < 0.1
+
+    # R32: OSMnx keeps its own download cache where this provider keeps the rest, and the setting is put back
+    import osmnx as ox
+
+    before = ox.settings.cache_folder
+    seen: list[str] = []
+    graph_prov = OSMnxRouteProvider(cache_dir=tmp_path / "graphs")
+    graph_prov._run_with_overpass_mirrors(lambda o: (seen.append(str(o.settings.cache_folder)), nx.MultiDiGraph())[1])
+    assert seen == [str(tmp_path / "graphs")] and ox.settings.cache_folder == before
+
+
+def test_regression_low_severity_grades_city_fleet_viewer_geocoder_and_cli(tmp_path: Path, monkeypatch, capsys) -> None:
+    """R28-R30, R33, R34: grade smoothing ends, city-fleet fallbacks, map viewer, place search, CLI network errors."""
+    import time
+    import warnings
+
+    import pytest
+    import requests
+
+    import drivecycle_gen.city_fleet as cf
+    import drivecycle_gen.cli as cli_mod
+    import drivecycle_gen.geocoding as geocoding_mod
+    from drivecycle_gen.map_view import build_map_viewer_html, extract_vector_basemap
+
+    # R28: a steady 5% ramp ends at 5% (the smoothing grid stopped up to 25 m short and held the end flat)
+    lengths = np.array([100.0] * 10 + [30.0])
+    ramp = np.concatenate([[0.0], np.cumsum(lengths * 0.05)])
+    _, grades = compute_smoothed_grades(lengths, ramp)
+    assert abs(float(grades[-1]) - 5.0) < 0.1 and abs(float(grades[-2]) - 5.0) < 0.1
+    # ... the elevations returned always add up to the grades returned
+    rng = np.random.default_rng(0)
+    for _ in range(60):
+        n = int(rng.integers(8, 40))
+        seg = rng.uniform(20.0, 400.0, n)
+        raw = np.cumsum(np.concatenate([[100.0], rng.normal(0.0, 0.09, n) * seg]))
+        smooth, g = compute_smoothed_grades(seg, raw)
+        assert float(np.max(np.abs(np.diff(smooth) / seg * 100.0 - g))) < 1e-6
+    # ... and one missing reading is bridged instead of turning the whole profile into NaN
+    holed = ramp.copy()
+    holed[4] = np.nan
+    smooth, g = compute_smoothed_grades(lengths, holed)
+    assert np.isfinite(smooth).all() and np.isfinite(g).all() and abs(float(g[3]) - 5.0) < 0.2
+
+    # R29: a home turned away from a freeway is not put there after all when the attempts run out
+    monkeypatch.setattr(cf, "_check_road_feasibility_osrm", lambda lat, lon, role="home", **kw: (False, 41.9001, -87.7001, 12.0, "I-90 Express"))
+    seeds = [(41.90, -87.70)]
+    lat, lon, road = cf._sample_feasible_land_point(41.95, -87.65, 30.0, "home", np.random.default_rng(1), land_seeds=list(seeds), use_osrm=True)
+    assert road != "I-90 Express" and (round(lat, 4), round(lon, 4)) != (41.9001, -87.7001)
+    # ... past the limit on road lookups a point stays next to known land (the centre here is in Lake Michigan)
+    for seed in range(8):
+        lat, lon, _ = cf._sample_feasible_land_point(42.0, -87.3, 30.0, "work", np.random.default_rng(seed), land_seeds=list(seeds), use_osrm=False, near_known_land=True)
+        assert cf._haversine_km(lat, lon, *seeds[0]) < 1.5
+    # ... clear of the workplace that the only known place may be, and not at a seed in another state
+    for seed in range(8):
+        lat, lon, _ = cf._sample_feasible_land_point(
+            42.0, -87.6, 30.0, "home", np.random.default_rng(seed), land_seeds=[*seeds, (39.74, -104.99)],
+            shared_workplace={"lat": seeds[0][0], "lon": seeds[0][1]}, use_osrm=False, near_known_land=True, max_attempts=40,
+        )
+        assert 1.8 <= cf._haversine_km(lat, lon, *seeds[0]) < 12.0
+    # ... and "no charger found" during a station-service outage is not an answer
+
+    class _Finder:
+        outage_s = 60.0
+
+        def __init__(self, **kwargs) -> None:
+            self._outage_until = time.monotonic() + self.outage_s
+
+        def find_nearest(self, lat, lon, kind="ev_l2", max_radius_km=0.6):
+            return None
+
+    class _AlwaysLow:
+        def random(self) -> float:
+            return 0.0
+
+    monkeypatch.setattr(cf, "StationFinder", _Finder)
+    assert cf._workplace_charger_kw(41.9, -87.7, _AlwaysLow(), check_real=True) == 7.2  # falls back to the usual odds
+    _Finder.outage_s = -60.0
+    assert cf._workplace_charger_kw(41.9, -87.7, _AlwaysLow(), check_real=True) == 0.0  # the service answered: none
+
+    # R30: the map viewer
+    provider = OSMnxRouteProvider(graph=_build_synthetic_detroit_graph())
+    sched = generate_schedule(METRO_DETROIT_NORTH, provider, persona="nightly_commuter", days=1, dt_s=0.5, seed=7)
+    out_dir = tmp_path / "viewer"
+    export_schedule(sched, out_dir, formats=("npz",))
+    geo_files = sorted(out_dir.rglob("*_geo.json"))
+    assert len(geo_files) >= 2
+    with pytest.raises(ValueError, match="max_trips must be at least 1"):
+        build_map_viewer_html(out_dir, cache_dir=tmp_path / "vc", provider=provider, max_trips=0)  # embedded one trip
+    one = build_map_viewer_html(out_dir, cache_dir=tmp_path / "vc", provider=provider, max_trips=1)
+    assert '"trip_count":1' in one.replace(" ", "")
+    geo_files[0].unlink()
+    with pytest.warns(UserWarning, match="1 trip.s. listed in the manifest have no map trace file"):
+        build_map_viewer_html(out_dir, cache_dir=tmp_path / "vc", provider=provider)
+    # ... the cached background is rebuilt when the street graph file it was cut from changes
+    bm_cache = tmp_path / "bm"
+    bm_cache.mkdir()
+    graph_file = bm_cache / "metro_detroit_north.graphml"
+    graph_file.write_text("first download")
+    first = extract_vector_basemap(METRO_DETROIT_NORTH, cache_dir=bm_cache, provider=OSMnxRouteProvider(graph=_build_synthetic_detroit_graph(), cache_dir=bm_cache))
+    bigger = _build_synthetic_detroit_graph()
+    bigger.add_node(9001, y=42.40, x=-83.30)
+    bigger.add_node(9002, y=42.45, x=-83.35)
+    bigger.add_edge(9001, 9002, length=6900.0, highway="motorway", maxspeed="70 mph", speed_mps=31.3, travel_time=220.0, name="I-96")
+    # ... two different roads between the same pair of junctions are both drawn
+    bigger.add_edge(9001, 9002, length=9400.0, highway="motorway", maxspeed="70 mph", speed_mps=31.3, travel_time=300.0, name="I-96 Loop")
+    same = extract_vector_basemap(METRO_DETROIT_NORTH, cache_dir=bm_cache, provider=OSMnxRouteProvider(graph=bigger, cache_dir=bm_cache))
+    assert same == first  # the graph file is unchanged: the cached background is used
+    graph_file.write_text("second download, more roads")
+    second = extract_vector_basemap(METRO_DETROIT_NORTH, cache_dir=bm_cache, provider=OSMnxRouteProvider(graph=bigger, cache_dir=bm_cache))
+    count = lambda bm: sum(len(v) for v in bm["layers"].values())
+    assert count(second) == count(first) + 2 and second["graph_stamp"] != first["graph_stamp"]
+    # ... and the first wheel notch on a wide region moves the zoom by one notch, not to a fixed floor
+    assert "cam.scale = clampScale(cam.scale * factor, cam.scale);" in one
+    assert "Math.max(500, Math.min(90000, cam.scale * factor))" not in one
+
+    # R33: one unreadable search result does not cost the others, and a limit below 1 is a limit of 1
+    good = {"geometry": {"coordinates": [-83.05, 42.33]}, "properties": {"name": "Detroit", "state": "Michigan", "country": "United States"}}
+    bad = {"geometry": {"coordinates": ["east", "north"]}, "properties": {"name": "Broken"}}
+    features = [bad, good, dict(good, properties=dict(good["properties"], name="Detroit Zoo"), geometry={"coordinates": [-83.16, 42.48]})]
+    monkeypatch.setattr(geocoding_mod.requests, "get", lambda url, **kw: _FakeHttp(200, {"features": features} if "photon" in url else []))
+    found = geocoding_mod.geocode_search("zzz nowhere town", cache_dir=tmp_path / "geo", limit=6)
+    assert [r["short_name"].split(",")[0] for r in found] == ["Detroit", "Detroit Zoo"]
+    assert len(geocoding_mod.geocode_search("zzz nowhere town", cache_dir=tmp_path / "geo2", limit=-1)) == 1  # was 1 short of all
+
+    # R34: a failed network call ends the CLI with one line, not a stack trace
+    def no_network(args):
+        try:
+            raise OSError("Tunnel connection failed: 403 Forbidden")
+        except OSError as inner:
+            raise requests.exceptions.ProxyError("HTTPSConnectionPool(host='overpass-api.de', port=443): Max retries exceeded") from inner
+
+    monkeypatch.setattr(cli_mod, "_dispatch", no_network)
+    assert cli_mod.main(["trip", "--from", "royal_oak_home", "--to", "downtown_detroit"]) == 1
+    err = capsys.readouterr().err
+    assert err.startswith("error: could not reach a map or routing service (ProxyError") and "Traceback" not in err
+    assert "--cache-dir" in err and len(err.strip().splitlines()) == 1
+    # ... while a real programming error still shows itself
+    monkeypatch.setattr(cli_mod, "_dispatch", lambda args: [][1])
+    with pytest.raises(IndexError):
+        cli_mod.main(["trip", "--from", "royal_oak_home", "--to", "downtown_detroit"])
+
+
+def test_regression_low_severity_web_findings(tmp_path: Path) -> None:
+    """W26-W31: page details (run under Node), the UI server's error answers, demo commands and the workflows."""
+    import http.client
+    import json
+    import shutil
+    import subprocess
+    import threading
+    from http.server import ThreadingHTTPServer
+
+    import pytest
+
+    from drivecycle_gen.web import _make_handler, serialize_schedule_for_ui
+
+    root = Path(__file__).resolve().parents[1]
+
+    # W31: the UI server tells a bad request (400) from its own failure (500) and refuses huge bodies unread
+    state = _ui_state_with_synthetic_roads(tmp_path)
+
+    def run_trip(body):
+        if body.get("explode"):
+            raise RuntimeError("cycle failed validation")
+        raise ValueError("load_factor must be between 1 and 3.6")
+
+    state.run_trip = run_trip  # type: ignore[method-assign]
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _make_handler(state, bind_host="127.0.0.1"))
+    port = server.server_address[1]
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+
+    def post(body: bytes | None, declared: int | None = None):
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+        conn.putrequest("POST", "/api/run/trip")
+        conn.putheader("Content-Type", "application/json")
+        conn.putheader("Content-Length", str(declared if declared is not None else len(body or b"")))
+        conn.endheaders(body)
+        resp = conn.getresponse()
+        text = resp.read().decode()
+        conn.close()
+        return resp.status, json.loads(text)["error"]
+
+    try:
+        assert post(b"{}") == (400, "load_factor must be between 1 and 3.6")
+        status, msg = post(b'{"explode": true}')
+        assert status == 500 and msg == "RuntimeError: cycle failed validation"
+        status, msg = post(b'{"a": ')
+        assert status == 400 and msg.startswith("Request body is not valid JSON")
+        assert post(b"[1, 2]") == (400, "Request body must be a JSON object")
+        status, msg = post(None, declared=60_000_000)  # 60 MB used to be read into memory
+        assert status == 413 and "limit is 1,000,000" in msg
+    finally:
+        server.shutdown()
+        server.server_close()
+
+    # W30: the plotted profile reaches the peak speed printed beside it
+    provider = OSMnxRouteProvider(graph=_build_synthetic_detroit_graph())
+    sched = generate_schedule(METRO_DETROIT_NORTH, provider, persona="nightly_commuter", days=1, dt_s=0.5, seed=7)
+    payload = serialize_schedule_for_ui(sched, title="t", max_points=60)
+    true_peak = max(float(c.vel_mps.max()) for c in sched.cycles.values()) * 3.6
+    assert abs(max(payload["prof"]["speed_kph"]) - true_peak) < 0.06
+    # ... and the demo's commands say how its trips were run
+    demo = json_loads_file(root / "docs" / "demo_data.json")
+    for preset in demo["presets"]:
+        cmd, params = preset["cli_command"], preset["params"]
+        dt = "0.5" if preset["preset_id"] == "detroit_la_cross_country" else "0.2"
+        assert cmd.endswith(f" --dt {dt}"), preset["preset_id"]
+        if params["mode"] == "road-trip":
+            assert " --no-overpass" in cmd
+            assert (" --no-plug" in cmd) == (params["stop_mode"] in ("park", "refuel")), preset["preset_id"]
+    assert demo["sample_fleet"]["cli_command"].endswith("--dt 0.35")
+
+    # W29: the oldest supported Python is tested, and the site is published only from a commit that passes.
+    # The merge rule on main waits for a check named exactly "pytest".
+    ci = (root / ".github" / "workflows" / "ci.yml").read_text()
+    pages = (root / ".github" / "workflows" / "pages.yml").read_text()
+    assert 'python-version: "3.12"' in ci and "\n    name: pytest\n" in ci and "workflow_call:" in ci
+    assert 'requires-python = ">=3.12"' in (root / "pyproject.toml").read_text()
+    assert "uses: ./.github/workflows/ci.yml" in pages and "needs: test" in pages
+    assert "enablement: true\n" not in pages.replace('("enablement: true")', "")
+
+    # W26-W28, W31 in the page itself
+    ui = (root / "docs" / "index.html").read_text()
+    assert "mapGl.on('mouseenter', 'stops-circle'" not in ui and ui.count("mapGl.on('mouseenter'") == 1
+    assert "+${s.grade_max_pct.toFixed(1)}%" not in ui
+    assert "window.addEventListener('keydown', handleGlobalEscape);" in ui
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("Node.js is needed to execute the page's functions")
+    proc = subprocess.run(
+        [node, str(root / "tests" / "ui_page_harness.js"), str(root / "docs")], capture_output=True, text=True, timeout=120
+    )
+    assert proc.returncode == 0, proc.stderr
+    res = json.loads(proc.stdout)
+    assert res["signed_pct"] == ["-0.1%", "+4.2%", "0.0%", "0.0%"]  # was "+-0.1%"
+    phone, desktop = res["chart_header"]["phone"], res["chart_header"]["desktop"]
+    assert phone["k"] < 1.0 and phone["left_end"] < phone["right_start"] and phone["right_end"] <= phone["x1"] + 1e-6
+    assert desktop["k"] == 1 and abs(desktop["right_end"] - desktop["x1"]) < 1e-6
+    units = res["unit_inputs"]
+    assert units["imp"] == {"label": "EV Range (mi)", "stop_label": "Stop Interval (mi)", "shown": "280"}
+    assert units["met"] == {"label": "EV Range (km)", "stop_label": "Stop Interval (km)", "shown": "451", "miles": 280}
+    assert abs(units["typed"]["miles"] - 310.69) < 0.01 and units["typed"]["stop_km"] == 200
+    assert units["again"] == {"shown": "311", "stop_shown": "124", "stop_km": 200}
+    assert units["round_trip"] == {"shown": "280", "miles": 280}  # switching back and forth does not drift
+    assert res["escape"] == {"while_typing": 0, "elsewhere": 1}
+    assert res["hover_handlers"] == [
+        "mouseenter stops-circle", "mouseleave stops-circle", "mouseenter fleet-pois-circle", "mouseleave fleet-pois-circle",
+    ]
+
+
+def test_app_mode_stops_with_its_last_browser_window(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """`drivecycle-gen ui --app`, which the double-click launchers run, lives as long as its browser window."""
+    import http.client
+    import json
+    import socket
+    import threading
+    import time
+
+    import pytest
+
+    import drivecycle_gen.web as web
+    from drivecycle_gen.app_window import AppWindowWatch, websocket_accept
+
+    # When to stop, on a clock the test moves
+    now = [0.0]
+    watch = AppWindowWatch(clock=lambda: now[0])
+    watch.page_requested()
+    now[0] = 1e6
+    assert not watch.should_stop()  # no page has opened yet: the browser may be slow, or never start
+    watch.page_opened()
+    watch.page_opened()
+    watch.page_gone()
+    now[0] += 1e6
+    assert not watch.should_stop()  # one of two tabs is still open
+    watch.page_gone()
+    assert not watch.should_stop()
+    now[0] += 3.1
+    assert watch.should_stop()
+    watch.page_requested()  # a reload: the page is asked for again, and connects once its scripts have loaded
+    assert not watch.should_stop()
+    now[0] += 30.0
+    assert not watch.should_stop()
+    watch.page_opened()
+    now[0] += 1e6
+    assert not watch.should_stop()
+
+    assert websocket_accept("dGhlIHNhbXBsZSBub25jZQ==") == "s3pPLMBiTxaQ9kYGzzhZRbK+xOo="  # RFC 6455's example
+
+    # The real server
+    opened: list[str] = []
+    monkeypatch.setattr(web.webbrowser, "open", lambda url: opened.append(url) or True)
+    monkeypatch.setattr(web, "AppWindowWatch", lambda: AppWindowWatch(closed_grace_s=0.2))
+    other_program = socket.create_server(("127.0.0.1", 0))
+    taken = other_program.getsockname()[1]
+
+    def health(port: int) -> dict:
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+        conn.request("GET", "/api/health")
+        info = json.loads(conn.getresponse().read())
+        conn.close()
+        return info
+
+    def open_page(port: int, origin: str | None = None) -> tuple[socket.socket, bytes]:
+        conn = socket.create_connection(("127.0.0.1", port), timeout=5)
+        conn.sendall(
+            f"GET /api/window HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nOrigin: {origin or f'http://127.0.0.1:{port}'}\r\n"
+            "Upgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n".encode()
+        )
+        return conn, conn.recv(4096)
+
+    try:
+        # Without --app a port in use is an error that names the option
+        with pytest.raises(ValueError, match="--port"):
+            web.serve_ui(port=taken, cache_dir=str(tmp_path / "cache"))
+
+        # With it the next free port is used. Starting asks for no name lookup, which can take half a minute
+        lookups: list[str] = []
+        monkeypatch.setattr(socket, "getfqdn", lambda name="": lookups.append(name) or name)
+        app = threading.Thread(
+            target=web.serve_ui, kwargs={"port": taken, "cache_dir": str(tmp_path / "cache"), "app": True}, daemon=True
+        )
+        monkeypatch.setattr(web, "is_same_studio", lambda url, instance: False)
+        app.start()
+        deadline = time.monotonic() + 10.0
+        while not opened and time.monotonic() < deadline:
+            time.sleep(0.02)
+        port = int(opened[0].rsplit(":", 1)[1])
+        assert taken < port < taken + 20
+        assert health(port)["app_window"] is True
+        assert not lookups
+        monkeypatch.undo()
+        monkeypatch.setattr(web.webbrowser, "open", lambda url: opened.append(url) or True)
+
+        # A second start opens the app that is running, and returns
+        web.serve_ui(port=port, cache_dir=str(tmp_path / "cache"), app=True)
+        assert opened[1:] == [f"http://127.0.0.1:{port}"]
+
+        # Another site's page cannot hold the app open, or close it
+        conn, answer = open_page(port, origin="https://evil.example")
+        assert b" 403 " in answer.split(b"\r\n", 1)[0]
+        conn.close()
+
+        first, answer = open_page(port)
+        assert answer.startswith(b"HTTP/1.1 101 ") and b"s3pPLMBiTxaQ9kYGzzhZRbK+xOo=" in answer
+        second, _ = open_page(port)
+        first.close()
+        app.join(timeout=1.5)
+        assert app.is_alive()
+        second.close()
+        app.join(timeout=10.0)
+        assert not app.is_alive()
+    finally:
+        other_program.close()
+
+    # The published page has no server to hold on to, and a plain `ui` does not ask for it
+    root = Path(__file__).resolve().parents[1]
+    page = (root / "docs" / "index.html").read_text()
+    assert "if (health.app_window) connectAppWindow();" in page and page.count("connectAppWindow()") == 2
+
+    # Every launcher starts app mode, and reaches its system with line endings that work there
+    for name in ("launch.sh", "Launch DriveCycle Studio.bat"):
+        assert "-m drivecycle_gen.cli ui --app" in (root / name).read_text()
+    assert "./launch.sh" in (root / "Launch DriveCycle Studio.command").read_text()
+    for name in ("launch.sh", "Launch DriveCycle Studio.command"):
+        assert b"\r" not in (root / name).read_bytes()
+    rules = (root / ".gitattributes").read_text().split("\n")
+    assert {"*.bat      text eol=crlf", "*.command  text eol=lf", "*.sh       text eol=lf"} <= set(rules)

@@ -42,7 +42,7 @@ def compute_fleet_analytics(
     max_corridor_segs: int = 1200,
 ) -> dict[str, Any]:
     """Aggregate fleet-wide distributions, 24-hr driving/charging profiles, and road volume corridors."""
-    n_drivers = max(1, int(fleet.fleet_manifest.get("n_drivers", len(fleet.schedules))))
+    n_drivers = max(0, int(fleet.fleet_manifest.get("n_drivers", len(fleet.schedules))))
     days = max(1, int(fleet.fleet_manifest.get("days", 7)))
     drv_meta_by_id = {
         str(d["driver_id"]): d
@@ -280,7 +280,9 @@ def compute_fleet_analytics(
     }
 
     # Finalize Daily Distance Distribution (in miles & km; edges in km corresponding to ~0,10,20..120+ mi)
-    dd_arr_km = np.asarray(daily_dist_km_all, dtype=float) if daily_dist_km_all else np.zeros(1)
+    # An empty fleet has no driver-days at all (it used to report one, parked)
+    dd_arr_km = np.asarray(daily_dist_km_all, dtype=float)
+    has_days = dd_arr_km.size > 0
     dd_arr_mi = dd_arr_km * KPH_TO_MPH
     dd_edges_mi = np.array([0.0, 0.5, 10.0, 20.0, 30.0, 40.0, 50.0, 65.0, 80.0, 100.0, 125.0, 160.0, 500.0])
     dd_hist, _ = np.histogram(np.clip(dd_arr_mi, 0.0, 499.9), bins=dd_edges_mi)
@@ -290,10 +292,10 @@ def compute_fleet_analytics(
         "labels_mi": ["0 (Parked)", "1-10", "10-20", "20-30", "30-40", "40-50", "50-65", "65-80", "80-100", "100-125", "125-160", "160+"],
         "pct": [round(100.0 * float(c) / dd_total, 2) for c in dd_hist],
         "counts": [int(c) for c in dd_hist],
-        "mean_km": round(float(np.mean(dd_arr_km)), 1),
-        "p50_km": round(float(np.percentile(dd_arr_km, 50)), 1),
-        "p90_km": round(float(np.percentile(dd_arr_km, 90)), 1),
-        "p95_km": round(float(np.percentile(dd_arr_km, 95)), 1),
+        "mean_km": round(float(np.mean(dd_arr_km)), 1) if has_days else 0.0,
+        "p50_km": round(float(np.percentile(dd_arr_km, 50)), 1) if has_days else 0.0,
+        "p90_km": round(float(np.percentile(dd_arr_km, 90)), 1) if has_days else 0.0,
+        "p95_km": round(float(np.percentile(dd_arr_km, 95)), 1) if has_days else 0.0,
         "by_archetype_mean_km": {
             k: round(float(np.mean(v)), 1) for k, v in sorted(arch_daily_km.items()) if v
         },

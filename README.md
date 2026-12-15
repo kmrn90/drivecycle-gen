@@ -14,7 +14,21 @@ Generates physically consistent `vel(t)`, `accel(t)`, `grade(t)`, `elevation(t)`
 * **MY2026 EPA Road-Load & Stops:** 9 EPA vehicle segments (`BEV`, `PHEV`, `Hybrid`, `ICE`) with speed-dependent propulsion efficiency, HVAC load, regen caps, energy-equivalent remaining range, real-world charging/fuel station snapping, overnight hotel stops, and home plug-in cadences.
 * **DriveCycle Studio & Exports:** Interactive MapLibre GL map, address search and draggable pins, synchronized zoom with inline cursor readouts, Imperial/SI units, `0-100%` progress bar with Cancel, and `.npz`, `.mat` (including variable-step stitched `full_cycle.mat`), `CSV`, and `JSON` exports.
 
-## Quickstart
+## Start with a double-click
+
+Download the repository (**Code → Download ZIP**, then unpack it, or `git clone`) and open the launcher for your system:
+
+| System | File |
+|---|---|
+| macOS | `Launch DriveCycle Studio.command` |
+| Windows | `Launch DriveCycle Studio.bat` |
+| Linux | `launch.sh` (in most file managers: right-click, **Run as a Program**) |
+
+The first start needs a network connection. It creates `.venv` in the folder, installs the package there with [uv](https://docs.astral.sh/uv/) if you have it and with Python 3.12 or newer and `pip` otherwise, and opens DriveCycle Studio in your browser. This takes a minute or two; later starts take a second or two. To stop it, close its browser tab or window: the app ends about three seconds after its last tab is gone, and a simulation still running is cancelled. A second double-click while it is running opens another tab of the same app.
+
+If macOS blocks a launcher from a downloaded ZIP, allow it under **System Settings → Privacy & Security → Open Anyway**. On Windows, choose **More info → Run anyway**.
+
+## Quickstart (command line)
 
 ```bash
 # Install
@@ -48,6 +62,8 @@ pytest
 ## Web UI: Local vs. GitHub Pages
 
 Running `drivecycle-gen ui` locally attaches the simulator to the page: arbitrary free-map routing anywhere on Earth (OSMnx/OSRM + DEM), custom trips, road trips and fleet runs.
+
+Started this way it runs until you press Ctrl+C. With `--app`, which the launchers use, it stops when its last browser tab is closed, opens the Studio already running instead of a second one, and uses the next free port if 8765 is taken.
 
 The GitHub Pages build (`docs/index.html`, deployed via `.github/workflows/pages.yml` when public) is a **viewer, not a simulator**. GitHub Pages can only serve files, so the page shows results that the Python simulator produced ahead of time (`docs/demo_data.json`: seven trips and a six-driver fleet), with the interactive map, plots and CSV/JSON export. Changing a setting there does not change a result; there is no Run button, and the box under the settings shows the `drivecycle-gen` command that runs those settings on your machine.
 

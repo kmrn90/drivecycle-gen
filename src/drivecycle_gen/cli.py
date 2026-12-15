@@ -17,6 +17,7 @@ import numpy as np
 from drivecycle_gen.elevation import ElevationFallbackWarning, MetroDetroitTerrainProvider, OpenTopoDataProvider
 from drivecycle_gen.export import VALID_EXPORT_FORMATS, export_schedule
 from drivecycle_gen.kinematics import (
+    SAMPLED_STYLE_NAMES,
     TRAFFIC_PROFILES,
     get_driving_style,
     sample_driver_style,
@@ -560,7 +561,7 @@ def _build_parser() -> argparse.ArgumentParser:
     tr.add_argument("--router", default="auto", choices=["auto", "osmnx", "osrm"], help="Routing engine ('auto' switches to cached OSRM for cross-country or out-of-region coords).")
     tr.add_argument("--datetime", dest="start_dt", default="2026-04-06T07:45", help="Departure ISO datetime (YYYY-MM-DDTHH:MM).")
     tr.add_argument("--region", default="metro_detroit_north", help="Region name.")
-    tr.add_argument("--style", default="moderate", choices=STYLE_CHOICES, help="Driver style or 'sample' (25/55/20%% mix).")
+    tr.add_argument("--style", default="moderate", choices=STYLE_CHOICES, help="Driver style, or 'sample' (also 'mixed') for one drawn from the 25/55/20%% calm/moderate/aggressive mix.")
     tr.add_argument("--traffic", default=None, choices=sorted(TRAFFIC_PROFILES), help="Traffic override (default: auto from time of day).")
     tr.add_argument("--weather", default="climatology", choices=WEATHER_CHOICES, help="Ambient temperature source.")
     tr.add_argument("--condition", default="dry", choices=CONDITION_CHOICES, help="Road-surface weather/friction condition (dry, rain, heavy_rain, snow, ice, auto).")
@@ -653,12 +654,23 @@ def _build_parser() -> argparse.ArgumentParser:
     mv.add_argument("--cache-dir", default="cache", help="Local map cache directory.")
     mv.add_argument("--out", default=None, help="Output HTML path (defaults to <schedule_dir>/map_view.html).")
     mv.add_argument("--max-trips", type=int, default=None, help="Optional cap on number of trips embedded.")
+    mv.add_argument(
+        "--download-streets",
+        action="store_true",
+        help="Download the region's streets from OpenStreetMap for the background when they are not in the cache.",
+    )
 
     ui = sub.add_parser("ui", help="Launch the local interactive DriveCycle Studio web UI.")
     ui.add_argument("--host", default="127.0.0.1", help="Bind host (default: 127.0.0.1).")
     ui.add_argument("--port", type=int, default=8765, help="Bind port (default: 8765).")
     ui.add_argument("--cache-dir", default="cache", help="Local cache directory.")
     ui.add_argument("--no-browser", action="store_true", help="Do not open a browser window automatically.")
+    ui.add_argument(
+        "--app",
+        action="store_true",
+        help="Run like a desktop app (used by the launcher scripts): stop when the browser window is closed, open the "
+        "Studio that is already running instead of a second one, and use the next port when this one is taken.",
+    )
     return p
 
 
@@ -784,7 +796,7 @@ def _dispatch(args: argparse.Namespace) -> int:
                 print(f"Map viewer written to {map_path}")
             return 0
 
-        style_obj = sample_driver_style(rng) if args.style == "sample" else get_driving_style(args.style)
+        style_obj = sample_driver_style(rng) if args.style in SAMPLED_STYLE_NAMES else get_driving_style(args.style)
         temp_model = get_corridor_temperature_model(
             [(p.lat, p.lon) for p in all_geo_pts],
             mode=args.weather,
@@ -1146,6 +1158,7 @@ def _dispatch(args: argparse.Namespace) -> int:
             out_html=out_html,
             cache_dir=args.cache_dir,
             max_trips=args.max_trips,
+            allow_download=args.download_streets,
         )
         print(f"Map viewer written to {path}")
         return 0
@@ -1153,7 +1166,7 @@ def _dispatch(args: argparse.Namespace) -> int:
     if args.cmd == "ui":
         from drivecycle_gen.web import serve_ui
 
-        serve_ui(host=args.host, port=args.port, cache_dir=args.cache_dir, open_browser=not args.no_browser)
+        serve_ui(host=args.host, port=args.port, cache_dir=args.cache_dir, open_browser=not args.no_browser, app=args.app)
         return 0
 
     return 1
@@ -1162,6 +1175,22 @@ def _dispatch(args: argparse.Namespace) -> int:
 def _show_cli_warning(message, category, filename, lineno, file=None, line=None) -> None:
     """Print library warnings as one plain `warning:` line instead of Python's file/line format."""
     print(f"warning: {message}", file=sys.stderr)
+
+
+def _is_network_error(exc: BaseException) -> bool:
+    """True for a failed network call anywhere in the chain of causes (requests, urllib, sockets)."""
+    import requests
+
+    seen: set[int] = set()
+    cur: BaseException | None = exc
+    while cur is not None and id(cur) not in seen:
+        seen.add(id(cur))
+        if isinstance(cur, (requests.RequestException, ConnectionError, TimeoutError)):
+            return True
+        if type(cur).__module__.split(".")[0] in ("urllib3", "socket"):
+            return True
+        cur = cur.__cause__ or cur.__context__
+    return False
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -1177,6 +1206,20 @@ def main(argv: list[str] | None = None) -> int:
     except RuntimeError as exc:
         # Internal failure (e.g. a generated cycle failed its own validation): report it without a traceback.
         print(f"error: {exc}", file=sys.stderr)
+        return 1
+    except Exception as exc:
+        # A map, routing or elevation service could not be reached and nothing cached could stand in.
+        # `requests` raises its own error types (ProxyError, ConnectionError, Timeout): say what happened
+        # in one line rather than with a stack trace.
+        if not _is_network_error(exc):
+            raise
+        detail = str(exc).strip().splitlines()[0][:200] if str(exc).strip() else ""
+        print(
+            f"error: could not reach a map or routing service ({type(exc).__name__}{': ' + detail if detail else ''}). "
+            "Check the network connection, or pass the --cache-dir of an earlier run so cached roads and "
+            "elevations are used.",
+            file=sys.stderr,
+        )
         return 1
 
 
