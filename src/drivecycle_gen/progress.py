@@ -26,6 +26,11 @@ class ProgressReporter:
         self.cancel_event: threading.Event = cancel_event or threading.Event()
         self._on_update = on_update
         self._lock = threading.Lock()
+        # Updates are handed to `on_update` one at a time and in the order they were accepted. Re-entrant,
+        # so a callback may itself report.
+        self._emit_lock = threading.RLock()
+        self._seq = 0
+        self._emitted_seq = 0
         self._pct: float = 0.0
         self._stage: str = "Starting…"
         self._last_emit_ts: float = 0.0
@@ -75,7 +80,16 @@ class ProgressReporter:
             self._stage = new_stage
             self._last_emit_ts = now
             cb = self._on_update
-        if cb is not None:
+            self._seq += 1
+            seq = self._seq
+        if cb is None:
+            return
+        with self._emit_lock:
+            # Another thread may have accepted a later update and delivered it already: this one is stale,
+            # and delivering it now would make the percentage step backwards
+            if seq < self._emitted_seq:
+                return
+            self._emitted_seq = seq
             cb(new_pct, new_stage)
 
     def subrange(self, lo: float, hi: float) -> "_SubProgressReporter":

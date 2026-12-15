@@ -5474,3 +5474,119 @@ def test_regression_installed_package_carries_the_ui_page(tmp_path: Path, monkey
     monkeypatch.chdir(elsewhere)
     monkeypatch.setattr(web, "__file__", str(site / "web.py"))
     assert web._locate_docs_dir() == site / "ui"
+
+
+def test_regression_low_severity_scheduler_export_and_style_findings(tmp_path: Path) -> None:
+    """P31 and S26-S33: the mixed style, fleet driver lists, export files, charge limits and progress order."""
+    import json
+    import threading
+
+    import pytest
+
+    from drivecycle_gen import scheduler as sched_mod
+    from drivecycle_gen.export import export_cycle_npz, export_schedule, stitch_continuous_cycle
+    from drivecycle_gen.fleet_stats import compute_fleet_analytics
+    from drivecycle_gen.progress import ProgressReporter
+    from drivecycle_gen.scheduler import GeneratedFleet, generate_fleet, generate_road_trip, generate_schedule
+    from drivecycle_gen.vehicle import build_vehicle_spec
+
+    region = METRO_DETROIT_NORTH
+    provider = OSMnxRouteProvider(graph=_build_synthetic_detroit_graph())
+    home, office = region.anchors["royal_oak_home"], region.anchors["troy_office"]
+
+    # P31: "mixed" draws a driver from the mix; it was a second name for the moderate driver
+    route = provider.route(home, office, region)
+    tiers = {
+        synthesize_drive_cycle(route, "t", datetime(2026, 4, 6, 8), style="mixed", rng=np.random.default_rng(i)).metadata["driving_tier"]
+        for i in range(12)
+    }
+    assert tiers == {"calm", "moderate", "aggressive"}
+
+    # S26: the fleet reports the routine it built, and says when the driver list cannot be completed
+    anchors = [{"home_id": "royal_oak_home", "work_id": "troy_office", "archetype": "space_pirate"}]
+    with pytest.warns(UserWarning, match="Unknown archetype 'space_pirate'"):
+        fleet = generate_fleet(region=region, route_provider=provider, n_drivers=1, days=1, driver_anchors=anchors, seed=3, workers=1)
+    assert fleet.fleet_manifest["archetype_counts"] == {"standard_commuter": 1}
+    assert fleet.fleet_manifest["drivers"][0]["persona"] == "standard_commuter"
+    original = sched_mod._compatible_personas_for_region
+    sched_mod._compatible_personas_for_region = lambda _region: []
+    try:
+        with pytest.raises(ValueError, match="driver_anchors describes 1 driver"):
+            generate_fleet(region=region, route_provider=provider, n_drivers=3, days=1, driver_anchors=anchors, seed=3, workers=1)
+    finally:
+        sched_mod._compatible_personas_for_region = original
+
+    sched = generate_schedule(
+        region=region,
+        route_provider=provider,
+        persona="nightly_commuter",
+        days=2,
+        seed=4,
+        start_date=datetime(2026, 4, 6),
+        vehicle=build_vehicle_spec("midsize_suv", "bev"),
+    )
+    sched.manifest.grade_unit = "fraction"
+    charges = [e for e in sched.manifest.events if isinstance(e, SoakEventRecord) and e.ground_truth.get("energy_added_kwh", 0.0) > 0.0]
+    assert charges
+
+    # S29: a BEV's everyday AC charging stops at its daily limit (90%), which was never applied; a PHEV fills up
+    assert build_vehicle_spec("midsize_suv", "bev").daily_charge_target_frac == 0.90
+    assert {e.ground_truth["energy_pct_end"] for e in charges} == {90.0}
+    assert build_vehicle_spec("midsize_suv", "phev").daily_charge_target_frac == 1.0
+
+    # S28: the exported charger power integrates to the energy the manifest reports (0.90 AC efficiency)...
+    stitched = stitch_continuous_cycle(sched, soak_dt_s=60.0)
+    claimed_kwh = sum(e.ground_truth["energy_added_kwh"] for e in charges)
+    exported_kwh = float(np.trapezoid(stitched.charger_kw, stitched.time_s)) / 3600.0 * 0.90
+    assert exported_kwh == pytest.approx(claimed_kwh, abs=0.02)
+    # ... and a soak step that cannot be used is refused instead of becoming 1 s
+    for bad in (0.0, 0.5, float("nan")):
+        with pytest.raises(ValueError, match="soak_dt_s"):
+            stitch_continuous_cycle(sched, soak_dt_s=bad)
+
+    # S27 / S30: files say what they hold and the manifest lists only what was written
+    export_schedule(sched, tmp_path / "a", formats=("npz", "mat"))
+    full_npz = np.load(tmp_path / "a" / "full_cycle.npz")
+    assert str(full_npz["grade_unit"]) == "fraction" and float(np.max(np.abs(full_npz["grade"]))) < 0.5
+    first_trip = sorted((tmp_path / "a" / "trips").glob("*.mat"))[0]
+    trip_mat = loadmat(first_trip)
+    trip_npz = np.load(first_trip.with_suffix(".npz"))
+    for name in ("lat", "lon", "speed_limit"):
+        assert np.allclose(trip_mat[f"cyc_{name}"].ravel(), trip_npz[name])
+    geo = json.loads(next((tmp_path / "a" / "trips").glob("*_geo.json")).read_text())
+    assert geo["grade_unit"] == "percent"
+    export_schedule(sched, tmp_path / "b", formats=("npz",), export_stitched=False)
+    manifest_b = json.loads((tmp_path / "b" / "schedule.json").read_text())
+    assert "stitched_cycle_files" not in manifest_b["ground_truth"] and not (tmp_path / "b" / "full_cycle.npz").exists()
+    written = export_cycle_npz(next(iter(sched.cycles.values())), tmp_path / "c" / "cycle_a")
+    assert written.name == "cycle_a.npz" and written.exists()
+
+    # S31: a negative dwell is named, not passed to the random generator
+    with pytest.raises(ValueError, match="stop_dwell_min"):
+        generate_road_trip(
+            waypoints=[home, office], region=region, route_provider=provider, start_time=datetime(2026, 4, 6, 8),
+            stop_dwell_min=-5.0, auto_stop_interval_km=3.0, seed=1,
+        )
+
+    # S32: a later update cannot overtake an earlier one on its way to the callback
+    seen: list[float] = []
+    reporter = ProgressReporter()
+
+    def on_update(pct: float, _stage: str) -> None:
+        if pct == 10.0:
+            other = threading.Thread(target=lambda: reporter.report(20.0, force=True))
+            other.start()
+            other.join(timeout=0.5)
+        seen.append(pct)
+
+    reporter._on_update = on_update
+    reporter.report(10.0, force=True)
+    deadline = datetime.now().timestamp() + 5.0
+    while len(seen) < 2 and datetime.now().timestamp() < deadline:
+        threading.Event().wait(0.01)
+    assert seen == [10.0, 20.0]
+
+    # S33: an empty fleet has no driver-days
+    empty = GeneratedFleet(fleet_manifest={"n_drivers": 0, "days": 7, "drivers": []}, schedules={})
+    daily = compute_fleet_analytics(empty, region)["daily_distance"]
+    assert sum(daily["counts"]) == 0 and daily["mean_km"] == 0.0

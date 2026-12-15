@@ -387,6 +387,8 @@ def build_vehicle_spec(
         regen_soc_cutoff=reg_soc_cut,
         plug_in_cadence=cad,
         home_charger_kw=home_charger_kw,
+        # A PHEV's small pack is charged full every time; a BEV keeps the usual 90% daily limit
+        daily_charge_target_frac=1.0 if vehicle_type == "phev" else 0.90,
         cold_idle_warmup_enabled=bool(cold_idle_warmup_enabled),
         cold_idle_max_s=float(np.clip(cold_idle_max_s, 0.0, 300.0)),
         cold_road_load_scale=float(np.clip(cold_road_load_scale, 0.0, 2.0)),
@@ -513,9 +515,10 @@ def hvac_aux_power_kw(
     """Time-varying cabin HVAC & thermal-management accessory power (kW).
 
     - Cold (<= 5 degC active heating, clamped >= -30 degC): starts high after a cold soak and decays
-      over several minutes to a lower steady-state draw, strictly ordered Conv (ICE) < HEV < PHEV < BEV.
+      over several minutes to a lower steady-state draw, ordered Conv (ICE) < HEV < PHEV < BEV while heating.
       In mild temperatures (> 5 degC), draw tapers smoothly down to each powertrain's minimum aux floor
-      (0.7 kW for HEV/PHEV vs 0.3 kW for ICE/BEV).
+      (0.7 kW for HEV/PHEV vs 0.3 kW for ICE/BEV), so between about 5 and 12 degC that order does not
+      hold: a hybrid's floor can sit above a BEV's tapering heater.
     - Moderate hot (24-35 degC): initial pull-down levels out to a moderate steady AC draw.
     - Extreme heat (> 35 degC): AC compressor, fans, pumps, and battery chiller stay continuously high.
     """

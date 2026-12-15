@@ -31,7 +31,7 @@ from drivecycle_gen.elevation import MetroDetroitTerrainProvider, OpenTopoDataPr
 from drivecycle_gen.export import export_cycle_csv_bytes, export_fleet_zip_bytes, stitch_continuous_cycle
 from drivecycle_gen.fleet_stats import compute_fleet_analytics
 from drivecycle_gen.geocoding import geocode_search, reverse_geocode
-from drivecycle_gen.kinematics import DRIVING_STYLES, TRAFFIC_PROFILES, get_driving_style, sample_driver_style, synthesize_drive_cycle
+from drivecycle_gen.kinematics import DRIVING_STYLES, SAMPLED_STYLE_NAMES, TRAFFIC_PROFILES, get_driving_style, sample_driver_style, synthesize_drive_cycle
 from drivecycle_gen.models import DriveCycle, GeoPoint, RegionSpec, ScheduleManifest, SoakEventRecord, TripEventRecord, WaypointStop
 from drivecycle_gen.personas import DEFAULT_PLUG_IN_MIX, FLEET_ARCHETYPES, PERSONAS
 from drivecycle_gen.progress import ProgressReporter, SimulationCancelled, activate_progress
@@ -965,7 +965,7 @@ class _StudioState:
                 progress.report(100.0, "Complete", force=True)
             return payload
 
-        style_obj = sample_driver_style(rng) if style_name == "sample" else get_driving_style(style_name)
+        style_obj = sample_driver_style(rng) if style_name in SAMPLED_STYLE_NAMES else get_driving_style(style_name)
         temp_model = get_corridor_temperature_model(
             points=[(p.lat, p.lon) for p in all_pts],
             mode=weather_mode,

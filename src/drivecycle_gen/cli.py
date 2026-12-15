@@ -17,6 +17,7 @@ import numpy as np
 from drivecycle_gen.elevation import ElevationFallbackWarning, MetroDetroitTerrainProvider, OpenTopoDataProvider
 from drivecycle_gen.export import VALID_EXPORT_FORMATS, export_schedule
 from drivecycle_gen.kinematics import (
+    SAMPLED_STYLE_NAMES,
     TRAFFIC_PROFILES,
     get_driving_style,
     sample_driver_style,
@@ -560,7 +561,7 @@ def _build_parser() -> argparse.ArgumentParser:
     tr.add_argument("--router", default="auto", choices=["auto", "osmnx", "osrm"], help="Routing engine ('auto' switches to cached OSRM for cross-country or out-of-region coords).")
     tr.add_argument("--datetime", dest="start_dt", default="2026-04-06T07:45", help="Departure ISO datetime (YYYY-MM-DDTHH:MM).")
     tr.add_argument("--region", default="metro_detroit_north", help="Region name.")
-    tr.add_argument("--style", default="moderate", choices=STYLE_CHOICES, help="Driver style or 'sample' (25/55/20%% mix).")
+    tr.add_argument("--style", default="moderate", choices=STYLE_CHOICES, help="Driver style, or 'sample' (also 'mixed') for one drawn from the 25/55/20%% calm/moderate/aggressive mix.")
     tr.add_argument("--traffic", default=None, choices=sorted(TRAFFIC_PROFILES), help="Traffic override (default: auto from time of day).")
     tr.add_argument("--weather", default="climatology", choices=WEATHER_CHOICES, help="Ambient temperature source.")
     tr.add_argument("--condition", default="dry", choices=CONDITION_CHOICES, help="Road-surface weather/friction condition (dry, rain, heavy_rain, snow, ice, auto).")
@@ -789,7 +790,7 @@ def _dispatch(args: argparse.Namespace) -> int:
                 print(f"Map viewer written to {map_path}")
             return 0
 
-        style_obj = sample_driver_style(rng) if args.style == "sample" else get_driving_style(args.style)
+        style_obj = sample_driver_style(rng) if args.style in SAMPLED_STYLE_NAMES else get_driving_style(args.style)
         temp_model = get_corridor_temperature_model(
             [(p.lat, p.lon) for p in all_geo_pts],
             mode=args.weather,
