@@ -366,6 +366,9 @@ def _sim_time_budget_s(total_len_m: float, planned_dwell_s: float) -> float:
     return max(12_000.0, crawl_budget_s + planned_dwell_s + 3600.0)
 
 
+COLD_SOAK_MIN_PARKED_MIN = 30.0
+
+
 def synthesize_drive_cycle(
     route: Route,
     trip_id: str,
@@ -436,7 +439,9 @@ def synthesize_drive_cycle(
         lat=start_seg.start_lat,
         lon=start_seg.start_lon,
     )
-    cold_soak_active = start_amb_c < 0.0
+    # Cold-soaked means parked long enough in freezing air to cool down: a leg that follows straight on
+    # from another, or a short fuel stop, starts warm however cold the day is.
+    cold_soak_active = start_amb_c < 0.0 and prior_soak_min >= COLD_SOAK_MIN_PARKED_MIN
 
     # Sample cold-weather pre-drive cabin warm-up idle upfront (before weather-dependent driving RNG draws)
     pre_drive_idle_s = 0.0

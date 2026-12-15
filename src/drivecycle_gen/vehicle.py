@@ -450,6 +450,10 @@ def cold_pack_discharge_eff_factor(pack_temp_c: float) -> float:
     return float(np.interp(float(pack_temp_c), _COLD_DISCH_TEMP_KNOTS, _COLD_DISCH_EFF_KNOTS))
 
 
+# Thermal time constant (minutes) of a parked pack relaxing toward ambient, by powertrain
+PACK_SOAK_TAU_MIN: dict[str, float] = {"bev": 390.0, "phev": 240.0, "hybrid": 120.0, "ice": 60.0}
+
+
 def soak_battery_pack_temp_c(
     prev_pack_temp_c: float | None,
     ambient_temp_c: float,
@@ -468,7 +472,7 @@ def soak_battery_pack_temp_c(
     """
     t_amb = max(-30.0, float(ambient_temp_c))
     s_min = max(0.0, float(soak_min))
-    tau_min = {"bev": 390.0, "phev": 240.0, "hybrid": 120.0, "ice": 60.0}.get(vehicle_type, 240.0)
+    tau_min = PACK_SOAK_TAU_MIN.get(vehicle_type, 240.0)
     t0 = t_amb if prev_pack_temp_c is None else float(prev_pack_temp_c)
 
     if s_min <= 0.0:

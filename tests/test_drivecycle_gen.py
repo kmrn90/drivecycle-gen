@@ -2543,10 +2543,11 @@ def test_cli_road_trip_default_vehicle_plans_stops_and_end_at_rest(tmp_path: Pat
         assert csv_path.exists()
         lines = csv_path.read_text().strip().splitlines()
         assert lines[0].startswith("time_s,vel_mps,accel_mps2,grade_pct,")
-        last_vel = float(lines[-1].split(",")[1])
-        last_energy = float(lines[-1].split(",")[-1])
-        assert last_vel == 0.0
-        assert last_energy > 5.0
+        last_row = dict(zip(lines[0].split(","), lines[-1].split(",")))
+        assert float(last_row["vel_mps"]) == 0.0
+        assert float(last_row["energy_pct"]) > 5.0
+        # The range split is part of the signal contract, in the CSV as well as in NPZ/MAT
+        assert float(last_row["ev_range_rem_mi"]) > 0.0 and float(last_row["fuel_range_rem_mi"]) == 0.0
     assert (out_dir / "full_cycle.csv").exists()
     assert manifest["ground_truth"]["stitched_cycle_files"]["csv"] == "full_cycle.csv"
 
@@ -4569,3 +4570,250 @@ def test_regression_validate_tolerance_follows_the_time_step() -> None:
     assert any("kinematic mismatch" in e for e in cycle(0.05, accel_offset=0.0027).validate())
     assert any("kinematic mismatch" in e for e in cycle(0.05, accel_scale=1.05).validate())
     assert cycle(0.05, accel_scale=1.05).validate(max_kinematic_err_mps=1.5) == []
+
+
+def test_regression_weekly_schedule_whole_days_labels_progress_and_habit_shift() -> None:
+    """A schedule covers whole days, labels events by the day they start, reports real progress, and shifts habits."""
+    from datetime import timedelta
+
+    from drivecycle_gen.progress import ProgressReporter, activate_progress
+    from drivecycle_gen.vehicle import build_vehicle_spec
+
+    prov = OSMnxRouteProvider(graph=_build_synthetic_detroit_graph())
+
+    def trips_of(generated):
+        return [e for e in generated.manifest.events if isinstance(e, TripEventRecord)]
+
+    # A time of day in the start date does not shift every persona clock (commutes left at 17:30 and 02:45)
+    marks: list[float] = []
+    with activate_progress(ProgressReporter(on_update=lambda pct, _stage: marks.append(pct))):
+        midnight = generate_schedule(METRO_DETROIT_NORTH, prov, "nightly_commuter", days=3, start_date=datetime(2026, 4, 6), dt_s=1.0, seed=5, snap_stations=False)
+    shifted = generate_schedule(METRO_DETROIT_NORTH, prov, "nightly_commuter", days=3, start_date=datetime(2026, 4, 6, 9, 30), dt_s=1.0, seed=5, snap_stations=False)
+    assert shifted.manifest.start_time == datetime(2026, 4, 6)
+    assert [(t.start_time, t.ground_truth["purpose"]) for t in trips_of(shifted)] == [(t.start_time, t.ground_truth["purpose"]) for t in trips_of(midnight)]
+    assert 6 <= trips_of(midnight)[0].start_time.hour <= 9
+
+    # Progress is shared out over the trips instead of each one running the bar to 100%
+    assert len(trips_of(midnight)) >= 5 and marks[-1] == 100.0
+    assert sum(pct < 90.0 for pct in marks) > 0.6 * len(marks), "the bar reached 100% after the first trip"
+
+    # Every event is labelled with the day it starts on, and nothing starts after the last day ends
+    end = midnight.manifest.start_time + timedelta(days=3)
+    overnight = 0
+    for ev in midnight.manifest.events:
+        assert ev.day_index == (ev.start_time.date() - midnight.manifest.start_time.date()).days
+        assert ev.start_time < end
+        if isinstance(ev, TripEventRecord):
+            assert ev.trip_id.startswith(f"d{ev.day_index + 1:02d}_")
+        elif ev.end_time.date() > ev.start_time.date():
+            overnight += 1
+    assert overnight >= 3, "overnight soaks were labelled with the following day"
+
+    # Habit shift with an explicit vehicle: the unplugged days really are unplugged
+    phev = build_vehicle_spec("midsize_suv", "phev")
+    calm = get_driving_style("calm")
+    habit = generate_schedule(METRO_DETROIT_NORTH, prov, "habit_shift", days=9, dt_s=2.0, seed=4, snap_stations=False, vehicle=phev, driving_style_override=calm, style_is_baseline=True)
+    home_soaks = [
+        e for e in habit.manifest.events
+        if isinstance(e, SoakEventRecord) and e.ground_truth["location_id"] == "royal_oak_home" and e.duration_s > 3600.0
+    ]
+    in_shift = [s for s in home_soaks if s.ground_truth["in_habit_shift"]]
+    normal = [s for s in home_soaks if not s.ground_truth["in_habit_shift"]]
+    assert len(in_shift) >= 2 and not any(s.plugged_in for s in in_shift)
+    assert {s.ground_truth["plug_reason"] for s in in_shift} == {"habit_shift_unplugged"}
+    assert sum(s.plugged_in for s in normal) >= 3
+
+    # A baseline style (what a fleet samples per driver) shifts with the persona; a fixed override does not
+    def styles(generated, shift: bool) -> set[str]:
+        return {t.ground_truth["driving_style"] for t in trips_of(generated) if t.ground_truth["in_habit_shift"] is shift}
+
+    assert styles(habit, False) == {"calm"} and styles(habit, True) == {"aggressive"}
+    fixed = generate_schedule(METRO_DETROIT_NORTH, prov, "habit_shift", days=9, dt_s=2.0, seed=4, snap_stations=False, vehicle=phev, driving_style_override=calm)
+    assert styles(fixed, False) == styles(fixed, True) == {"calm"}
+
+
+def test_regression_road_trip_hotel_checkout_manual_stop_snapped_stop_and_warm_legs(tmp_path: Path, monkeypatch) -> None:
+    """Hotel stays end in the morning, explicit stops stay as asked, and legs start where and how the last one ended."""
+    import drivecycle_gen.scheduler as scheduler_mod
+    import drivecycle_gen.stations as stations_mod
+    from drivecycle_gen.models import WaypointStop
+    from drivecycle_gen.vehicle import build_vehicle_spec
+
+    ice = build_vehicle_spec("midsize_suv", "ice")
+    common = dict(vehicle=ice, use_overpass=False, dt_s=2.0, seed=83, cache_dir=str(tmp_path / "cache"))
+    summer = datetime(2026, 7, 11, 8, 30)
+
+    # 1. A 3-hour daily cap puts the driver in a hotel before noon. They leave the next morning, every day,
+    #    not 13 hours later at midnight with each check-out drifting further into the night.
+    prov = _straight_corridor_provider(tmp_path, 16)
+    capped = generate_road_trip([_corridor_pt(0, "start"), _corridor_pt(16, "end")], GREAT_LAKES_CORRIDOR, prov, start_time=summer, max_daily_drive_hours=3.0, **common)
+    hotels = [s for s in _road_trip_events(capped)[1] if s.stop_type == "hotel"]
+    assert len(hotels) >= 2
+    for stay in hotels:
+        assert stay.end_time.date() > stay.start_time.date() and 7 <= stay.end_time.hour <= 8, (stay.start_time, stay.end_time)
+        assert stay.duration_s >= 8.5 * 3600.0
+
+    # 2. A manual 10-minute 'park' reached after the cap stays a 10-minute park (it became a 10-minute "hotel"
+    #    that also refuelled the car)
+    prov12 = _straight_corridor_provider(tmp_path, 12)
+    viewpoint = WaypointStop(point=_corridor_pt(6, "viewpoint"), dwell_min=10.0, mode="park")
+    parked = generate_road_trip([_corridor_pt(0, "start"), viewpoint, _corridor_pt(8, "end")], GREAT_LAKES_CORRIDOR, prov12, start_time=summer, max_daily_drive_hours=2.0, auto_vehicle_stops=False, **common)
+    (stop,) = _road_trip_events(parked)[1]
+    assert (stop.stop_type, stop.refueled, stop.plugged_in, stop.duration_s) == ("park", False, False, 600.0)
+    # A stop the user left open is still the one that becomes the overnight stay
+    open_stop = WaypointStop(point=_corridor_pt(6, "motel"))
+    slept = generate_road_trip([_corridor_pt(0, "start"), open_stop, _corridor_pt(8, "end")], GREAT_LAKES_CORRIDOR, prov12, start_time=summer, max_daily_drive_hours=2.0, auto_vehicle_stops=False, **common)
+    assert [s.stop_type for s in _road_trip_events(slept)[1]] == ["hotel"]
+
+    # 3. A leg driven straight on from the last one in January does not start cold-soaked
+    winter = generate_road_trip([_corridor_pt(0, "start"), _corridor_pt(2, "mid"), _corridor_pt(4, "end")], GREAT_LAKES_CORRIDOR, prov12, start_time=datetime(2026, 1, 15, 8, 30), weather="detroit_winter", stop_dwell_min=0.0, auto_vehicle_stops=False, **common)
+    legs, stops = _road_trip_events(winter)
+    assert stops == [] and [leg.ground_truth["cold_soak_active"] for leg in legs] == [True, False]
+
+    # 4. With snapped stops the next leg leaves from the station the vehicle is parked at
+    class SnappingFinder(stations_mod.StationFinder):
+        def snap_waypoint(self, point, kind="both", max_radius_km=15.0):
+            station = stations_mod.StationRecord(id="st_snap", name="Snap Fuel", lat=point.lat, lon=point.lon - 0.132, station_type="fuel", source="curated", detour_km=11.0)
+            return station.to_geopoint(), station
+
+    monkeypatch.setattr(scheduler_mod, "StationFinder", SnappingFinder)
+    fuel_stop = WaypointStop(point=_corridor_pt(4, "fuelstop"), mode="refuel")
+    snapped = generate_road_trip([_corridor_pt(0, "start"), fuel_stop, _corridor_pt(8, "end")], GREAT_LAKES_CORRIDOR, prov12, start_time=summer, snap_stops=True, auto_vehicle_stops=False, **common)
+    legs, (stop,) = _road_trip_events(snapped)
+    assert legs[0].ground_truth["destination_id"] == stop.ground_truth["location_id"] == legs[1].ground_truth["origin_id"]
+    assert stop.ground_truth["location_id"] != "fuelstop"
+
+
+def test_regression_stitched_cycle_carries_all_signals_and_real_time() -> None:
+    """The stitched full cycle has every signal, the soak's real temperatures, time-weighted metrics and clean joins."""
+    from datetime import timedelta
+
+    from drivecycle_gen.export import export_cycle_csv_bytes, stitch_continuous_cycle
+    from drivecycle_gen.vehicle import build_vehicle_spec
+    from drivecycle_gen.weather import get_temperature_model
+
+    prov = OSMnxRouteProvider(graph=_build_synthetic_detroit_graph())
+    phev = build_vehicle_spec("midsize_suv", "phev")
+    generated = generate_schedule(METRO_DETROIT_NORTH, prov, "nightly_commuter", days=3, dt_s=0.5, seed=5, snap_stations=False, vehicle=phev, season="detroit_winter")
+    stitched = stitch_continuous_cycle(generated)
+    n = len(stitched.time_s)
+    assert stitched.validate() == []
+
+    # Every signal of the contract is there, and consistent
+    for name in ("ev_range_rem_mi", "fuel_range_rem_mi", "crosswind_mps", "lat", "lon", "est_range_mi", "energy_pct"):
+        channel = getattr(stitched, name)
+        assert channel is not None and len(channel) == n and np.all(np.isfinite(channel)), name
+    assert float(np.max(np.abs(stitched.ev_range_rem_mi + stitched.fuel_range_rem_mi - stitched.est_range_mi))) < 0.6
+    assert float(np.ptp(stitched.ev_range_rem_mi)) > 5.0, "electric range is used on trips and restored by charging"
+    assert 42.0 < float(stitched.lat.min()) <= float(stitched.lat.max()) < 43.0
+    header, *rows = export_cycle_csv_bytes(stitched).decode().splitlines()
+    assert header.endswith(",est_range_mi,energy_pct,ev_range_rem_mi,fuel_range_rem_mi")
+
+    # No two samples share an instant at a trip/soak join, in the data or as printed
+    assert float(np.min(np.diff(stitched.time_s))) >= 0.002
+    stamps = [row.split(",", 1)[0] for row in rows]
+    assert len(set(stamps)) == len(stamps)
+
+    # A long soak follows the day/night cycle (it was a straight line between its two ends, up to 7 degC off)
+    soaks = [e for e in generated.manifest.events if isinstance(e, SoakEventRecord)]
+    longest = max(soaks, key=lambda e: e.duration_s)
+    assert longest.duration_s > 10 * 3600.0 and len(longest.ground_truth["ambient_profile_c"]) >= 20
+    offset = (longest.start_time - generated.manifest.start_time).total_seconds()
+    in_soak = (stitched.time_s >= offset) & (stitched.time_s <= offset + longest.duration_s)
+    model = get_temperature_model("detroit_winter", seed=5, reference_elevation_m=METRO_DETROIT_NORTH.reference_elevation_m, lat=42.5, lon=-83.1)
+    truth = np.array([
+        model.temperature_at(generated.manifest.start_time + timedelta(seconds=float(t)), elevation_m=longest.ground_truth["elevation_m"], lat=42.5, lon=-83.1)
+        for t in stitched.time_s[in_soak]
+    ])
+    line = np.linspace(longest.ambient_temp_start_c, longest.ambient_temp_end_c, int(in_soak.sum()))
+    assert float(np.max(np.abs(truth - line))) > 3.0, "this soak has a real swing a straight line misses"
+    assert float(np.max(np.abs(stitched.ambient_temp_c[in_soak] - truth))) < 1.0
+
+    # Metrics weigh each sample by the time it stands for: three days are almost all parked
+    steps = np.diff(stitched.time_s)
+    parked_share = float(np.sum(steps[stitched.vel_mps[1:] < 0.25]) / np.sum(steps))
+    assert parked_share > 0.9
+    assert abs(stitched.summary_metrics()["idle_share"] - parked_share) < 0.01
+    # A uniform trip cycle is untouched by that
+    trip = next(iter(generated.cycles.values()))
+    assert trip.summary_metrics()["idle_share"] == round(float(np.mean(trip.vel_mps < 0.25)), 4)
+
+
+def test_regression_fleet_towing_template_zip_paths_and_worker_failures() -> None:
+    """Towing does not reshuffle the fleet, a custom vehicle keeps its fields, and pool failures are handled once."""
+    import io
+    import json
+    import multiprocessing
+    import time
+    import zipfile
+    from concurrent.futures import ProcessPoolExecutor
+
+    import pytest
+
+    from drivecycle_gen.export import export_fleet_zip_bytes
+    from drivecycle_gen.progress import ProgressReporter, activate_progress
+    from drivecycle_gen.vehicle import build_vehicle_spec
+
+    prov = OSMnxRouteProvider(graph=_build_synthetic_detroit_graph())
+    fleet_args = dict(n_drivers=6, days=1, dt_s=2.0, seed=11, workers=1)
+
+    def drivers(fleet):
+        return [(d["persona"], d["driving_style"], d["seed"]) for d in fleet.fleet_manifest["drivers"]]
+
+    # The same seed is the same fleet whatever the towing share (0.0 and 1e-9 used to give different drivers)
+    plain = generate_fleet(METRO_DETROIT_NORTH, prov, **fleet_args)
+    towing = generate_fleet(METRO_DETROIT_NORTH, prov, towing_share=0.5, **fleet_args)
+    assert drivers(plain) == drivers(towing)
+    assert plain.fleet_manifest["tier_counts"] == towing.fleet_manifest["tier_counts"]
+    loads = [d["grade_load_factor"] for d in towing.fleet_manifest["drivers"]]
+    assert {d["grade_load_factor"] for d in plain.fleet_manifest["drivers"]} == {1.0}
+    assert 0 < sum(load > 1.0 for load in loads) < len(loads)
+    # Raising the share only adds towing drivers
+    all_tow = generate_fleet(METRO_DETROIT_NORTH, prov, towing_share=1.0, **fleet_args)
+    assert all(b == a for a, b in zip(loads, [d["grade_load_factor"] for d in all_tow.fleet_manifest["drivers"]]) if a > 1.0)
+
+    # A custom vehicle keeps what the user set, with the driver-to-driver spread on top
+    stock = build_vehicle_spec("midsize_suv", "bev")
+    custom = stock.model_copy(update={"usable_ev_kwh": 131.0, "etw_lbs": 7000.0, "home_charger_kw": 11.5, "regen_power_cap_kw": 90.0})
+    custom_fleet = generate_fleet(METRO_DETROIT_NORTH, prov, vehicle=custom, plug_in_mix={"every_day": 1.0}, **fleet_args)
+    specs = [s.manifest.ground_truth["vehicle"] for s in custom_fleet.schedules.values()]
+    assert all(6300.0 < v["etw_lbs"] < 7700.0 for v in specs), [v["etw_lbs"] for v in specs]
+    assert all(105.0 < v["usable_ev_kwh"] < 150.0 for v in specs), [v["usable_ev_kwh"] for v in specs]
+    assert len({v["etw_lbs"] for v in specs}) > 1
+    assert {v["home_charger_kw"] for v in specs} == {11.5} and {v["regen_power_cap_kw"] for v in specs} == {90.0}
+    # A vehicle straight from the builder is sampled exactly as before
+    stock_fleet = generate_fleet(METRO_DETROIT_NORTH, prov, vehicle=stock, plug_in_mix={"every_day": 1.0}, **fleet_args)
+    stock_specs = [s.manifest.ground_truth["vehicle"] for s in stock_fleet.schedules.values()]
+    assert all(v["etw_lbs"] < 6000.0 and v["home_charger_kw"] in (1.4, 7.2) for v in stock_specs)
+
+    # The manifest inside the ZIP points at files that are in the ZIP
+    archive = zipfile.ZipFile(io.BytesIO(export_fleet_zip_bytes(stock_fleet, formats=("csv",))))
+    zip_manifest = json.loads(archive.read("fleet_manifest.json"))
+    assert all(d["schedule_path"] in archive.namelist() for d in zip_manifest["drivers"])
+    assert stock_fleet.fleet_manifest["drivers"][0]["schedule_path"] == "driver_001/schedule.json", "the on-disk layout is unchanged"
+
+    # A driver whose simulation fails in a worker fails the fleet once, with its own error. It used to be
+    # swallowed and the whole fleet run again on one core, only to hit the same error later.
+    stages: list[str] = []
+    with activate_progress(ProgressReporter(on_update=lambda _pct, stage: stages.append(stage))):
+        with pytest.raises(KeyError, match="Unknown weather condition"):
+            generate_fleet(METRO_DETROIT_NORTH, prov, n_drivers=4, days=1, dt_s=2.0, seed=11, workers=2, weather_condition="no_such_weather")
+    assert any("CPU cores" in stage for stage in stages), "the fleet ran in worker processes"
+    assert not any("Simulating fleet driver" in stage for stage in stages), "the fleet was re-run on one core"
+
+    from drivecycle_gen.scheduler import _stop_fleet_workers
+
+    pool = ProcessPoolExecutor(max_workers=2, mp_context=multiprocessing.get_context("spawn"))
+    try:
+        # Stopping the pool ends workers that are mid-task instead of waiting for them
+        for _ in range(2):
+            pool.submit(time.sleep, 120)
+        time.sleep(0.5)
+        procs = list(pool._processes.values())
+        assert procs and all(p.is_alive() for p in procs)
+        _stop_fleet_workers(pool)
+        for p in procs:
+            p.join(timeout=10)
+        assert not any(p.is_alive() for p in procs)
+    finally:
+        pool.shutdown(wait=False, cancel_futures=True)

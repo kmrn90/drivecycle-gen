@@ -167,6 +167,18 @@ def _check_fleet_out_dir(out_root: Path, driver_ids: list[str], clean: bool) -> 
     print(f"Removed {len(stale)} driver folder(s) left by an earlier fleet run: {names}.", file=sys.stderr)
 
 
+def _whole_day_start(start_dt: datetime) -> datetime:
+    """Schedules cover whole days from 00:00; say so when --start-date carries a time of day."""
+    midnight = start_dt.replace(hour=0, minute=0, second=0, microsecond=0)
+    if start_dt != midnight:
+        print(
+            f"warning: the time of day in --start-date ({start_dt:%H:%M}) is ignored; "
+            f"the schedule starts at 00:00 on {midnight:%Y-%m-%d}.",
+            file=sys.stderr,
+        )
+    return midnight
+
+
 def _parse_formats(raw: str) -> tuple[str, ...]:
     """Parse and validate comma-separated export formats."""
     fmts = tuple(dict.fromkeys(f.strip().lower() for f in raw.split(",") if f.strip()))
@@ -885,7 +897,7 @@ def _dispatch(args: argparse.Namespace) -> int:
             region_name=region.name,
         )
         persona_list = [p.strip() for p in args.personas.split(",") if p.strip()] or None
-        start_dt = _parse_iso_datetime(args.start_date, "--start-date")
+        start_dt = _whole_day_start(_parse_iso_datetime(args.start_date, "--start-date"))
         formats = _parse_formats(args.formats)
         vspec = _vehicle_from_args(args, always_build=False)
         out_root = Path(args.out)
@@ -1036,7 +1048,7 @@ def _dispatch(args: argparse.Namespace) -> int:
             elevation=args.elevation,
             region_name=region.name,
         )
-        start_dt = _parse_iso_datetime(args.start_date, "--start-date")
+        start_dt = _whole_day_start(_parse_iso_datetime(args.start_date, "--start-date"))
         formats = _parse_formats(args.formats)
         vspec = _vehicle_from_args(args, always_build=False)
         generated = generate_schedule(

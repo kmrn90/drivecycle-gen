@@ -398,7 +398,27 @@ class DriveCycle:
         stopped = v < 0.25
         # Count transitions from moving to stopped
         stop_entries = int(np.sum((~stopped[:-1]) & stopped[1:])) if len(v) > 1 else 0
-        idle_share = float(np.mean(stopped)) if len(v) else 0.0
+        # A stitched cycle steps 0.05 s while driving and 60 s while parked. Its averages are weighted by the
+        # time each sample stands for; counting samples would make a week that is 98% parked look 30% idle.
+        steps = np.diff(self.time_s) if len(v) > 1 else np.zeros(0)
+        time_weighted = len(v) > 2 and (
+            bool(self.metadata.get("variable_step")) or float(np.ptp(steps)) > 1e-6 * max(1.0, float(np.max(steps)))
+        )
+        if time_weighted:
+            w = np.zeros(len(v), dtype=float)
+            w[:-1] += 0.5 * steps
+            w[1:] += 0.5 * steps
+            w_sum = float(np.sum(w))
+
+            def _mean(x: np.ndarray) -> float:
+                return float(np.sum(w * x) / w_sum) if w_sum > 0.0 else 0.0
+
+        else:
+
+            def _mean(x: np.ndarray) -> float:
+                return float(np.mean(x)) if len(x) else 0.0
+
+        idle_share = _mean(stopped.astype(float))
 
         # Positive Kinetic Energy (PKE): sum(max(0, v_{i+1}^2 - v_i^2)) / distance
         if len(v) > 1 and dist_m > 1.0:
@@ -413,7 +433,10 @@ class DriveCycle:
         else:
             rpa = 0.0
 
-        jerk = np.diff(a) / dt if len(a) > 1 else np.zeros(1)
+        if time_weighted:
+            jerk = np.diff(a) / steps
+        else:
+            jerk = np.diff(a) / dt if len(a) > 1 else np.zeros(1)
         return {
             "duration_s": round(dur_s, 2),
             "distance_km": round(dist_km, 3),
@@ -422,7 +445,7 @@ class DriveCycle:
             "stop_count": float(stop_entries),
             "stops_per_km": round(stop_entries / dist_km if dist_km > 0.05 else 0.0, 3),
             "idle_share": round(idle_share, 4),
-            "a_rms_mps2": round(float(np.sqrt(np.mean(a * a))) if len(a) else 0.0, 3),
+            "a_rms_mps2": round(float(np.sqrt(_mean(a * a))) if len(a) else 0.0, 3),
             "a_max_mps2": round(float(np.max(a)) if len(a) else 0.0, 3),
             "a_min_mps2": round(float(np.min(a)) if len(a) else 0.0, 3),
             "jerk_p99_mps3": round(float(np.percentile(np.abs(jerk), 99)) if len(jerk) else 0.0, 3),
@@ -430,7 +453,7 @@ class DriveCycle:
             "rpa_mps2": round(rpa, 4),
             "grade_min_pct": round(float(np.min(g)) if len(g) else 0.0, 3),
             "grade_max_pct": round(float(np.max(g)) if len(g) else 0.0, 3),
-            "amb_temp_mean_c": round(float(np.mean(self.ambient_temp_c)) if len(v) else 0.0, 2),
+            "amb_temp_mean_c": round(_mean(self.ambient_temp_c) if len(v) else 0.0, 2),
         }
 
     def validate(

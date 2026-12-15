@@ -5,6 +5,7 @@ from __future__ import annotations
 import math
 import multiprocessing
 import os
+import traceback
 from concurrent.futures import FIRST_COMPLETED, ProcessPoolExecutor, ThreadPoolExecutor, as_completed, wait
 from dataclasses import dataclass
 from datetime import datetime, timedelta
@@ -47,6 +48,7 @@ from drivecycle_gen.progress import SimulationCancelled, activate_progress, chec
 from drivecycle_gen.routing import CachedRouteProvider, RouteProvider
 from drivecycle_gen.stations import StationFinder, StationKind
 from drivecycle_gen.vehicle import (
+    PACK_SOAK_TAU_MIN,
     M_TO_MI,
     build_vehicle_spec,
     cold_pack_discharge_eff_factor,
@@ -230,6 +232,132 @@ def _apply_charge_soak(
 _CADENCE_DAYS = {"every_day": 1, "every_other_day": 2, "every_3_days": 3}
 
 
+_SOAK_PROFILE_STEP_S = 1800.0
+
+
+def _soak_ambient(
+    temp_model: TemperatureModel,
+    start: datetime,
+    dur_s: float,
+    elevation_m: float,
+    lat: float,
+    lon: float,
+    vehicle_type: str,
+) -> tuple[float, float, float, dict[str, object]]:
+    """Ambient temperature through a parked soak.
+
+    Returns the start and end temperatures, the ambient the pack effectively soaked in, and (for soaks
+    over an hour) a half-hourly profile for the manifest, so a stitched cycle shows the day/night swing
+    instead of a straight line between the two ends.
+
+    The effective ambient weights recent hours by the pack's thermal time constant: for a pack relaxing
+    toward a changing ambient it gives exactly the end temperature a step-by-step integration would,
+    where the plain mean of the two ends does not (a weekend soak ending at dawn is colder than its mean).
+    """
+    end = start + timedelta(seconds=dur_s)
+    amb_start = temp_model.temperature_at(start, elevation_m=elevation_m, lat=lat, lon=lon)
+    amb_end = temp_model.temperature_at(end, elevation_m=elevation_m, lat=lat, lon=lon)
+    if dur_s <= 2.0 * _SOAK_PROFILE_STEP_S:
+        return amb_start, amb_end, 0.5 * (amb_start + amb_end), {}
+    n = int(math.ceil(dur_s / _SOAK_PROFILE_STEP_S))
+    rel_s = np.linspace(0.0, dur_s, n + 1)
+    temps = np.array(
+        [amb_start]
+        + [
+            temp_model.temperature_at(start + timedelta(seconds=float(t)), elevation_m=elevation_m, lat=lat, lon=lon)
+            for t in rel_s[1:-1]
+        ]
+        + [amb_end],
+        dtype=float,
+    )
+    tau_s = 60.0 * PACK_SOAK_TAU_MIN.get(vehicle_type, 240.0)
+    weights = np.exp(-(dur_s - rel_s) / tau_s)
+    seg = np.diff(rel_s)
+    w_area = float(np.sum(0.5 * (weights[1:] + weights[:-1]) * seg))
+    tw = temps * weights
+    amb_eff = float(np.sum(0.5 * (tw[1:] + tw[:-1]) * seg) / w_area) if w_area > 0.0 else float(amb_end)
+    profile: dict[str, object] = {
+        "ambient_profile_step_s": round(dur_s / n, 3),
+        "ambient_profile_c": [round(float(t), 2) for t in temps],
+    }
+    return amb_start, amb_end, amb_eff, profile
+
+
+class _FleetDriverFailed(Exception):
+    """Carries one driver's own simulation error out of the worker pool loop.
+
+    Workers hand their error back as a value (see `_fleet_worker_exec`). An exception re-raised by the
+    pool cannot be used for this: a task that could not be pickled, or a broken pool, is tagged with
+    the same remote traceback as an error raised inside a worker.
+    """
+
+    def __init__(self, driver_id: str, error: BaseException, worker_traceback: str) -> None:
+        super().__init__(f"{driver_id}: {error}")
+        self.driver_id = driver_id
+        self.error = error
+        self.worker_traceback = worker_traceback
+
+
+def _stop_fleet_workers(pool: ProcessPoolExecutor) -> None:
+    """Stop worker processes now instead of letting each finish the driver it is simulating."""
+    terminate = getattr(pool, "terminate_workers", None)  # Python 3.14+
+    if callable(terminate):
+        try:
+            terminate()
+            return
+        except Exception:
+            pass
+    for proc in list((getattr(pool, "_processes", None) or {}).values()):
+        try:
+            proc.terminate()
+        except Exception:
+            pass
+
+
+def _driver_vehicle_from_template(template: VehicleSpec, sampled: VehicleSpec) -> VehicleSpec:
+    """A fleet driver's copy of a user-supplied vehicle.
+
+    `sampled` carries the driver-to-driver spread around the segment. Anything in `template` that differs
+    from what `build_vehicle_spec` would have produced for the same segment, type and ranges was set by
+    the user, so it is kept: scaled by the driver's spread for mass, road load and capacity, copied for
+    the rest. A template that came straight from `build_vehicle_spec` leaves `sampled` unchanged.
+    """
+    reference = build_vehicle_spec(
+        segment=template.segment,
+        vehicle_type=template.vehicle_type,
+        ev_range_mi=template.ev_range_mi if template.ev_range_mi > 0.0 else None,
+        fuel_range_mi=template.fuel_range_mi if template.fuel_range_mi > 0.0 else None,
+        plug_in_cadence=template.plug_in_cadence,
+        home_charger_kw=template.home_charger_kw,
+        regen_efficiency=template.regen_efficiency,
+    )
+    updates: dict[str, object] = {}
+    for name in ("etw_lbs", "road_load_a_lbf", "road_load_c_lbf_per_mph2", "usable_ev_kwh", "usable_fuel_gal"):
+        ref, val, drv = float(getattr(reference, name)), float(getattr(template, name)), float(getattr(sampled, name))
+        if ref > 0.0 and abs(val - ref) > 1e-4 * abs(ref):
+            updates[name] = round(val * drv / ref, 5)
+    b_delta = float(template.road_load_b_lbf_per_mph) - float(reference.road_load_b_lbf_per_mph)
+    if abs(b_delta) > 1e-6:
+        updates["road_load_b_lbf_per_mph"] = round(float(sampled.road_load_b_lbf_per_mph) + b_delta, 5)
+    for name in (
+        "regen_power_cap_kw",
+        "regen_rolling_60s_kwh_cap",
+        "regen_soc_cutoff",
+        "daily_charge_target_frac",
+        "long_trip_ev_buffer_min_mi",
+        "long_trip_ev_buffer_max_mi",
+        "long_trip_fuel_min_mi",
+        "long_trip_fuel_max_mi",
+    ):
+        if getattr(template, name) != getattr(reference, name):
+            updates[name] = getattr(template, name)
+    if not updates:
+        return sampled
+    if "etw_lbs" in updates:
+        updates["etw_lbs"] = float(np.clip(float(updates["etw_lbs"]), 1600.0, 12000.0))
+    return VehicleSpec(**{**sampled.model_dump(), **updates})
+
+
 def _home_charger_kw(persona: PersonaSpec, vehicle: VehicleSpec) -> float:
     """Home charging power for this driver in kW, 0.0 when there is nowhere to plug in at home.
 
@@ -258,8 +386,13 @@ def _decide_cadence_charging(
     last_cadence_plug_date: datetime,
     anchor_charger_kw: float,
     trip_num: int,
+    habit_skip_home: bool = False,
+    habit_skip_work: bool = False,
 ) -> tuple[bool, float, str]:
     """Cadence- and range-driven plug-in decision for BEV/PHEV vehicles.
+
+    `habit_skip_home` / `habit_skip_work` mark the days of a persona's habit shift on which the driver
+    stops plugging in there; only a BEV's low-range safety charge still happens.
 
     The cadence (`every_day`, `every_other_day`, `every_3_days`) is the driver's habit of plugging in at
     their regular charger: at home, or at work for a driver with no home charger. It counts days since
@@ -286,6 +419,8 @@ def _decide_cadence_charging(
     if loc_id == persona.home_id and home_kw > 0.0 and soak_dur_s >= 3600.0:
         if bev_low_safety and cadence != "never":
             return True, home_kw, "bev_low_range_safety"
+        if habit_skip_home:
+            return False, 0.0, "habit_shift_unplugged"
         if cadence == "never":
             return False, 0.0, "cadence_never"
         if cadence == "workplace":
@@ -299,6 +434,8 @@ def _decide_cadence_charging(
     if loc_id == persona.work_id and soak_dur_s >= 5400.0:
         if work_kw <= 0.0:
             return False, 0.0, "no_workplace_charger"
+        if habit_skip_work and not bev_low_safety:
+            return False, 0.0, "habit_shift_unplugged"
         if cadence == "workplace" and cur_ev_frac < 0.92:
             return True, work_kw, "cadence_workplace"
         if home_kw <= 0.0 and cadence in _CADENCE_DAYS:
@@ -331,6 +468,7 @@ def generate_schedule(
     weather_condition: WeatherCondition | str = "dry",
     temp_model: TemperatureModel | None = None,
     driving_style_override: DrivingStyle | str | None = None,
+    style_is_baseline: bool = False,
     grade_load_factor: float = 1.0,
     vehicle: VehicleSpec | None = None,
     snap_stations: bool = True,
@@ -340,7 +478,16 @@ def generate_schedule(
     seed: int = 83,
     cache_dir: str = "cache",
 ) -> GeneratedSchedule:
-    """Generate a deterministic multi-day chronological schedule of trips and charging/refueling soaks."""
+    """Generate a deterministic multi-day chronological schedule of trips and charging/refueling soaks.
+
+    The schedule covers whole calendar days: it starts at 00:00 on the day of `start_date` (any time of
+    day in it is dropped, because persona clocks are hours since midnight) and ends `days` later. No
+    trip starts after that end, though one under way may finish past it.
+
+    `driving_style_override` normally fixes the style for every day. With `style_is_baseline` it is the
+    driver's usual style instead, and a persona's habit shift still moves them to the more aggressive
+    shift style on its shift days (this is how fleets, which sample a style per driver, use it).
+    """
     if isinstance(persona, str):
         persona = get_persona(persona)
     needed_anchors = [persona.home_id, persona.work_id, *persona.errand_ids, *persona.road_trip_legs]
@@ -357,6 +504,13 @@ def generate_schedule(
     if start_date is None:
         # Start on a Monday at 00:00 so Day 0..4 are Mon-Fri and Day 5..6 are Sat-Sun
         start_date = datetime(2026, 4, 6, 0, 0, 0)
+    start_date = start_date.replace(hour=0, minute=0, second=0, microsecond=0)
+    schedule_end = start_date + timedelta(days=days)
+
+    def _day_of(t: datetime) -> int:
+        """Calendar day of the schedule an event starts on (0-based)."""
+        return max(0, (t.date() - start_date.date()).days)
+
     requested_weather = weather or season or getattr(temp_model, "name", "climatology")
     if temp_model is None:
         weather_mode = weather or season or "climatology"
@@ -418,16 +572,26 @@ def generate_schedule(
     next_refuel_mi = float(rng.uniform(vspec.long_trip_fuel_min_mi, vspec.long_trip_fuel_max_mi))
     next_bev_dc_buffer_mi = float(rng.uniform(vspec.long_trip_ev_buffer_min_mi, vspec.long_trip_ev_buffer_max_mi))
 
+    prog = get_active_progress()
     for day_idx in range(days):
         day_start = start_date + timedelta(days=day_idx)
         legs, day_ctx = _planned_day_legs(day_idx, day_start, persona, rng)
         style_obj = resolved_override or get_driving_style(str(day_ctx["driving_style"]))
+        if resolved_override is not None and style_is_baseline and day_ctx["in_shift"] and persona.shift_driving_style:
+            shifted_style = get_driving_style(persona.shift_driving_style)
+            if shifted_style.aggressiveness_z > resolved_override.aggressiveness_z:
+                style_obj = shifted_style
         home_plug_prob = float(day_ctx["home_plug_prob"])
         work_plug_prob = float(day_ctx["work_plug_prob"])
+        # Habit shift: places where this persona plugs in normally but not on these days
+        habit_skip_home = bool(day_ctx["in_shift"]) and home_plug_prob < 0.05 <= persona.home_plug_prob
+        habit_skip_work = bool(day_ctx["in_shift"]) and work_plug_prob < 0.05 <= persona.work_plug_prob
 
-        for planned_depart, orig_id, dest_id, purpose in legs:
+        for leg_i, (planned_depart, orig_id, dest_id, purpose) in enumerate(legs):
             # Ensure chronological monotonicity if a previous trip ran long
             depart_time = max(planned_depart, cur_time + timedelta(minutes=10))
+            if depart_time >= schedule_end:
+                break  # the schedule is over before this trip would start
             if orig_id != cur_loc_id:
                 orig_id = cur_loc_id
 
@@ -446,6 +610,8 @@ def generate_schedule(
                         last_cadence_plug_date=last_cadence_plug_date,
                         anchor_charger_kw=loc.charger_kw,
                         trip_num=trip_num,
+                        habit_skip_home=habit_skip_home,
+                        habit_skip_work=habit_skip_work,
                     )
                 else:
                     plugged, charger_kw = _decide_charging(
@@ -473,12 +639,13 @@ def generate_schedule(
                 if plugged and cur_loc_id == cadence_loc_id:
                     last_cadence_plug_date = cur_time
 
-                amb_start_c = temp_model.temperature_at(cur_time, elevation_m=last_elev_m, lat=loc.lat, lon=loc.lon)
-                amb_end_c = temp_model.temperature_at(depart_time, elevation_m=last_elev_m, lat=loc.lat, lon=loc.lon)
+                amb_start_c, amb_end_c, amb_soak_c, amb_profile = _soak_ambient(
+                    temp_model, cur_time, soak_dur_s, last_elev_m, loc.lat, loc.lon, vspec.vehicle_type
+                )
                 pack_t_before = cur_pack_temp_c if cur_pack_temp_c is not None else amb_start_c
                 cur_pack_temp_c = soak_battery_pack_temp_c(
                     pack_t_before,
-                    0.5 * (amb_start_c + amb_end_c),
+                    amb_soak_c,
                     soak_min=soak_dur_s / 60.0,
                     vehicle_type=vspec.vehicle_type,
                     plugged_in=plugged,
@@ -489,7 +656,7 @@ def generate_schedule(
                 events.append(
                     SoakEventRecord(
                         event_index=event_idx,
-                        day_index=day_idx,
+                        day_index=_day_of(cur_time),
                         start_time=cur_time,
                         end_time=depart_time,
                         duration_s=round(soak_dur_s, 1),
@@ -508,38 +675,49 @@ def generate_schedule(
                             "pack_temp_start_c": round(float(pack_t_before), 1),
                             "pack_temp_end_c": round(float(cur_pack_temp_c), 1),
                             **chg_stats,
+                            **amb_profile,
                         },
                     )
                 )
                 event_idx += 1
 
-            # Route & synthesize drive cycle
+            # Route & synthesize drive cycle. Each trip gets its own slice of the progress bar: left on the
+            # shared reporter, the first trip alone would run it to 100%.
             orig_pt = region.anchors[orig_id]
             dest_pt = region.anchors[dest_id]
-            route = route_provider.route(orig_pt, dest_pt, region, rng=rng)
-
+            trip_day = _day_of(depart_time)
             trip_num += 1
-            trip_id = f"d{day_idx + 1:02d}_t{trip_num:03d}"
+            trip_id = f"d{trip_day + 1:02d}_t{trip_num:03d}"
             prior_soak_min = max(0.0, (depart_time - cur_time).total_seconds() / 60.0) if trip_num > 1 else 480.0
-            cycle = synthesize_drive_cycle(
-                route=route,
-                trip_id=trip_id,
-                start_time=depart_time,
-                style=style_obj,
-                traffic=None,
-                temp_model=temp_model,
-                dt_out_s=dt_s,
-                rng=rng,
-                bottlenecks=region.bottlenecks,
-                grade_load_factor=grade_load_factor,
-                weather_condition=weather_condition,
-                vehicle=vspec,
-                init_ev_frac=cur_ev_frac,
-                init_fuel_frac=cur_fuel_frac,
-                prior_soak_min=prior_soak_min,
-                init_pack_temp_c=cur_pack_temp_c,
-                prior_plugged_in=last_soak_plugged_in,
+            trip_rep = (
+                prog.subrange(
+                    100.0 * (day_idx + leg_i / len(legs)) / days,
+                    100.0 * (day_idx + (leg_i + 1) / len(legs)) / days,
+                )
+                if prog is not None
+                else None
             )
+            with activate_progress(trip_rep):
+                route = route_provider.route(orig_pt, dest_pt, region, rng=rng)
+                cycle = synthesize_drive_cycle(
+                    route=route,
+                    trip_id=trip_id,
+                    start_time=depart_time,
+                    style=style_obj,
+                    traffic=None,
+                    temp_model=temp_model,
+                    dt_out_s=dt_s,
+                    rng=rng,
+                    bottlenecks=region.bottlenecks,
+                    grade_load_factor=grade_load_factor,
+                    weather_condition=weather_condition,
+                    vehicle=vspec,
+                    init_ev_frac=cur_ev_frac,
+                    init_fuel_frac=cur_fuel_frac,
+                    prior_soak_min=prior_soak_min,
+                    init_pack_temp_c=cur_pack_temp_c,
+                    prior_plugged_in=last_soak_plugged_in,
+                )
             violations = cycle.validate()
             if violations:
                 raise RuntimeError(f"Generated cycle {trip_id} failed validation: {violations}")
@@ -561,7 +739,7 @@ def generate_schedule(
             events.append(
                 TripEventRecord(
                     event_index=event_idx,
-                    day_index=day_idx,
+                    day_index=trip_day,
                     trip_id=trip_id,
                     start_time=depart_time,
                     end_time=end_time,
@@ -663,7 +841,7 @@ def generate_schedule(
                 events.append(
                     SoakEventRecord(
                         event_index=event_idx,
-                        day_index=day_idx,
+                        day_index=_day_of(cur_time),
                         start_time=cur_time,
                         end_time=refuel_end,
                         duration_s=round(refuel_dur_s, 1),
@@ -746,7 +924,7 @@ def generate_schedule(
                 events.append(
                     SoakEventRecord(
                         event_index=event_idx,
-                        day_index=day_idx,
+                        day_index=_day_of(cur_time),
                         start_time=cur_time,
                         end_time=dc_end,
                         duration_s=round(dc_dur_s, 1),
@@ -763,8 +941,10 @@ def generate_schedule(
                 cur_time = dc_end
                 next_bev_dc_buffer_mi = float(rng.uniform(vspec.long_trip_ev_buffer_min_mi, vspec.long_trip_ev_buffer_max_mi))
 
+    if prog is not None:
+        prog.report(100.0)
+
     # Final overnight soak through the end of the last day
-    schedule_end = start_date + timedelta(days=days)
     if schedule_end > cur_time + timedelta(minutes=1):
         soak_dur_s = (schedule_end - cur_time).total_seconds()
         loc = region.anchors[cur_loc_id]
@@ -801,12 +981,13 @@ def generate_schedule(
             charger_kw=charger_kw,
             target_soc=1.0 if charger_kw <= 22.0 else 0.85,
         )
-        amb_fin_s = temp_model.temperature_at(cur_time, elevation_m=last_elev_m, lat=loc.lat, lon=loc.lon)
-        amb_fin_e = temp_model.temperature_at(schedule_end, elevation_m=last_elev_m, lat=loc.lat, lon=loc.lon)
+        amb_fin_s, amb_fin_e, amb_fin_soak, amb_fin_profile = _soak_ambient(
+            temp_model, cur_time, soak_dur_s, last_elev_m, loc.lat, loc.lon, vspec.vehicle_type
+        )
         pack_t_before_fin = cur_pack_temp_c if cur_pack_temp_c is not None else amb_fin_s
         cur_pack_temp_c = soak_battery_pack_temp_c(
             pack_t_before_fin,
-            0.5 * (amb_fin_s + amb_fin_e),
+            amb_fin_soak,
             soak_min=soak_dur_s / 60.0,
             vehicle_type=vspec.vehicle_type,
             plugged_in=plugged,
@@ -815,7 +996,7 @@ def generate_schedule(
         events.append(
             SoakEventRecord(
                 event_index=event_idx,
-                day_index=days - 1,
+                day_index=_day_of(cur_time),
                 start_time=cur_time,
                 end_time=schedule_end,
                 duration_s=round(soak_dur_s, 1),
@@ -834,6 +1015,7 @@ def generate_schedule(
                     "pack_temp_start_c": round(float(pack_t_before_fin), 1),
                     "pack_temp_end_c": round(float(cur_pack_temp_c), 1),
                     **chg_stats,
+                    **amb_fin_profile,
                 },
             )
         )
@@ -1572,8 +1754,13 @@ def generate_road_trip(
 
     prog = get_active_progress()
     n_macros = max(1, len(macro_legs))
+    snapped_start: GeoPoint | None = None  # where the previous leg really ended, when its stop was snapped
 
     for m_idx, (m_start, m_vias, m_end_stop) in enumerate(macro_legs):
+        if snapped_start is not None:
+            # Leave from the station the vehicle is parked at, not from the waypoint it was snapped from
+            m_start = snapped_start
+            snapped_start = None
         macro_lo = 5.0 + 90.0 * (m_idx / n_macros)
         macro_hi = 5.0 + 90.0 * ((m_idx + 1) / n_macros)
         if prog is not None:
@@ -1593,6 +1780,7 @@ def generate_road_trip(
             if st_s is not None:
                 station_by_wp_id[gp_s.id] = st_s
                 resolved_end_stop = m_end_stop.model_copy(update={"point": gp_s})
+                snapped_start = gp_s
 
         # Expand this macro-leg with automatic corridor/range/hotel stops if needed
         macro_chain = [m_start, *m_vias, resolved_end_stop.point]
@@ -1793,9 +1981,13 @@ def generate_road_trip(
             snapped = station_by_wp_id.get(dest_pt.id)
             eff_mode = stop_spec.mode
 
-            # Auto-upgrade manual/auto stop to overnight hotel if daily driving cap was exceeded
+            # A stop reached after the daily driving cap becomes the overnight stop, unless the user spelled
+            # it out: a manual stop given a mode or a dwell is kept as asked (a 10-minute 'park' stays a
+            # 10-minute park) and the cap carries on to the next stop that can be the overnight one.
+            user_defined_stop = stop_origin == "manual" and (stop_spec.mode != "auto" or stop_spec.dwell_min is not None)
             if (
                 eff_mode != "hotel"
+                and not user_defined_stop
                 and max_daily_drive_s is not None
                 and daily_drive_s >= max_daily_drive_s
             ):
@@ -1828,13 +2020,15 @@ def generate_road_trip(
                 if stop_spec.dwell_min is not None and stop_spec.dwell_min > 0.0:
                     dwell_s = float(stop_spec.dwell_min) * 60.0
                 else:
-                    # Sleep overnight until next morning ~07:30-08:30 (minimum 8.5 hr, max 13 hr)
+                    # Sleep until the next morning, ~07:30-08:30, and at least 8.5 hr. The stay is not capped:
+                    # cutting it at 13 hr sent a driver who checked in at midday back out at midnight, and
+                    # every later check-out drifted further into the night.
                     next_morning = (cur_time + timedelta(days=1)).replace(
                         hour=7, minute=int(rng.integers(30, 59)), second=0, microsecond=0
                     )
                     if cur_time.hour < 4:
                         next_morning = cur_time.replace(hour=8, minute=0, second=0, microsecond=0)
-                    dwell_s = float(np.clip((next_morning - cur_time).total_seconds(), 8.5 * 3600.0, 13.0 * 3600.0))
+                    dwell_s = max(8.5 * 3600.0, (next_morning - cur_time).total_seconds())
                 stop_type: Literal["park", "charge", "refuel", "charge_and_refuel", "hotel"] = "hotel"
                 target_soc = 1.0
                 daily_drive_s = 0.0
@@ -1860,6 +2054,8 @@ def generate_road_trip(
                 if stop_spec.dwell_min is not None:
                     dwell_s = max(60.0, float(stop_spec.dwell_min) * 60.0)
                 elif stop_dwell_min <= 0.0 and stop_origin == "manual":
+                    # Driven straight through: the next leg follows this one with no soak between them
+                    prior_soak_min_rt = 0.0
                     continue
                 elif (explicit_vehicle or eff_mode == "refuel") and refueled_here and not plugged:
                     dwell_s = float(rng.uniform(360.0, 600.0))
@@ -1928,12 +2124,14 @@ def generate_road_trip(
                         "station_detour_km": snapped.detour_km,
                     }
                 )
-            amb_s_rt = temp_model.temperature_at(cur_time, elevation_m=last_elev_m, lat=dest_pt.lat, lon=dest_pt.lon)
-            amb_e_rt = temp_model.temperature_at(soak_end, elevation_m=last_elev_m, lat=dest_pt.lat, lon=dest_pt.lon)
+            amb_s_rt, amb_e_rt, amb_soak_rt, amb_profile_rt = _soak_ambient(
+                temp_model, cur_time, dwell_s, last_elev_m, dest_pt.lat, dest_pt.lon, vspec.vehicle_type
+            )
+            stop_gt.update(amb_profile_rt)
             pack_t_before_rt = cur_pack_temp_c_rt if cur_pack_temp_c_rt is not None else amb_s_rt
             cur_pack_temp_c_rt = soak_battery_pack_temp_c(
                 pack_t_before_rt,
-                0.5 * (amb_s_rt + amb_e_rt),
+                amb_soak_rt,
                 soak_min=dwell_s / 60.0,
                 vehicle_type=vspec.vehicle_type,
                 plugged_in=plugged,
@@ -2059,11 +2257,25 @@ def _fleet_worker_init(
 
 def _fleet_worker_exec(
     task: tuple[int, str, PersonaSpec, DrivingStyle, VehicleSpec | None, float, int],
-) -> tuple[int, str, GeneratedSchedule]:
-    """Execute one driver's full multi-day schedule inside a worker process."""
+) -> tuple[int, str, GeneratedSchedule | None, BaseException | None, str]:
+    """Execute one driver's full multi-day schedule inside a worker process.
+
+    Returns `(index, driver_id, schedule, None, "")`, or `(index, driver_id, None, error, traceback)` when
+    the simulation itself raised, so the parent can tell that from the pool being unable to run.
+    """
+    idx, driver_id, persona_obj, style_obj, driver_vehicle, driver_load, driver_seed = task
+    try:
+        return idx, driver_id, _fleet_worker_schedule(task), None, ""
+    except Exception as exc:
+        return idx, driver_id, None, exc, traceback.format_exc()
+
+
+def _fleet_worker_schedule(
+    task: tuple[int, str, PersonaSpec, DrivingStyle, VehicleSpec | None, float, int],
+) -> GeneratedSchedule:
     idx, driver_id, persona_obj, style_obj, driver_vehicle, driver_load, driver_seed = task
     ctx = _FLEET_WORKER_CTX
-    sched = generate_schedule(
+    return generate_schedule(
         region=ctx["region"],
         route_provider=ctx["route_provider"],
         persona=persona_obj,
@@ -2073,6 +2285,7 @@ def _fleet_worker_exec(
         weather_condition=ctx["weather_condition"],
         temp_model=ctx["temp_model"],
         driving_style_override=style_obj,
+        style_is_baseline=True,
         grade_load_factor=driver_load,
         vehicle=driver_vehicle,
         dt_s=ctx["dt_s"],
@@ -2080,7 +2293,6 @@ def _fleet_worker_exec(
         seed=driver_seed,
         cache_dir=ctx["cache_dir"],
     )
-    return idx, driver_id, sched
 
 
 def _collect_fleet_route_pairs(
@@ -2164,7 +2376,10 @@ def generate_fleet(
         raise ValueError(f"No built-in personas compatible with region {region.name!r}")
 
     rng = np.random.default_rng(seed)
-    fleet_start = start_date or datetime(2026, 4, 6, 0, 0, 0)
+    # Towing has its own random stream, so changing `towing_share` changes who tows and nothing else:
+    # the same seed gives the same drivers, styles, personas and vehicles with or without towing.
+    tow_rng = np.random.default_rng([abs(int(seed)), 0x70A1])
+    fleet_start = (start_date or datetime(2026, 4, 6)).replace(hour=0, minute=0, second=0, microsecond=0)
     center_lat = 0.5 * (region.south + region.north)
     center_lon = 0.5 * (region.west + region.east)
     fleet_temp_model = get_temperature_model(
@@ -2191,7 +2406,9 @@ def generate_fleet(
         style_obj = sample_driver_style(rng)
         tier_counts[style_obj.tier] += 1
         driver_seed = int(rng.integers(0, 2**31 - 1))
-        driver_load = round(float(rng.uniform(1.35, 2.0)), 2) if (towing_share > 0.0 and rng.random() < towing_share) else 1.0
+        tow_draw = float(tow_rng.random())
+        tow_load = round(float(tow_rng.uniform(1.35, 2.0)), 2)
+        driver_load = tow_load if tow_draw < towing_share else 1.0
 
         if driver_anchors and idx - 1 < len(driver_anchors):
             da = driver_anchors[idx - 1]
@@ -2240,8 +2457,11 @@ def generate_fleet(
                 drv_cadence = vehicle.plug_in_cadence
             drv_home_kw = vehicle.home_charger_kw
             if plug_in_mix and vehicle.vehicle_type in ("bev", "phev") and drv_cadence != "never":
-                drv_home_kw = 1.4 if rng.random() < 0.15 else 7.2
-            driver_vehicle = build_vehicle_spec(
+                mixed_home_kw = 1.4 if rng.random() < 0.15 else 7.2
+                # The Level 1 / Level 2 mix stands in for an unspecified charger; one the user set is kept
+                if abs(float(vehicle.home_charger_kw) - 7.2) < 1e-9:
+                    drv_home_kw = mixed_home_kw
+            sampled_vehicle = build_vehicle_spec(
                 segment=vehicle.segment,
                 vehicle_type=vehicle.vehicle_type,
                 ev_range_mi=vehicle.ev_range_mi if vehicle.ev_range_mi > 0.0 else None,
@@ -2257,6 +2477,7 @@ def generate_fleet(
                 aux_cold_scale=vehicle.aux_cold_scale,
                 aux_hot_scale=vehicle.aux_hot_scale,
             )
+            driver_vehicle = _driver_vehicle_from_template(vehicle, sampled_vehicle)
             cadence_counts[drv_cadence] = cadence_counts.get(drv_cadence, 0) + 1
         else:
             drv_cadence = "persona"
@@ -2350,7 +2571,7 @@ def generate_fleet(
         # and avoids fork-after-threads deadlocks on Linux/Unix (e.g. inside ThreadingHTTPServer).
         mp_ctx = multiprocessing.get_context("spawn")
         proc_pool: ProcessPoolExecutor | None = None
-        cancelled = False
+        cancelled = False  # cancelled, or a driver failed: either way the remaining work is abandoned
         try:
             proc_pool = ProcessPoolExecutor(
                 max_workers=eff_workers,
@@ -2376,7 +2597,9 @@ def generate_fleet(
                 finished, pending = wait(pending, timeout=0.25, return_when=FIRST_COMPLETED)
                 for fut in finished:
                     check_active_cancelled()
-                    d_idx, _did, sched = fut.result()
+                    d_idx, d_id, sched, drv_error, drv_tb = fut.result()
+                    if drv_error is not None or sched is None:
+                        raise _FleetDriverFailed(d_id, drv_error or RuntimeError("no schedule returned"), drv_tb)
                     schedules_by_idx[d_idx] = sched
                     done_n += 1
                     if prog_fleet is not None:
@@ -2387,15 +2610,27 @@ def generate_fleet(
                             force=(done_n == n_drivers or done_n % max(1, n_drivers // 20) == 0),
                         )
             ran_parallel = True
-        except BaseException as exc:
-            if isinstance(exc, (SimulationCancelled, KeyboardInterrupt)):
-                cancelled = True
-                raise
-            # Graceful fallback on Windows missing __main__ guard, restricted sandboxes, or unpickleable custom providers
+        except (SimulationCancelled, KeyboardInterrupt):
+            cancelled = True
+            raise
+        except _FleetDriverFailed as failed:
+            # A driver's own simulation failed. Running the whole fleet again on one core would only
+            # reach the same error later, so report it now.
+            cancelled = True
+            if hasattr(failed.error, "add_note"):
+                failed.error.add_note(f"Raised while simulating {failed.driver_id} in a worker process:\n{failed.worker_traceback}")
+            raise failed.error from None
+        except Exception:
+            # The pool itself could not run (Windows without a __main__ guard, a restricted sandbox, a
+            # provider that cannot be pickled): fall back to one process.
             schedules_by_idx.clear()
             eff_workers = 1
         finally:
             if proc_pool is not None:
+                if cancelled:
+                    # Without this each worker finishes the driver it is on, keeping cores busy for a job
+                    # that has already been reported as stopped.
+                    _stop_fleet_workers(proc_pool)
                 proc_pool.shutdown(wait=not cancelled, cancel_futures=cancelled)
 
     if not ran_parallel:
@@ -2418,6 +2653,7 @@ def generate_fleet(
                     weather_condition=weather_condition,
                     temp_model=fleet_temp_model,
                     driving_style_override=d["style_obj"],
+                    style_is_baseline=True,
                     grade_load_factor=d["driver_load"],
                     vehicle=d["driver_vehicle"],
                     dt_s=dt_s,

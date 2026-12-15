@@ -5,6 +5,7 @@ from __future__ import annotations
 import csv
 import io
 import json
+import math
 import zipfile
 from pathlib import Path
 from typing import Literal
@@ -188,84 +189,69 @@ def stitch_continuous_cycle(
     `soak_dt_s` (default 60 s) steps during parked/overnight charging/refueling windows,
     with crisp 1 s boundary edges so `plugged_in`, `charger_kw`, and `refueling` transitions
     are razor-sharp while keeping 7-day files compact (~2-6 MB).
+
+    Carries every signal the per-trip cycles do, including `ev_range_rem_mi`, `fuel_range_rem_mi`,
+    `crosswind_mps`, `lat` and `lon`; while parked the vehicle holds its position and the ranges move
+    only with charging and refuelling. Ambient temperature follows the soak's recorded profile.
     """
     t0_wall = generated.manifest.start_time
-    t_parts: list[np.ndarray] = []
-    v_parts: list[np.ndarray] = []
-    a_parts: list[np.ndarray] = []
-    g_parts: list[np.ndarray] = []
-    e_parts: list[np.ndarray] = []
-    amb_parts: list[np.ndarray] = []
-    plug_parts: list[np.ndarray] = []
-    chg_parts: list[np.ndarray] = []
-    ref_parts: list[np.ndarray] = []
-    wp_parts: list[np.ndarray] = []
-    aux_parts: list[np.ndarray] = []
-    batt_parts: list[np.ndarray] = []
-    hw_parts: list[np.ndarray] = []
-    rng_parts: list[np.ndarray] = []
-    en_parts: list[np.ndarray] = []
+    drive_dt = float(generated.manifest.dt_s)
+    # A trip ends at the instant the next soak starts (and the reverse): samples closer than this are one
+    # instant, and keeping both would give two rows with the same printed timestamp.
+    min_gap_s = min(0.002, 0.25 * drive_dt) if drive_dt > 0.0 else 0.002
+    names = (
+        "t", "v", "a", "g", "elev", "amb", "plug", "chg", "ref", "wp", "aux", "batt",
+        "hw", "cw", "rng", "ev_rng", "fuel_rng", "en", "lat", "lon",
+    )  # fmt: skip
+    parts: dict[str, list[np.ndarray]] = {k: [] for k in names}
 
-    last_t = -1.0
+    trip_cycles = [
+        generated.cycles[ev.trip_id]
+        for ev in generated.manifest.events
+        if isinstance(ev, TripEventRecord) and ev.trip_id in generated.cycles
+    ]
+    has_split = any(c.ev_range_rem_mi is not None or c.fuel_range_rem_mi is not None for c in trip_cycles)
+    has_pos = any(c.lat is not None and c.lon is not None for c in trip_cycles)
+    has_cw = any(c.crosswind_mps is not None for c in trip_cycles)
+    veh = generated.manifest.ground_truth.get("vehicle") or {}
+    veh_kwh = float(veh.get("usable_ev_kwh") or 0.0)
+    ev_mi_per_kwh = (float(veh.get("ev_range_mi") or 0.0) / veh_kwh) if veh_kwh > 0.0 else 0.0
+
+    last_t = -math.inf
     last_elev = 200.0
     last_range = 0.0
+    last_ev_rng = 0.0
+    last_fuel_rng = 0.0
     last_energy_pct = 100.0
     last_batt_temp = 20.0
+    last_lat = 0.0
+    last_lon = 0.0
 
-    # Prime initial elevation / range from the first trip if a soak precedes it
-    for ev in generated.manifest.events:
-        if isinstance(ev, TripEventRecord) and ev.trip_id in generated.cycles:
-            c0 = generated.cycles[ev.trip_id]
-            if c0.elevation_m is not None and len(c0.elevation_m):
-                last_elev = float(c0.elevation_m[0])
-            if c0.est_range_mi is not None and len(c0.est_range_mi):
-                last_range = float(c0.est_range_mi[0])
-            if c0.energy_pct is not None and len(c0.energy_pct):
-                last_energy_pct = float(c0.energy_pct[0])
-            if c0.battery_temp_c is not None and len(c0.battery_temp_c):
-                last_batt_temp = float(c0.battery_temp_c[0])
-            elif len(c0.ambient_temp_c):
-                last_batt_temp = float(c0.ambient_temp_c[0])
-            break
+    def _first(arr: np.ndarray | None, default: float) -> float:
+        return float(arr[0]) if arr is not None and len(arr) else default
 
-    def _append_block(
-        t_b: np.ndarray,
-        v_b: np.ndarray,
-        a_b: np.ndarray,
-        g_b: np.ndarray,
-        e_b: np.ndarray,
-        amb_b: np.ndarray,
-        plug_b: np.ndarray,
-        chg_b: np.ndarray,
-        ref_b: np.ndarray,
-        wp_b: np.ndarray,
-        aux_b: np.ndarray,
-        batt_b: np.ndarray,
-        hw_b: np.ndarray,
-        rng_b: np.ndarray,
-        en_b: np.ndarray,
-    ) -> None:
+    # Prime the parked state from the first trip, for a soak that precedes it
+    if trip_cycles:
+        c0 = trip_cycles[0]
+        last_elev = _first(c0.elevation_m, last_elev)
+        last_range = _first(c0.est_range_mi, last_range)
+        last_ev_rng = _first(c0.ev_range_rem_mi, last_ev_rng)
+        last_fuel_rng = _first(c0.fuel_range_rem_mi, last_fuel_rng)
+        last_energy_pct = _first(c0.energy_pct, last_energy_pct)
+        last_batt_temp = _first(c0.battery_temp_c, _first(c0.ambient_temp_c, last_batt_temp))
+        last_lat = _first(c0.lat, last_lat)
+        last_lon = _first(c0.lon, last_lon)
+
+    def _append_block(block: dict[str, np.ndarray]) -> None:
         nonlocal last_t
+        t_b = block["t"]
         if len(t_b) == 0:
             return
-        mask = t_b > last_t + 1e-6
+        mask = t_b > last_t + min_gap_s
         if not np.any(mask):
             return
-        t_parts.append(t_b[mask])
-        v_parts.append(v_b[mask])
-        a_parts.append(a_b[mask])
-        g_parts.append(g_b[mask])
-        e_parts.append(e_b[mask])
-        amb_parts.append(amb_b[mask])
-        plug_parts.append(plug_b[mask])
-        chg_parts.append(chg_b[mask])
-        ref_parts.append(ref_b[mask])
-        wp_parts.append(wp_b[mask])
-        aux_parts.append(aux_b[mask])
-        batt_parts.append(batt_b[mask])
-        hw_parts.append(hw_b[mask])
-        rng_parts.append(rng_b[mask])
-        en_parts.append(en_b[mask])
+        for key in names:
+            parts[key].append(np.asarray(block[key], dtype=float)[mask])
         last_t = float(t_b[mask][-1])
 
     for ev in generated.manifest.events:
@@ -273,25 +259,46 @@ def stitch_continuous_cycle(
         if isinstance(ev, TripEventRecord):
             cyc = generated.cycles[ev.trip_id]
             n = len(cyc.time_s)
-            t_b = ev_offset_s + cyc.time_s
-            e_b = cyc.elevation_m if cyc.elevation_m is not None else np.full(n, last_elev, dtype=float)
-            plug_b = cyc.plugged_in if cyc.plugged_in is not None else np.zeros(n, dtype=float)
-            chg_b = cyc.charger_kw if cyc.charger_kw is not None else np.zeros(n, dtype=float)
-            ref_b = cyc.refueling if cyc.refueling is not None else np.zeros(n, dtype=float)
-            wp_b = cyc.wheel_power_kw if cyc.wheel_power_kw is not None else np.zeros(n, dtype=float)
-            aux_b = cyc.aux_power_kw if cyc.aux_power_kw is not None else np.zeros(n, dtype=float)
-            batt_b = cyc.battery_temp_c if cyc.battery_temp_c is not None else cyc.ambient_temp_c
-            hw_b = cyc.headwind_mps if cyc.headwind_mps is not None else np.zeros(n, dtype=float)
-            rng_b = cyc.est_range_mi if cyc.est_range_mi is not None else np.full(n, last_range, dtype=float)
-            en_b = cyc.energy_pct if cyc.energy_pct is not None else np.full(n, last_energy_pct, dtype=float)
-            _append_block(t_b, cyc.vel_mps, cyc.accel_mps2, cyc.grade_pct, e_b, cyc.ambient_temp_c, plug_b, chg_b, ref_b, wp_b, aux_b, batt_b, hw_b, rng_b, en_b)
+
+            def _or(arr: np.ndarray | None, fill: float) -> np.ndarray:
+                return arr if arr is not None else np.full(n, fill, dtype=float)
+
+            block = {
+                "t": ev_offset_s + cyc.time_s,
+                "v": cyc.vel_mps,
+                "a": cyc.accel_mps2,
+                "g": cyc.grade_pct,
+                "elev": _or(cyc.elevation_m, last_elev),
+                "amb": cyc.ambient_temp_c,
+                "plug": _or(cyc.plugged_in, 0.0),
+                "chg": _or(cyc.charger_kw, 0.0),
+                "ref": _or(cyc.refueling, 0.0),
+                "wp": _or(cyc.wheel_power_kw, 0.0),
+                "aux": _or(cyc.aux_power_kw, 0.0),
+                "batt": cyc.battery_temp_c if cyc.battery_temp_c is not None else cyc.ambient_temp_c,
+                "hw": _or(cyc.headwind_mps, 0.0),
+                "cw": _or(cyc.crosswind_mps, 0.0),
+                "rng": _or(cyc.est_range_mi, last_range),
+                "ev_rng": _or(cyc.ev_range_rem_mi, last_ev_rng),
+                "fuel_rng": _or(cyc.fuel_range_rem_mi, last_fuel_rng),
+                "en": _or(cyc.energy_pct, last_energy_pct),
+                "lat": _or(cyc.lat, last_lat),
+                "lon": _or(cyc.lon, last_lon),
+            }
+            _append_block(block)
             if n > 0:
-                last_elev = float(e_b[-1])
-                last_range = float(rng_b[-1])
-                last_energy_pct = float(en_b[-1])
-                last_batt_temp = float(batt_b[-1])
+                last_elev = float(block["elev"][-1])
+                last_range = float(block["rng"][-1])
+                last_ev_rng = float(block["ev_rng"][-1])
+                last_fuel_rng = float(block["fuel_rng"][-1])
+                last_energy_pct = float(block["en"][-1])
+                last_batt_temp = float(block["batt"][-1])
+                last_lat = float(block["lat"][-1])
+                last_lon = float(block["lon"][-1])
         elif isinstance(ev, SoakEventRecord):
-            dur = max(1.0, float(ev.duration_s))
+            # Exact wall-clock length: `duration_s` is rounded to 0.1 s, which left the soak's last sample
+            # up to 50 ms before or after the first sample of the trip that follows it.
+            dur = max(1.0, (ev.end_time - ev.start_time).total_seconds())
             step = max(1.0, float(soak_dt_s))
             # Build strictly increasing timestamps with crisp 1 s boundary edges for clean step transitions
             pts: list[float] = [0.0]
@@ -307,16 +314,18 @@ def stitch_continuous_cycle(
             if dur > pts[-1] + 1e-6:
                 pts.append(dur)
             rel_t = np.asarray(pts, dtype=float)
-            t_b = ev_offset_s + rel_t
             n = len(rel_t)
             frac = rel_t / max(dur, 1.0)
 
             gt = ev.ground_truth
             soak_elev = float(gt.get("elevation_m", last_elev))
-            e_b = np.full(n, soak_elev, dtype=float)
-            amb_b = ev.ambient_temp_start_c + frac * (ev.ambient_temp_end_c - ev.ambient_temp_start_c)
-            plug_b = np.full(n, 1.0 if ev.plugged_in else 0.0, dtype=float)
-            ref_b = np.full(n, 1.0 if ev.refueled else 0.0, dtype=float)
+            profile = gt.get("ambient_profile_c")
+            profile_step = float(gt.get("ambient_profile_step_s") or 0.0)
+            if profile and len(profile) >= 2 and profile_step > 0.0:
+                # Recorded through the soak, so a weekend parked shows its nights and afternoons
+                amb_b = np.interp(rel_t, np.arange(len(profile), dtype=float) * profile_step, np.asarray(profile, dtype=float))
+            else:
+                amb_b = ev.ambient_temp_start_c + frac * (ev.ambient_temp_end_c - ev.ambient_temp_start_c)
 
             # Ramp charger power cleanly: drops to 0 kW once target SOC is reached during long overnight soak
             charge_active_s = float(gt.get("charge_active_s", dur if ev.plugged_in else 0.0))
@@ -333,40 +342,76 @@ def stitch_continuous_cycle(
             end_rng = float(gt.get("range_mi_end", start_rng))
             ramp = chg_frac if ev.plugged_in else frac
             en_b = start_en + ramp * (end_en - start_en)
-            rng_b = start_rng + ramp * (end_rng - start_rng)
+
+            # Charging adds electric range (while the charger is active); refuelling adds fuel range
+            delta_rng = end_rng - start_rng
+            if ev.plugged_in and ev.refueled:
+                ev_delta = float(np.clip(float(gt.get("energy_added_kwh", 0.0)) * ev_mi_per_kwh, 0.0, max(0.0, delta_rng)))
+                fuel_delta = delta_rng - ev_delta
+            elif ev.refueled:
+                ev_delta, fuel_delta = 0.0, delta_rng
+            else:
+                ev_delta, fuel_delta = delta_rng, 0.0
+            ev_rng_b = last_ev_rng + chg_frac * ev_delta
+            fuel_rng_b = last_fuel_rng + frac * fuel_delta
+            rng_b = start_rng + chg_frac * ev_delta + frac * fuel_delta
 
             start_bt = float(gt.get("pack_temp_start_c", last_batt_temp))
             end_bt = float(gt.get("pack_temp_end_c", ev.ambient_temp_end_c))
-            batt_b = start_bt + frac * (end_bt - start_bt)
 
             z = np.zeros(n, dtype=float)
-            _append_block(t_b, z, z, z, e_b, amb_b, plug_b, chg_b, ref_b, z, z, batt_b, z, rng_b, en_b)
+            _append_block(
+                {
+                    "t": ev_offset_s + rel_t,
+                    "v": z, "a": z, "g": z, "wp": z, "aux": z, "hw": z, "cw": z,
+                    "elev": np.full(n, soak_elev, dtype=float),
+                    "amb": amb_b,
+                    "plug": np.full(n, 1.0 if ev.plugged_in else 0.0, dtype=float),
+                    "chg": chg_b,
+                    "ref": np.full(n, 1.0 if ev.refueled else 0.0, dtype=float),
+                    "batt": start_bt + frac * (end_bt - start_bt),
+                    "rng": rng_b,
+                    "ev_rng": ev_rng_b,
+                    "fuel_rng": fuel_rng_b,
+                    "en": en_b,
+                    "lat": np.full(n, float(gt.get("lat", last_lat)), dtype=float),
+                    "lon": np.full(n, float(gt.get("lon", last_lon)), dtype=float),
+                }  # fmt: skip
+            )
             last_elev = soak_elev
             last_energy_pct = end_en
             last_range = end_rng
+            last_ev_rng = float(ev_rng_b[-1])
+            last_fuel_rng = float(fuel_rng_b[-1])
             last_batt_temp = end_bt
 
-    if not t_parts:
+    if not parts["t"]:
         raise ValueError("Cannot stitch an empty schedule with zero events")
 
+    cat = {k: np.concatenate(v) for k, v in parts.items()}
     return DriveCycle(
         trip_id="full_cycle",
-        time_s=np.concatenate(t_parts),
-        vel_mps=np.concatenate(v_parts),
-        accel_mps2=np.concatenate(a_parts),
-        grade_pct=np.concatenate(g_parts),
-        ambient_temp_c=np.concatenate(amb_parts),
+        time_s=cat["t"],
+        vel_mps=cat["v"],
+        accel_mps2=cat["a"],
+        grade_pct=cat["g"],
+        ambient_temp_c=cat["amb"],
         dt_s=generated.manifest.dt_s,
-        elevation_m=np.concatenate(e_parts),
-        plugged_in=np.concatenate(plug_parts),
-        charger_kw=np.concatenate(chg_parts),
-        refueling=np.concatenate(ref_parts),
-        wheel_power_kw=np.concatenate(wp_parts),
-        aux_power_kw=np.concatenate(aux_parts),
-        battery_temp_c=np.concatenate(batt_parts),
-        headwind_mps=np.concatenate(hw_parts),
-        est_range_mi=np.concatenate(rng_parts),
-        energy_pct=np.concatenate(en_parts),
+        lat=cat["lat"] if has_pos else None,
+        lon=cat["lon"] if has_pos else None,
+        elevation_m=cat["elev"],
+        plugged_in=cat["plug"],
+        charger_kw=cat["chg"],
+        refueling=cat["ref"],
+        wheel_power_kw=cat["wp"],
+        aux_power_kw=cat["aux"],
+        battery_temp_c=cat["batt"],
+        headwind_mps=cat["hw"],
+        crosswind_mps=cat["cw"] if has_cw else None,
+        est_range_mi=cat["rng"],
+        ev_range_rem_mi=cat["ev_rng"] if has_split else None,
+        fuel_range_rem_mi=cat["fuel_rng"] if has_split else None,
+        energy_pct=cat["en"],
         metadata={
             "variable_step": True,
             "drive_dt_s": generated.manifest.dt_s,
@@ -474,18 +519,21 @@ def export_cycle_csv_bytes(
     ref = cycle.refueling if cycle.refueling is not None else np.zeros(n, dtype=np.float64)
     rng = cycle.est_range_mi if cycle.est_range_mi is not None else np.zeros(n, dtype=np.float64)
     en = cycle.energy_pct if cycle.energy_pct is not None else np.zeros(n, dtype=np.float64)
+    ev_rng = cycle.ev_range_rem_mi if cycle.ev_range_rem_mi is not None else np.zeros(n, dtype=np.float64)
+    fuel_rng = cycle.fuel_range_rem_mi if cycle.fuel_range_rem_mi is not None else np.zeros(n, dtype=np.float64)
 
     sio = io.StringIO()
     sio.write(
         f"time_s,vel_mps,accel_mps2,{grade_col},elevation_m,ambient_temp_c,battery_temp_c,"
         "headwind_mps,wheel_power_kw,aux_power_kw,plugged_in,charger_kw,"
-        "refueling,est_range_mi,energy_pct\n"
+        "refueling,est_range_mi,energy_pct,ev_range_rem_mi,fuel_range_rem_mi\n"
     )
+    # Milliseconds on time_s: a trip that starts off a whole second keeps evenly spaced timestamps
     rows = [
-        f"{cycle.time_s[i]:.2f},{cycle.vel_mps[i]:.4f},{cycle.accel_mps2[i]:.4f},"
+        f"{cycle.time_s[i]:.3f},{cycle.vel_mps[i]:.4f},{cycle.accel_mps2[i]:.4f},"
         f"{grade_fmt.format(grade_vals[i])},{elev[i]:.2f},{cycle.ambient_temp_c[i]:.2f},{batt[i]:.2f},"
         f"{hw[i]:.3f},{wp[i]:.3f},{aux[i]:.3f},{int(round(plug[i]))},{chg[i]:.2f},"
-        f"{int(round(ref[i]))},{rng[i]:.2f},{en[i]:.2f}\n"
+        f"{int(round(ref[i]))},{rng[i]:.2f},{en[i]:.2f},{ev_rng[i]:.2f},{fuel_rng[i]:.2f}\n"
         for i in range(n)
     ]
     sio.writelines(rows)
@@ -635,7 +683,13 @@ def export_fleet_zip_bytes(
 
     buf = io.BytesIO()
     with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=6) as zf:
-        zf.writestr("fleet_manifest.json", json.dumps(fleet.fleet_manifest, indent=2))
+        # In the archive each driver's files sit under drivers/<id>/, so the manifest's paths say so
+        zip_manifest = dict(fleet.fleet_manifest)
+        zip_manifest["drivers"] = [
+            {**drv, "schedule_path": f"drivers/{drv['driver_id']}/schedule.json"} if isinstance(drv, dict) and drv.get("driver_id") else drv
+            for drv in (fleet.fleet_manifest.get("drivers") or [])
+        ]
+        zf.writestr("fleet_manifest.json", json.dumps(zip_manifest, indent=2))
 
         # Per-driver summary CSV
         drv_rows = fleet.fleet_manifest.get("drivers") or []
