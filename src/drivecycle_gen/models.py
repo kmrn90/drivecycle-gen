@@ -398,7 +398,27 @@ class DriveCycle:
         stopped = v < 0.25
         # Count transitions from moving to stopped
         stop_entries = int(np.sum((~stopped[:-1]) & stopped[1:])) if len(v) > 1 else 0
-        idle_share = float(np.mean(stopped)) if len(v) else 0.0
+        # A stitched cycle steps 0.05 s while driving and 60 s while parked. Its averages are weighted by the
+        # time each sample stands for; counting samples would make a week that is 98% parked look 30% idle.
+        steps = np.diff(self.time_s) if len(v) > 1 else np.zeros(0)
+        time_weighted = len(v) > 2 and (
+            bool(self.metadata.get("variable_step")) or float(np.ptp(steps)) > 1e-6 * max(1.0, float(np.max(steps)))
+        )
+        if time_weighted:
+            w = np.zeros(len(v), dtype=float)
+            w[:-1] += 0.5 * steps
+            w[1:] += 0.5 * steps
+            w_sum = float(np.sum(w))
+
+            def _mean(x: np.ndarray) -> float:
+                return float(np.sum(w * x) / w_sum) if w_sum > 0.0 else 0.0
+
+        else:
+
+            def _mean(x: np.ndarray) -> float:
+                return float(np.mean(x)) if len(x) else 0.0
+
+        idle_share = _mean(stopped.astype(float))
 
         # Positive Kinetic Energy (PKE): sum(max(0, v_{i+1}^2 - v_i^2)) / distance
         if len(v) > 1 and dist_m > 1.0:
@@ -413,7 +433,10 @@ class DriveCycle:
         else:
             rpa = 0.0
 
-        jerk = np.diff(a) / dt if len(a) > 1 else np.zeros(1)
+        if time_weighted:
+            jerk = np.diff(a) / steps
+        else:
+            jerk = np.diff(a) / dt if len(a) > 1 else np.zeros(1)
         return {
             "duration_s": round(dur_s, 2),
             "distance_km": round(dist_km, 3),
@@ -422,7 +445,7 @@ class DriveCycle:
             "stop_count": float(stop_entries),
             "stops_per_km": round(stop_entries / dist_km if dist_km > 0.05 else 0.0, 3),
             "idle_share": round(idle_share, 4),
-            "a_rms_mps2": round(float(np.sqrt(np.mean(a * a))) if len(a) else 0.0, 3),
+            "a_rms_mps2": round(float(np.sqrt(_mean(a * a))) if len(a) else 0.0, 3),
             "a_max_mps2": round(float(np.max(a)) if len(a) else 0.0, 3),
             "a_min_mps2": round(float(np.min(a)) if len(a) else 0.0, 3),
             "jerk_p99_mps3": round(float(np.percentile(np.abs(jerk), 99)) if len(jerk) else 0.0, 3),
@@ -430,7 +453,7 @@ class DriveCycle:
             "rpa_mps2": round(rpa, 4),
             "grade_min_pct": round(float(np.min(g)) if len(g) else 0.0, 3),
             "grade_max_pct": round(float(np.max(g)) if len(g) else 0.0, 3),
-            "amb_temp_mean_c": round(float(np.mean(self.ambient_temp_c)) if len(v) else 0.0, 2),
+            "amb_temp_mean_c": round(_mean(self.ambient_temp_c) if len(v) else 0.0, 2),
         }
 
     def validate(
@@ -441,8 +464,14 @@ class DriveCycle:
         max_grade_pct: float = 18.0,
         max_jerk_p99_mps3: float = 8.0,
         max_jerk_peak_mps3: float = 25.0,
+        max_kinematic_err_mps: float | None = None,
     ) -> list[str]:
-        """Return a list of physical validity violations (empty means valid)."""
+        """Return a list of physical validity violations (empty means valid).
+
+        `max_kinematic_err_mps` bounds how far the integral of `accel_mps2` may drift from `vel_mps`.
+        Left as None it scales with the sampling step (0.15 m/s at 20 Hz up to 2.4 m/s at a 2 s step),
+        because a sampled acceleration reproduces velocity only to within the step.
+        """
         errors: list[str] = []
         if not math.isfinite(self.dt_s) or self.dt_s <= 0.0:
             errors.append(f"dt_s must be finite and > 0, got {self.dt_s!r}")
@@ -535,8 +564,15 @@ class DriveCycle:
         # Kinematic consistency check: compare integral of accel to velocity delta
         v_from_a = self.vel_mps[0] + np.cumsum(0.5 * (self.accel_mps2[:-1] + self.accel_mps2[1:]) * dt_diffs)
         max_v_err = float(np.max(np.abs(v_from_a - self.vel_mps[1:])))
-        if max_v_err > 1.5:
-            errors.append(f"kinematic mismatch between vel and accel: max error {max_v_err:.2f} m/s")
+        if max_kinematic_err_mps is None:
+            # Generated cycles measure up to ~0.8 m/s of drift per second of step (0.008 m/s at 0.05 s).
+            # A fixed 1.5 m/s was 190x too loose at 20 Hz and rejected valid cycles at a 2 s step.
+            max_kinematic_err_mps = min(2.5, max(0.15, 1.2 * float(np.median(dt_diffs))))
+        if max_v_err > max_kinematic_err_mps:
+            errors.append(
+                f"kinematic mismatch between vel and accel: max error {max_v_err:.2f} m/s "
+                f"(limit {max_kinematic_err_mps:.2f} m/s at this time step)"
+            )
         return errors
 
 

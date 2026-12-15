@@ -1,8 +1,17 @@
-"""Build `docs/demo_data.json` from real drivecycle-gen simulations for GitHub Pages."""
+"""Build `docs/demo_data.json` from real drivecycle-gen simulations for GitHub Pages.
+
+The Pages site only displays this file, so it must be rebuilt whenever the simulator changes. The file
+records a fingerprint of the source it was built from; `scripts/demo_fingerprint.py --check`, the test
+suite and the Pages workflow all refuse a file whose fingerprint does not match the current source.
+
+    python scripts/build_demo_data.py [--cache-dir DIR] [--out-dir DIR]
+"""
 
 from __future__ import annotations
 
+import argparse
 import json
+import sys
 from datetime import datetime
 from pathlib import Path
 
@@ -18,6 +27,9 @@ from drivecycle_gen.scheduler import GeneratedSchedule, generate_fleet, generate
 from drivecycle_gen.vehicle import build_vehicle_spec
 from drivecycle_gen.weather import get_temperature_model
 from drivecycle_gen.web import _config_payload, serialize_fleet_for_ui, serialize_schedule_for_ui
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from demo_fingerprint import backend_fingerprint  # noqa: E402
 
 
 def _run_trip_demo(
@@ -233,8 +245,12 @@ def _run_roadtrip_demo(
 
 def main() -> None:
     repo_root = Path(__file__).resolve().parents[1]
-    cache_dir = str(repo_root / "cache")
-    docs_dir = repo_root / "docs"
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument("--cache-dir", default=str(repo_root / "cache"), help="map, route and elevation cache to use")
+    parser.add_argument("--out-dir", default=str(repo_root / "docs"), help="directory to write demo_data.json into")
+    args = parser.parse_args()
+    cache_dir = str(args.cache_dir)
+    docs_dir = Path(args.out_dir)
     docs_dir.mkdir(parents=True, exist_ok=True)
 
     presets = [
@@ -416,6 +432,7 @@ def main() -> None:
 
     out = {
         "generated_at": datetime.now().isoformat(timespec="seconds"),
+        "backend_fingerprint": backend_fingerprint(repo_root),
         "config": _config_payload(),
         "presets": presets,
         "sample_fleet": sample_fleet_payload,

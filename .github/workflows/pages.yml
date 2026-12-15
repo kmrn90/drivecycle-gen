@@ -26,6 +26,10 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+      # The site only displays docs/demo_data.json. Do not publish results that the simulator in this
+      # commit does not produce (rebuild with: python scripts/build_demo_data.py).
+      - name: Check that the demo data was built from this simulator
+        run: python3 scripts/demo_fingerprint.py --check
       - name: Setup Pages
         uses: actions/configure-pages@v5
         with:

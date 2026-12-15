@@ -20,10 +20,12 @@ import requests
 from drivecycle_gen.elevation import (
     ElevationProvider,
     MetroDetroitTerrainProvider,
+    OpenTopoDataProvider,
     compute_smoothed_grades,
 )
 from drivecycle_gen.models import GeoPoint, RegionSpec, Route, RouteSegment, RoutingCostConfig
 from drivecycle_gen.progress import check_active_cancelled
+from drivecycle_gen.weather import climate_reference_elevation_m
 
 _OSMNX_LOCK = threading.Lock()
 
@@ -83,6 +85,37 @@ def _is_osm_flag(raw: Any) -> bool:
         return any(_is_osm_flag(item) for item in raw)
     s = str(raw).strip().lower()
     return s not in ("", "no", "false", "0", "none", "nan")
+
+
+_BRIDGE_NAME_RE = re.compile(r"(?:^|[\s\-\u2013])(?:bridge|viaduct|overpass|causeway|skyway)$")
+_TUNNEL_NAME_RE = re.compile(r"(?:^|[\s\-\u2013])(?:tunnel|bore)$")
+_NAME_TRAILER_RE = re.compile(
+    r"\s+(?:north|south|east|west|northbound|southbound|eastbound|westbound|nb|sb|eb|wb"
+    r"|upper level|lower level|upper deck|lower deck)$"
+)
+
+
+def _structure_from_road_name(raw_name: Any) -> tuple[bool, bool]:
+    """Return `(is_tunnel, is_bridge)` judged from a road name alone.
+
+    Only a name that ends in the structure word counts ("Ambassador Bridge", "Detroit-Windsor Tunnel",
+    "Caldecott Tunnel Fourth Bore"). Streets merely named after one ("Bridge Street", "Tunnel Road") and
+    words that contain it ("Cambridge", "Woodbridge", "Arboretum") are ordinary roads.
+    """
+    if isinstance(raw_name, (list, tuple)):
+        names = [str(n) for n in raw_name]
+    else:
+        names = re.split(r"[;/]", str(raw_name or ""))
+    is_tunnel = False
+    is_bridge = False
+    for nm in names:
+        cleaned = re.sub(r"\s*\([^)]*\)\s*$", "", nm.strip().lower())
+        cleaned = _NAME_TRAILER_RE.sub("", cleaned).strip()
+        if not cleaned:
+            continue
+        is_tunnel = is_tunnel or bool(_TUNNEL_NAME_RE.search(cleaned))
+        is_bridge = is_bridge or bool(_BRIDGE_NAME_RE.search(cleaned))
+    return is_tunnel, is_bridge
 
 
 def _bearing_deg(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
@@ -202,6 +235,13 @@ def _turn_and_signal_penalty_s(
         signed_turn_deg, has_signal, has_stop_sign, in_hw, out_hw, cfg, rng=rng
     )
     return sig_p + turn_p
+
+
+def _route_elevations(provider: ElevationProvider, coords: list[tuple[float, float]], region: RegionSpec) -> np.ndarray:
+    """Node elevations for a route; tells a DEM provider the region's altitude in case it must substitute terrain."""
+    if isinstance(provider, (OpenTopoDataProvider, MetroDetroitTerrainProvider)):
+        return provider.get_elevations(coords, reference_elevation_m=region.reference_elevation_m)
+    return provider.get_elevations(coords)
 
 
 class RouteProvider(ABC):
@@ -611,17 +651,14 @@ class OSMnxRouteProvider(RouteProvider):
             entry_bearings.append(b_in)
             exit_bearings.append(b_out)
 
-        node_elevs = self.elevation_provider.get_elevations(coords)
+        node_elevs = _route_elevations(self.elevation_provider, coords, region)
         tunnel_flags: list[bool] = []
         bridge_flags: list[bool] = []
         struct_flags: list[bool] = []
         for idx, e in enumerate(raw_edges):
-            nm_raw = e.get("name", "")
-            nm_l = (str(nm_raw[0]) if isinstance(nm_raw, list) and nm_raw else str(nm_raw or "")).lower()
-            is_tun = _is_osm_flag(e.get("tunnel")) or ("tunnel" in nm_l)
-            is_brg = _is_osm_flag(e.get("bridge")) or any(
-                tok in nm_l for tok in ("bridge", "viaduct", "overpass", "causeway", "skyway")
-            )
+            name_tun, name_brg = _structure_from_road_name(e.get("name", ""))
+            is_tun = _is_osm_flag(e.get("tunnel")) or name_tun
+            is_brg = _is_osm_flag(e.get("bridge")) or name_brg
             tunnel_flags.append(is_tun)
             bridge_flags.append(is_brg)
             struct_flags.append(is_tun or (is_brg and lengths[idx] >= 25.0))
@@ -715,10 +752,23 @@ class OSMnxRouteProvider(RouteProvider):
         return route
 
 
-def _infer_osrm_highway_type(classes: set[str], ref: str, maneuver_type: str, avg_speed_mps: float) -> str:
-    """Infer OSM-equivalent road class from OSRM step classes, route ref, and free-flow speed."""
+def _infer_osrm_highway_type(
+    classes: set[str],
+    ref: str,
+    maneuver_type: str,
+    avg_speed_mps: float,
+    distance_m: float | None = None,
+) -> str:
+    """Infer OSM-equivalent road class from OSRM step classes, route ref, and free-flow speed.
+
+    A step is the road driven AFTER its maneuver. "on ramp" / "off ramp" steps are the ramp itself, but a
+    "merge" step is the road merged onto (the freeway), and a "fork" step is whichever branch was taken,
+    which is a ramp only when it is short, slow, and carries no route number.
+    """
     ref_u = (ref or "").upper()
-    is_ramp = maneuver_type in ("on ramp", "off ramp", "fork", "merge")
+    is_ramp = maneuver_type in ("on ramp", "off ramp")
+    if maneuver_type == "fork" and not ref_u.strip():
+        is_ramp = avg_speed_mps < 24.6 and (distance_m is None or distance_m < 5000.0)
     if "motorway" in classes or re.search(r"\bI[-\s]?\d+", ref_u):
         return "motorway_link" if is_ramp else "motorway"
     if re.search(r"\bUS[-\s]?\d+", ref_u) or avg_speed_mps >= 23.5:
@@ -864,19 +914,27 @@ class OSRMRouteProvider(RouteProvider):
             ref = str(step.get("ref") or "")
             name = str(step.get("name") or ref or "")
             avg_spd = step_dist / max(step_dur, 1.0)
-            hw = _infer_osrm_highway_type(classes, ref, man_type, avg_spd)
+            hw = _infer_osrm_highway_type(classes, ref, man_type, avg_spd, distance_m=step_dist)
             spd_limit = _infer_osrm_speed_limit_mps(hw, avg_spd)
-            name_l = name.lower()
-            is_tunnel = ("tunnel" in classes) or ("tunnel" in name_l) or ("bore" in name_l)
-            is_bridge = ("bridge" in classes) or any(
-                tok in name_l for tok in ("bridge", "viaduct", "overpass", "causeway", "skyway")
-            )
+            name_tunnel, name_bridge = _structure_from_road_name(name)
+            is_tunnel = ("tunnel" in classes) or name_tunnel
+            is_bridge = ("bridge" in classes) or name_bridge
             is_struct = is_tunnel or is_bridge
 
             next_step = raw_steps[s_idx + 1] if (s_idx + 1) < len(raw_steps) else None
             next_man = (next_step.get("maneuver") or {}) if next_step else {}
             b_before = float(next_man.get("bearing_before", 0.0))
             b_after = float(next_man.get("bearing_after", b_before))
+            if next_step is not None and str(next_man.get("type", "")) == "arrive":
+                # OSRM reports bearing_after=0 on "arrive" (and bearing_before=0 on "depart"): those are
+                # placeholders, not headings. At a via-point the real heading change is from the arrival
+                # bearing to the next leg's departure bearing; at the final destination there is no turn.
+                after_step = raw_steps[s_idx + 2] if (s_idx + 2) < len(raw_steps) else None
+                after_man = (after_step.get("maneuver") or {}) if after_step else {}
+                if after_step is not None and str(after_man.get("type", "")) == "depart":
+                    b_after = float(after_man.get("bearing_after", b_before))
+                else:
+                    next_step = None
             end_signed_turn = _signed_turn_deg(b_before, b_after) if next_step else 0.0
             end_has_stop = (
                 next_step is not None
@@ -923,7 +981,7 @@ class OSRMRouteProvider(RouteProvider):
         struct_flags = [bool(rec["is_struct"]) for rec in sub_records]
         hw_types = [str(rec["hw"]) for rec in sub_records]
 
-        raw_elevs = self.elevation_provider.get_elevations(node_coords)
+        raw_elevs = _route_elevations(self.elevation_provider, node_coords, region)
         smooth_elevs, grades_pct = compute_smoothed_grades(
             seg_lengths,
             raw_elevs,
@@ -1062,7 +1120,7 @@ def build_dynamic_bbox_region(
         east=east,
         west=west,
         default_season="detroit_spring",
-        reference_elevation_m=250.0,
+        reference_elevation_m=climate_reference_elevation_m(0.5 * (south + north), 0.5 * (west + east)),
         bottlenecks=matched_bns,
         anchors=anchors,
     )

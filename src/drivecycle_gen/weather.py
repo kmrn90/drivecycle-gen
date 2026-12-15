@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import math
 import threading
+import time
 from abc import ABC, abstractmethod
 from concurrent.futures import ThreadPoolExecutor
 from datetime import date, datetime, timedelta
@@ -21,6 +22,9 @@ MAX_CLIMATOLOGY_TEMP_C = 48.0
 _EPOCH_2000 = datetime(2000, 1, 1, 0, 0, 0)
 
 _NASA_LOCK = threading.Lock()
+# After a failed NASA POWER request a provider waits this long before asking again. Failures are still never
+# cached permanently, but an outage no longer turns every temperature lookup into a fresh HTTP attempt.
+NASA_RETRY_COOLDOWN_S = 60.0
 _NASA_MEM_CACHE: dict[str, dict[str, dict[str, float]]] = {}
 
 
@@ -408,13 +412,8 @@ class OpenMeteoTemperatureProvider(TemperatureModel):
         return round(max(MIN_AMBIENT_TEMP_C, base_c + lapse + lat_shift), 2)
 
 
-def _map_to_historical_date(d: date, historical_year: int = 2024) -> date:
-    """Map future or recent dates onto a guaranteed-complete historical year (<= 2024 for NASA POWER)."""
-    if 2001 <= d.year <= 2024:
-        return d
-    target_year = min(int(historical_year), 2024)
-    day = 28 if (d.month == 2 and d.day == 29) else d.day
-    return date(target_year, d.month, day)
+_NASA_ARCHIVE_FIRST_YEAR = 2001
+_NASA_ARCHIVE_LAST_YEAR = 2024  # last year treated as complete in NASA POWER
 
 
 class NasaPowerWeatherProvider(TemperatureModel):
@@ -460,6 +459,11 @@ class NasaPowerWeatherProvider(TemperatureModel):
         self._used_fallback = False
         self._used_live_data = False
         self._fetch_failed = False
+        # Monotonic deadlines: per request key after any failure, and provider-wide after a connection failure
+        self._retry_after: dict[str, float] = {}
+        self._offline_until = 0.0
+        # Calendar year that maps onto `historical_year` (None: no mapping needed so far)
+        self._anchor_year: int | None = None
 
     @property
     def used_fallback(self) -> bool:
@@ -471,9 +475,37 @@ class NasaPowerWeatherProvider(TemperatureModel):
             return self.fallback.effective_source
         return self.name
 
+    def _hist_date(self, d: date) -> date:
+        """The archive day that stands in for calendar day `d`.
+
+        Days inside the archive are themselves. Later ones are shifted back by whole years so that the
+        latest year of the run lands on `historical_year` and the years before it on the years before
+        that: a run over New Year reads two consecutive archive years rather than both ends of one.
+        """
+        anchor = self._anchor_year  # set by prefetch_window, which knows the run's span
+        if _NASA_ARCHIVE_FIRST_YEAR <= d.year <= _NASA_ARCHIVE_LAST_YEAR and (
+            anchor is None or anchor <= _NASA_ARCHIVE_LAST_YEAR
+        ):
+            return d
+        # Without a prefetched span, and for a year after it, every year reuses `historical_year`
+        year = self.historical_year - (max(0, anchor - d.year) if anchor is not None else 0)
+        year = max(_NASA_ARCHIVE_FIRST_YEAR, year)
+        try:
+            return date(year, d.month, d.day)
+        except ValueError:  # 29 February mapped onto a year without one
+            return date(year, 2, 28)
+
     def _hist_dt(self, dt: datetime) -> datetime:
-        hd = _map_to_historical_date(dt.date(), historical_year=self.historical_year)
+        hd = self._hist_date(dt.date())
         return datetime(hd.year, hd.month, hd.day, dt.hour, dt.minute, dt.second)
+
+    def _hour_key(self, dt: datetime, offset_h: int = 0) -> str:
+        """Archive key of the hour `offset_h` hours from `dt`, in calendar time.
+
+        The offset is applied before mapping onto the archive, so the hour after 23:00 on a mapped
+        31 December is the same archive hour the next lookup will read, not one a year further on.
+        """
+        return self._hist_dt(dt + timedelta(hours=offset_h)).strftime("%Y%m%d%H")
 
     def _load_range(self, start_d: date, end_d: date) -> None:
         s_str = start_d.strftime("%Y%m%d")
@@ -500,6 +532,12 @@ class NasaPowerWeatherProvider(TemperatureModel):
                     _NASA_MEM_CACHE[cache_key] = data
                 except Exception:
                     data = None
+
+        # Skip the remote request while this provider is cooling down after a recent failure
+        now = time.monotonic()
+        if data is None and (now < self._offline_until or now < self._retry_after.get(cache_key, 0.0)):
+            self._fetch_failed = True
+            return
 
         # Perform remote HTTP request outside _NASA_LOCK so CorridorWeatherModel prefetches stations in parallel
         if data is None:
@@ -534,6 +572,8 @@ class NasaPowerWeatherProvider(TemperatureModel):
                     "WS10M": {k: max(0.0, float(v)) for k, v in ws_raw.items() if v is not None and float(v) > -900.0},
                     "WD10M": {k: float(v) % 360.0 for k, v in wd_raw.items() if v is not None and float(v) > -900.0},
                 }
+                if not data["T2M"]:
+                    self._retry_after[cache_key] = time.monotonic() + NASA_RETRY_COOLDOWN_S
                 if data["T2M"]:
                     with _NASA_LOCK:
                         try:
@@ -541,8 +581,12 @@ class NasaPowerWeatherProvider(TemperatureModel):
                         except Exception:
                             pass
                         _NASA_MEM_CACHE[cache_key] = data
-            except Exception:
-                # Do not permanently poison _NASA_MEM_CACHE on transient network failures
+            except Exception as exc:
+                # Do not permanently poison _NASA_MEM_CACHE on transient network failures; back off instead
+                retry_at = time.monotonic() + NASA_RETRY_COOLDOWN_S
+                self._retry_after[cache_key] = retry_at
+                if isinstance(exc, (requests.exceptions.ConnectionError, requests.exceptions.Timeout)):
+                    self._offline_until = retry_at
                 data = {"T2M": {}, "PRECTOTCORR": {}, "ALLSKY_SFC_SW_DWN": {}, "WS10M": {}, "WD10M": {}}
 
         if data.get("ELEV_M") is not None:
@@ -578,36 +622,32 @@ class NasaPowerWeatherProvider(TemperatureModel):
         # Include +1 trailing day so 23:00..23:59 on the last day interpolates smoothly into next-day 00:00
         raw_start = start_dt.date()
         raw_end = max(raw_start, end_dt.date()) + timedelta(days=1)
-        # If the entire requested window is already inside the real historical NASA archive (2001..2024),
-        # fetch the exact contiguous dates (including real cross-year spans like 2023-12-29 -> 2024-01-04).
-        if 2001 <= raw_start.year <= 2024 and 2001 <= raw_end.year <= 2024:
-            self._load_chunked(raw_start, raw_end)
-            return
-
-        # Otherwise map onto `self.historical_year`, splitting across Dec 31 -> Jan 1 if needed
-        h_start = _map_to_historical_date(raw_start, historical_year=self.historical_year)
-        span_days = max(1, min(365, (raw_end - raw_start).days))
-        h_end = h_start + timedelta(days=span_days)
-        if h_end.year > h_start.year:
-            year_end = date(h_start.year, 12, 31)
-            self._load_chunked(h_start, year_end)
-            overflow_days = (h_end - year_end).days
-            self._load_chunked(
-                date(h_start.year, 1, 1),
-                min(year_end, date(h_start.year, 1, 1) + timedelta(days=max(0, overflow_days - 1))),
-            )
-        else:
+        in_archive = (
+            _NASA_ARCHIVE_FIRST_YEAR <= raw_start.year <= _NASA_ARCHIVE_LAST_YEAR
+            and _NASA_ARCHIVE_FIRST_YEAR <= raw_end.year <= _NASA_ARCHIVE_LAST_YEAR
+        )
+        # A window inside the archive is read as it is; otherwise its last year maps onto `historical_year`
+        self._anchor_year = None if in_archive else raw_end.year
+        h_start = self._hist_date(raw_start)
+        h_end = self._hist_date(raw_end)
+        if h_start <= h_end:
             self._load_chunked(h_start, h_end)
+        else:  # longer than the archive reaches back: the clamped years overlap
+            self._load_chunked(h_start, date(h_start.year, 12, 31))
+            self._load_chunked(date(h_end.year, 1, 1), h_end)
 
-    def _ensure_day(self, hdt: datetime) -> None:
+    def _ensure_day(self, dt: datetime) -> datetime:
+        """Load the archive day standing in for `dt` (and the next one near midnight); return the archive time."""
+        hdt = self._hist_dt(dt)
         d_str = hdt.strftime("%Y%m%d")
         if d_str not in self._fetched_days:
             # Fetch a compact 3-day block around un-prefetched single trips so nearby days & midnight 00:00 are cached
-            self._load_range(hdt.date(), hdt.date() + timedelta(days=2))
+            self._load_range(hdt.date(), min(hdt.date() + timedelta(days=2), date(hdt.year, 12, 31)))
         if hdt.hour == 23 and (hdt.minute > 0 or hdt.second > 0):
-            next_hdt = hdt + timedelta(hours=1)
-            if next_hdt.strftime("%Y%m%d") not in self._fetched_days:
-                self._load_range(next_hdt.date(), next_hdt.date() + timedelta(days=1))
+            next_hd = self._hist_date((dt + timedelta(hours=1)).date())
+            if next_hd.strftime("%Y%m%d") not in self._fetched_days:
+                self._load_range(next_hd, next_hd + timedelta(days=1))
+        return hdt
 
     def temperature_at(
         self,
@@ -616,11 +656,9 @@ class NasaPowerWeatherProvider(TemperatureModel):
         lat: float | None = None,
         lon: float | None = None,
     ) -> float:
-        hdt = self._hist_dt(dt)
-        self._ensure_day(hdt)
+        hdt = self._ensure_day(dt)
         k0 = hdt.strftime("%Y%m%d%H")
-        hdt1 = hdt + timedelta(hours=1)
-        k1 = hdt1.strftime("%Y%m%d%H")
+        k1 = self._hour_key(dt, 1)
         t0 = self._t2m.get(k0)
         if t0 is None:
             self._used_fallback = True
@@ -649,10 +687,9 @@ class NasaPowerWeatherProvider(TemperatureModel):
         is_highway: bool = True,
     ) -> tuple[float, float]:
         """Return road-height (z=1.8 m) wind speed (m/s) & direction FROM (deg) using Hellman power law."""
-        hdt = self._hist_dt(dt)
-        self._ensure_day(hdt)
+        hdt = self._ensure_day(dt)
         k0 = hdt.strftime("%Y%m%d%H")
-        k1 = (hdt + timedelta(hours=1)).strftime("%Y%m%d%H")
+        k1 = self._hour_key(dt, 1)
         ws0 = self._ws10m.get(k0)
         wd0 = self._wd10m.get(k0)
         if ws0 is None or wd0 is None:
@@ -675,8 +712,7 @@ class NasaPowerWeatherProvider(TemperatureModel):
         lat: float | None = None,
         lon: float | None = None,
     ) -> float:
-        hdt = self._hist_dt(dt)
-        self._ensure_day(hdt)
+        hdt = self._ensure_day(dt)
         k0 = hdt.strftime("%Y%m%d%H")
         val = self._solar.get(k0)
         if val is None:
@@ -690,16 +726,15 @@ class NasaPowerWeatherProvider(TemperatureModel):
         lat: float | None = None,
         lon: float | None = None,
     ) -> str | None:
-        hdt = self._hist_dt(dt)
-        self._ensure_day(hdt)
+        hdt = self._ensure_day(dt)
         k0 = hdt.strftime("%Y%m%d%H")
         if k0 not in self._t2m:
             return None
         temp_c = self.temperature_at(dt, elevation_m=elevation_m, lat=lat)
         p_now = float(self._precip.get(k0, 0.0))
         # Carryover wetness/snowpack from the prior 2 hours so roads remain slick after a storm passes
-        p_prev1 = float(self._precip.get((hdt - timedelta(hours=1)).strftime("%Y%m%d%H"), 0.0))
-        p_prev2 = float(self._precip.get((hdt - timedelta(hours=2)).strftime("%Y%m%d%H"), 0.0))
+        p_prev1 = float(self._precip.get(self._hour_key(dt, -1), 0.0))
+        p_prev2 = float(self._precip.get(self._hour_key(dt, -2), 0.0))
         eff_precip = max(p_now, 0.65 * p_prev1, 0.35 * p_prev2)
 
         if temp_c <= 0.8:
@@ -709,13 +744,13 @@ class NasaPowerWeatherProvider(TemperatureModel):
                     return "ice"
                 return "snow"
             # Refreeze check: was it wet and warmer earlier?
-            t_prev2 = self._t2m.get((hdt - timedelta(hours=2)).strftime("%Y%m%d%H"))
+            t_prev2 = self._t2m.get(self._hour_key(dt, -2))
             if t_prev2 is not None and t_prev2 > 1.0 and max(p_prev1, p_prev2) >= 0.5:
                 return "ice"
             # 6-hour snowpack persistence: accumulated recent snow stays slick below freezing
             if temp_c <= 0.5:
                 snow_6h = sum(
-                    float(self._precip.get((hdt - timedelta(hours=h)).strftime("%Y%m%d%H"), 0.0))
+                    float(self._precip.get(self._hour_key(dt, -h), 0.0))
                     for h in range(1, 7)
                 )
                 if snow_6h >= 1.5:
@@ -947,6 +982,34 @@ SEASON_PRESETS: dict[str, dict[str, float]] = {
 }
 
 
+# Where each set of built-in monthly normals was measured: (latitude, elevation in m)
+_CLIMATE_ZONE_STATION: dict[str, tuple[float, float]] = {
+    "denver": (39.74, 1609.0),
+    "pacific": (47.60, 50.0),
+    "detroit": (42.50, 195.0),
+}
+
+
+def _climate_zone(lat: float, lon: float, reference_elevation_m: float | None = None) -> str:
+    """Which built-in normals apply at a location: 'denver', 'pacific' or 'detroit' (the default)."""
+    ref = reference_elevation_m
+    if (ref is not None and ref >= 1000.0) or (-112.0 <= lon <= -101.0 and 35.0 <= lat <= 45.0):
+        return "denver"
+    if lon <= -116.5 and 30.0 <= lat <= 52.0 and (ref is None or ref < 600.0):
+        return "pacific"
+    return "detroit"
+
+
+def climate_reference_elevation_m(lat: float, lon: float) -> float:
+    """Elevation (m) at which the built-in climate normals for this location hold.
+
+    A region's `reference_elevation_m` is the height its temperatures are lapsed from, so a region made on
+    the fly (a custom map route, a city fleet) must take it from the normals it will be given. A fixed
+    guess such as 250 m makes mile-high Denver about 9 degC too cold.
+    """
+    return _CLIMATE_ZONE_STATION[_climate_zone(lat, lon)][1]
+
+
 def get_temperature_model(
     mode: str = "climatology",
     reference_elevation_m: float = 195.0,
@@ -957,31 +1020,25 @@ def get_temperature_model(
 ) -> TemperatureModel:
     """Create a TemperatureModel from 'climatology', 'open-meteo', or a fixed season preset.
 
-    Automatically selects Colorado Front Range NOAA normals when `lon < -100` or
-    `reference_elevation_m >= 1000 m`.
+    Climatology picks its monthly normals by location (see `_climate_zone`): Colorado Front Range, Pacific
+    coast or Great Lakes. `reference_elevation_m` is the height a fixed season preset's mean applies at,
+    and the fallback reference for live weather whose grid elevation is unknown.
     """
     rng = np.random.default_rng(seed)
     phase = float(rng.uniform(0.0, 2.0 * math.pi))
-    use_denver = (reference_elevation_m >= 1000.0) or (-112.0 <= lon <= -101.0 and 35.0 <= lat <= 45.0)
-    use_pacific = (not use_denver) and (lon <= -116.5 and 30.0 <= lat <= 52.0 and reference_elevation_m < 600.0)
-    if use_denver:
-        normals = DENVER_MONTHLY_NORMALS_C
-        ref_lat = 39.74
-        clim_name = "climatology_denver"
-    elif use_pacific:
-        normals = PACIFIC_COAST_MONTHLY_NORMALS_C
-        ref_lat = 47.60
-        clim_name = "climatology_pacific"
-    else:
-        normals = DETROIT_MONTHLY_NORMALS_C
-        ref_lat = 42.50
-        clim_name = "climatology"
+    zone = _climate_zone(lat, lon, reference_elevation_m)
+    normals = {"denver": DENVER_MONTHLY_NORMALS_C, "pacific": PACIFIC_COAST_MONTHLY_NORMALS_C}.get(zone, DETROIT_MONTHLY_NORMALS_C)
+    ref_lat = _CLIMATE_ZONE_STATION[zone][0]
+    clim_name = "climatology" if zone == "detroit" else f"climatology_{zone}"
+    # Monthly normals are lapsed from the height they were measured at, not from the caller's region: a
+    # cross-country corridor passes one region reference for every station, Denver's included.
+    normals_elev_m = _CLIMATE_ZONE_STATION[zone][1]
 
     if mode == "climatology":
         return ClimatologyTemperatureModel(
             monthly_normals_c=normals,
             name=clim_name,
-            reference_elevation_m=reference_elevation_m,
+            reference_elevation_m=normals_elev_m,
             phase_offset_rad=phase,
             reference_lat=ref_lat,
         )
@@ -989,7 +1046,7 @@ def get_temperature_model(
         fallback = ClimatologyTemperatureModel(
             monthly_normals_c=normals,
             name=clim_name,
-            reference_elevation_m=reference_elevation_m,
+            reference_elevation_m=normals_elev_m,
             phase_offset_rad=phase,
             reference_lat=ref_lat,
         )
@@ -1007,7 +1064,7 @@ def get_temperature_model(
         fallback = ClimatologyTemperatureModel(
             monthly_normals_c=normals,
             name=clim_name,
-            reference_elevation_m=reference_elevation_m,
+            reference_elevation_m=normals_elev_m,
             phase_offset_rad=phase,
             reference_lat=ref_lat,
         )

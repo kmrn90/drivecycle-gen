@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import json
 import math
+import warnings
 from pathlib import Path
 from typing import Any
 
 from drivecycle_gen.models import RegionSpec
+from drivecycle_gen.progress import SimulationCancelled
 from drivecycle_gen.regions import get_region
 from drivecycle_gen.routing import OSMnxRouteProvider, normalize_highway_type
 
@@ -112,28 +114,42 @@ def extract_vector_basemap(
     prov = provider or OSMnxRouteProvider(cache_dir=cache_dir)
     labels = REGION_LABELS.get(region.name, {"cities": [], "shields": []})
     graph_exists = (region.name in getattr(prov, "_graphs", {})) or prov.graph_path(region).exists()
+    # Corridor basemap without street lines: cities, highway shields, anchors and the bounding box
+    light_basemap: dict[str, Any] = {
+        "region": region.name,
+        "display_name": region.display_name,
+        "bbox": {"south": region.south, "north": region.north, "west": region.west, "east": region.east},
+        "layers": {"0": [], "1": [], "2": [], "3": []},
+        "anchors": [
+            {
+                "id": pt.id,
+                "name": pt.name,
+                "lat": pt.lat,
+                "lon": pt.lon,
+                "type": pt.location_type,
+                "charger_kw": pt.charger_kw,
+            }
+            for pt in region.anchors.values()
+        ],
+        "cities": labels["cities"],
+        "shields": labels["shields"],
+    }
     if not graph_exists and (region.north - region.south > 1.0 or region.east - region.west > 1.0):
-        return {
-            "region": region.name,
-            "display_name": region.display_name,
-            "bbox": {"south": region.south, "north": region.north, "west": region.west, "east": region.east},
-            "layers": {"0": [], "1": [], "2": [], "3": []},
-            "anchors": [
-                {
-                    "id": pt.id,
-                    "name": pt.name,
-                    "lat": pt.lat,
-                    "lon": pt.lon,
-                    "type": pt.location_type,
-                    "charger_kw": pt.charger_kw,
-                }
-                for pt in region.anchors.values()
-            ],
-            "cities": labels["cities"],
-            "shields": labels["shields"],
-        }
+        return light_basemap
 
-    G = prov.ensure_graph(region)
+    try:
+        G = prov.ensure_graph(region)
+    except SimulationCancelled:
+        raise
+    except Exception as exc:  # no cached street graph and the download failed (offline, Overpass down)
+        warnings.warn(
+            f"Could not load the street map for {region.name} ({type(exc).__name__}); the viewer is written "
+            "without background streets. Run it again with a network connection, or pass the --cache-dir "
+            "the trips were generated with.",
+            UserWarning,
+            stacklevel=2,
+        )
+        return light_basemap  # not cached: a later run can still fetch the real one
 
     layers: dict[str, list[list[list[float]]]] = {"0": [], "1": [], "2": [], "3": []}
     seen_undirected: set[tuple[int, int, int]] = set()
@@ -273,7 +289,15 @@ def build_map_viewer_html(
         "basemap": basemap,
         "trips": trips_payload,
     }
-    data_json = json.dumps(bundle, separators=(",", ":"))
+    # The bundle is inlined into a <script> block. Road and place names come from OpenStreetMap, so make sure
+    # no string in it can close the script element or open an HTML comment ("</script>", "<!--", "]]>").
+    # json.dumps already escapes every non-ASCII character, including the U+2028/U+2029 line separators.
+    data_json = (
+        json.dumps(bundle, separators=(",", ":"))
+        .replace("<", "\\u003c")
+        .replace(">", "\\u003e")
+        .replace("&", "\\u0026")
+    )
     return _HTML_TEMPLATE.replace("__MAP_DATA_JSON__", data_json)
 
 
@@ -466,6 +490,7 @@ _HTML_TEMPLATE = r"""<!DOCTYPE html>
     document.documentElement.classList.add('light');
   }
   const BUNDLE = __MAP_DATA_JSON__;
+  const escHtml = (v) => String(v ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
   const BASE = BUNDLE.basemap;
   const TRIPS = BUNDLE.trips;
 
@@ -852,9 +877,9 @@ _HTML_TEMPLATE = r"""<!DOCTYPE html>
       if (seg) {
         const [lbl, col] = trafficLabel(seg.traffic_ratio);
         hoverTip.innerHTML =
-          `<div style="font-weight:600">${seg.road_name || seg.highway_type}</div>` +
+          `<div style="font-weight:600">${escHtml(seg.road_name || seg.highway_type)}</div>` +
           `<div>${seg.mean_speed_kph.toFixed(1)} / ${seg.speed_limit_kph.toFixed(0)} kph ` +
-          `<span style="color:${col};font-weight:600">(${lbl})</span> · grade ${seg.grade_pct.toFixed(2)}%</div>`;
+          `<span style="color:${escHtml(col)};font-weight:600">(${escHtml(lbl)})</span> · grade ${seg.grade_pct.toFixed(2)}%</div>`;
         hoverTip.style.left = Math.min(rect.width - 230, mx + 14) + 'px';
         hoverTip.style.top = Math.max(8, my - 46) + 'px';
         hoverTip.style.display = 'block';

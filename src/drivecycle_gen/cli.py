@@ -5,13 +5,16 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import re
+import shutil
 import sys
+import warnings
 from datetime import datetime, timedelta
 from pathlib import Path
 
 import numpy as np
 
-from drivecycle_gen.elevation import MetroDetroitTerrainProvider, OpenTopoDataProvider
+from drivecycle_gen.elevation import ElevationFallbackWarning, MetroDetroitTerrainProvider, OpenTopoDataProvider
 from drivecycle_gen.export import VALID_EXPORT_FORMATS, export_schedule
 from drivecycle_gen.kinematics import (
     TRAFFIC_PROFILES,
@@ -33,7 +36,14 @@ from drivecycle_gen.models import (
 from drivecycle_gen.personas import PERSONAS
 from drivecycle_gen.regions import REGIONS, get_region, point_in_region
 from drivecycle_gen.routing import OSMnxRouteProvider, OSRMRouteProvider, RouteProvider
-from drivecycle_gen.scheduler import GeneratedFleet, GeneratedSchedule, generate_fleet, generate_road_trip, generate_schedule
+from drivecycle_gen.scheduler import (
+    GeneratedFleet,
+    GeneratedSchedule,
+    _depletion_ground_truth,
+    generate_fleet,
+    generate_road_trip,
+    generate_schedule,
+)
 from drivecycle_gen.vehicle import EPA_VEHICLE_SEGMENTS, build_vehicle_spec
 from drivecycle_gen.weather import SEASON_PRESETS, get_corridor_temperature_model, get_temperature_model
 
@@ -50,7 +60,7 @@ def _add_vehicle_args(sp: argparse.ArgumentParser, default_vtype: str | None = N
     sp.add_argument("--vehicle-type", default=default_vtype, choices=VEHICLE_TYPE_CHOICES, help="Vehicle propulsion class (bev, phev, hybrid, ice).")
     sp.add_argument("--ev-range-mi", type=float, default=None, help="Target rated EV range in miles (BEV/PHEV).")
     sp.add_argument("--fuel-range-mi", type=float, default=None, help="Target rated fuel tank range in miles (ICE/Hybrid/PHEV).")
-    sp.add_argument("--plug-in", default=None, choices=CADENCE_CHOICES, help="Driver plug-in cadence (every_day, every_other_day, every_3_days, workplace, never).")
+    sp.add_argument("--plug-in", default=None, choices=CADENCE_CHOICES, help="How often the driver plugs in at home, or at work when the persona has no home charger (every_day, every_other_day, every_3_days, workplace, never).")
     sp.add_argument("--regen-eff", type=float, default=None, help="Override braking regen capture efficiency (0.0-0.95).")
     sp.add_argument("--soak-dt", type=float, default=60.0, help="Coarse soak time step (s) for stitched continuous full_cycle export (default: 60.0).")
     sp.add_argument("--no-stitched", action="store_true", help="Skip exporting variable-step stitched full_cycle.npz/.mat.")
@@ -88,6 +98,85 @@ def _build_route_provider(
     if use_osrm:
         return OSRMRouteProvider(cache_dir=cache_dir, elevation_provider=elev)
     return OSMnxRouteProvider(cache_dir=cache_dir, elevation_provider=elev)
+
+
+def _warn_stopped_on_empty(events: list, label: str = "") -> int:
+    """Print a stderr warning for every trip that ran out of battery/fuel before its destination."""
+    n = 0
+    for ev in events:
+        gt = getattr(ev, "ground_truth", None) or {}
+        if not gt.get("stopped_on_empty"):
+            continue
+        n += 1
+        print(
+            f"warning: {label}{getattr(ev, 'trip_id', 'trip')} ran out of energy after {gt.get('driven_km', 0.0):.1f} km "
+            f"of a {gt.get('planned_route_km', 0.0):.1f} km route ({gt.get('origin_id')} -> {gt.get('destination_id')}); "
+            "the vehicle stops there and does not reach its destination.",
+            file=sys.stderr,
+        )
+    return n
+
+
+def _warn_weather_fallback(ground_truth: dict, label: str = "") -> None:
+    """Say so on stderr when the requested live/historical weather could not be fetched."""
+    if not ground_truth.get("weather_fallback_used"):
+        return
+    print(
+        f"warning: {label}weather {ground_truth.get('weather_requested')!r} could not be fetched for all or part of "
+        f"the run; built-in climatology was used instead (the manifest records weather={ground_truth.get('weather')!r}).",
+        file=sys.stderr,
+    )
+
+
+def _warn_ignored_vehicle_flags(args: argparse.Namespace) -> None:
+    """Point out vehicle flags that cannot apply to the chosen vehicle type instead of dropping them silently."""
+    vtype = getattr(args, "vehicle_type", None)
+    if vtype is None:
+        return
+    ignored: list[str] = []
+    if vtype in ("ice", "hybrid"):
+        if getattr(args, "ev_range_mi", None) is not None:
+            ignored.append("--ev-range-mi (no plug-in battery)")
+        if getattr(args, "plug_in", None) is not None:
+            ignored.append("--plug-in (it does not plug in)")
+    if vtype == "bev" and getattr(args, "fuel_range_mi", None) is not None:
+        ignored.append("--fuel-range-mi (no fuel tank)")
+    for item in ignored:
+        print(f"warning: {item} is ignored for --vehicle-type {vtype}.", file=sys.stderr)
+
+
+def _check_fleet_out_dir(out_root: Path, driver_ids: list[str], clean: bool) -> None:
+    """Refuse to mix a new fleet with driver folders an earlier, larger run left in the same output folder."""
+    if not out_root.is_dir():
+        return
+    keep = set(driver_ids)
+    stale = sorted(
+        child for child in out_root.iterdir()
+        if child.is_dir() and re.fullmatch(r"driver_\d+", child.name) and child.name not in keep and (child / "schedule.json").exists()
+    )
+    if not stale:
+        return
+    names = ", ".join(c.name for c in stale[:6]) + (f" and {len(stale) - 6} more" if len(stale) > 6 else "")
+    if not clean:
+        raise ValueError(
+            f"Output folder {out_root} holds {len(stale)} driver folder(s) from an earlier fleet run that this run "
+            f"would not replace ({names}). Use a different --out, or pass --clean to delete them."
+        )
+    for child in stale:
+        shutil.rmtree(child)
+    print(f"Removed {len(stale)} driver folder(s) left by an earlier fleet run: {names}.", file=sys.stderr)
+
+
+def _whole_day_start(start_dt: datetime) -> datetime:
+    """Schedules cover whole days from 00:00; say so when --start-date carries a time of day."""
+    midnight = start_dt.replace(hour=0, minute=0, second=0, microsecond=0)
+    if start_dt != midnight:
+        print(
+            f"warning: the time of day in --start-date ({start_dt:%H:%M}) is ignored; "
+            f"the schedule starts at 00:00 on {midnight:%Y-%m-%d}.",
+            file=sys.stderr,
+        )
+    return midnight
 
 
 def _parse_formats(raw: str) -> tuple[str, ...]:
@@ -174,27 +263,37 @@ def _validate_common_args(args: argparse.Namespace) -> None:
         raise ValueError(f"--port must be in [1, 65535], got {args.port!r}.")
     if hasattr(args, "formats"):
         _parse_formats(args.formats)
+    _warn_ignored_vehicle_flags(args)
+
+
+_DWELL_UNIT_MIN: dict[str, float] = {
+    **dict.fromkeys(("h", "hr", "hrs", "hour", "hours"), 60.0),
+    **dict.fromkeys(("m", "min", "mins", "minute", "minutes"), 1.0),
+    **dict.fromkeys(("s", "sec", "secs", "second", "seconds"), 1.0 / 60.0),
+}
+_DWELL_PART_RE = re.compile(r"\s*([+-]?(?:\d+(?:\.\d*)?|\.\d+))\s*([a-z]+)\s*")
 
 
 def _parse_dwell_minutes(raw: str) -> float:
+    """Minutes from a dwell such as '25', '25m', '30 mins', '1.5h', '2hrs', '90s' or '1h30m'."""
     s = raw.strip().lower()
     if not s:
         raise ValueError("Empty stop dwell value.")
+    invalid = ValueError(
+        f"Invalid stop dwell {raw!r}: expected a duration such as '25m', '30 mins', '1.5h', '1h30m', '90s' or '0m'."
+    )
     try:
-        if s.endswith("hrs"):
-            val = float(s[:-3].strip()) * 60.0
-        elif s.endswith("hr"):
-            val = float(s[:-2].strip()) * 60.0
-        elif s.endswith("h"):
-            val = float(s[:-1].strip()) * 60.0
-        elif s.endswith("min"):
-            val = float(s[:-3].strip())
-        elif s.endswith("m"):
-            val = float(s[:-1].strip())
-        else:
-            val = float(s)
-    except ValueError as exc:
-        raise ValueError(f"Invalid stop dwell {raw!r}: expected minutes/hours (e.g. '25m', '1.5h', '0m').") from exc
+        val = float(s)  # a bare number is minutes
+    except ValueError:
+        val, pos, parts = 0.0, 0, 0
+        while pos < len(s):
+            m = _DWELL_PART_RE.match(s, pos)
+            if m is None or m.group(2) not in _DWELL_UNIT_MIN:
+                raise invalid from None
+            val += float(m.group(1)) * _DWELL_UNIT_MIN[m.group(2)]
+            pos, parts = m.end(), parts + 1
+        if parts == 0:
+            raise invalid from None
     if not math.isfinite(val):
         raise ValueError(f"Stop dwell must be finite, got {raw!r}.")
     if val < 0.0:
@@ -245,6 +344,12 @@ def parse_stop_spec(spec: str, region: RegionSpec, role: str = "stop") -> Waypoi
         if parts[1].lower() in _STOP_MODE_ALIASES:
             mode = _STOP_MODE_ALIASES[parts[1].lower()]
             explicit_mode = True
+        elif not any(ch.isdigit() for ch in parts[1]) and parts[1].lower() not in ("inf", "+inf", "-inf", "nan"):
+            # A word with no number in it was meant as a mode, not a dwell
+            raise ValueError(
+                f"Unknown stop mode {parts[1]!r} in {spec!r}. Valid: {sorted(set(_STOP_MODE_ALIASES.values()))} "
+                "(or give a dwell such as '25m')."
+            )
         else:
             dwell_min = _parse_dwell_minutes(parts[1])
     if len(parts) >= 3 and parts[2]:
@@ -303,10 +408,18 @@ def parse_stops_list(raw_stops: str, region: RegionSpec) -> list[WaypointStop]:
 
 def load_route_file(path: str | Path, default_region: str) -> tuple[RegionSpec, GeoPoint, list[WaypointStop], GeoPoint]:
     """Load a multi-stop itinerary JSON file."""
-    data = json.loads(Path(path).read_text())
+    try:
+        data = json.loads(Path(path).read_text())
+    except json.JSONDecodeError as exc:
+        raise ValueError(f"Route file {path} is not valid JSON: {exc}") from exc
+    if not isinstance(data, dict):
+        raise ValueError(f"Route file {path} must hold a JSON object with 'origin' and 'destination'.")
+    missing = [key for key in ("origin", "destination") if data.get(key) in (None, "")]
+    if missing:
+        raise ValueError(f"Route file {path} is missing required field(s): {', '.join(missing)}.")
     region = get_region(str(data.get("region", default_region)))
-    orig = parse_location(str(data["origin"]), region, "from")
-    dest = parse_location(str(data["destination"]), region, "to")
+    orig = _route_file_location(data["origin"], region, "from", path, "origin")
+    dest = _route_file_location(data["destination"], region, "to", path, "destination")
     stops: list[WaypointStop] = []
     for idx, item in enumerate(data.get("stops") or []):
         if isinstance(item, str):
@@ -314,7 +427,7 @@ def load_route_file(path: str | Path, default_region: str) -> tuple[RegionSpec, 
         elif isinstance(item, dict):
             if "location" not in item:
                 raise ValueError(f"Stop #{idx + 1} in route file {path} is missing required 'location' field.")
-            pt = parse_location(str(item["location"]), region, f"stop{idx + 1}")
+            pt = _route_file_location(item["location"], region, f"stop{idx + 1}", path, f"location of stop #{idx + 1}")
             explicit_mode = "mode" in item and item.get("mode") is not None
             if explicit_mode:
                 mode_raw = str(item["mode"]).strip().lower()
@@ -361,10 +474,41 @@ def load_route_file(path: str | Path, default_region: str) -> tuple[RegionSpec, 
     return region, orig, stops, dest
 
 
+def _anchor_key(anchor_id: str) -> str:
+    return re.sub(r"[\s\-]+", "_", anchor_id.strip().lower())
+
+
+def _route_file_location(value: object, region: RegionSpec, role: str, path: str | Path, what: str) -> GeoPoint:
+    """A route-file location: an anchor ID or 'lat,lon' string, a [lat, lon] pair, or a {"lat", "lon"} object."""
+    if isinstance(value, str):
+        return parse_location(value, region, role)
+    if isinstance(value, (list, tuple)) and len(value) == 2 and all(isinstance(v, (int, float)) and not isinstance(v, bool) for v in value):
+        return parse_location(f"{value[0]!r},{value[1]!r}", region, role)
+    if isinstance(value, dict):
+        lat = value.get("lat", value.get("latitude"))
+        lon = value.get("lon", value.get("lng", value.get("longitude")))
+        if isinstance(lat, (int, float)) and isinstance(lon, (int, float)) and not isinstance(lat, bool) and not isinstance(lon, bool):
+            pt = parse_location(f"{lat!r},{lon!r}", region, role)
+            updates = {k: str(value[k]) for k in ("id", "name") if value.get(k)}
+            return pt.model_copy(update=updates) if updates else pt
+    raise ValueError(
+        f"Invalid {what} {value!r} in route file {path}: expected an anchor ID, a 'lat,lon' string, "
+        'a [lat, lon] pair or a {"lat": ..., "lon": ...} object.'
+    )
+
+
 def parse_location(spec: str, region: RegionSpec, role: str) -> GeoPoint:
-    """Resolve an anchor ID or 'lat,lon' coordinate string into a GeoPoint."""
+    """Resolve an anchor ID or 'lat,lon' coordinate string into a GeoPoint.
+
+    Anchor IDs match regardless of case, surrounding spaces, or spaces/hyphens in place of underscores.
+    """
+    spec = spec.strip()
     if spec in region.anchors:
         return region.anchors[spec]
+    wanted = _anchor_key(spec)
+    for anchor_id, anchor in region.anchors.items():
+        if _anchor_key(anchor_id) == wanted:
+            return anchor
     parts = [s.strip() for s in spec.split(",")]
     if len(parts) == 2:
         try:
@@ -416,7 +560,7 @@ def _build_parser() -> argparse.ArgumentParser:
     tr.add_argument("--router", default="auto", choices=["auto", "osmnx", "osrm"], help="Routing engine ('auto' switches to cached OSRM for cross-country or out-of-region coords).")
     tr.add_argument("--datetime", dest="start_dt", default="2026-04-06T07:45", help="Departure ISO datetime (YYYY-MM-DDTHH:MM).")
     tr.add_argument("--region", default="metro_detroit_north", help="Region name.")
-    tr.add_argument("--style", default="moderate", choices=STYLE_CHOICES, help="Driver style or 'sample' (25/55/20% mix).")
+    tr.add_argument("--style", default="moderate", choices=STYLE_CHOICES, help="Driver style or 'sample' (25/55/20%% mix).")
     tr.add_argument("--traffic", default=None, choices=sorted(TRAFFIC_PROFILES), help="Traffic override (default: auto from time of day).")
     tr.add_argument("--weather", default="climatology", choices=WEATHER_CHOICES, help="Ambient temperature source.")
     tr.add_argument("--condition", default="dry", choices=CONDITION_CHOICES, help="Road-surface weather/friction condition (dry, rain, heavy_rain, snow, ice, auto).")
@@ -463,13 +607,14 @@ def _build_parser() -> argparse.ArgumentParser:
     rt.add_argument("--map", dest="make_map", action="store_true", help="Also generate offline map_view.html.")
     _add_vehicle_args(rt, default_vtype=None)
 
-    fl = sub.add_parser("fleet", help="Generate a multi-driver synthetic customer fleet (25/55/20% behavior mix).")
+    fl = sub.add_parser("fleet", help="Generate a multi-driver synthetic customer fleet (25/55/20%% behavior mix).")
     fl.add_argument("--region", default="metro_detroit_north", help="Region name.")
     fl.add_argument("--drivers", type=int, default=10, help="Number of drivers to generate.")
     fl.add_argument("--days", type=int, default=7, help="Number of days per driver.")
     fl.add_argument("--personas", default="", help="Optional comma-separated persona pool (default: all compatible with region).")
     fl.add_argument("--weather", default=None, choices=WEATHER_CHOICES, help="Ambient temp mode (default: date-driven climatology).")
     fl.add_argument("--condition", default="auto", choices=CONDITION_CHOICES, help="Road-surface weather condition (default: auto).")
+    fl.add_argument("--clean", action="store_true", help="Delete driver folders left in --out by an earlier fleet run with more drivers.")
     fl.add_argument("--towing-share", type=float, default=0.0, help="Fraction of fleet drivers towing trailers (0.0-1.0).")
     fl.add_argument("--elevation", default="auto", choices=["auto", "analytic", "opentopodata"], help="Elevation source.")
     fl.add_argument("--dt", type=float, default=0.05, help="Output sample step in seconds.")
@@ -489,7 +634,7 @@ def _build_parser() -> argparse.ArgumentParser:
     gen.add_argument("--weather", default=None, choices=WEATHER_CHOICES, help="Ambient temp mode (default: date-driven climatology).")
     gen.add_argument("--condition", default="dry", choices=CONDITION_CHOICES, help="Road-surface weather/friction condition.")
     gen.add_argument("--season", default=None, choices=sorted(SEASON_PRESETS), help="Optional fixed season preset override.")
-    gen.add_argument("--style", default=None, choices=STYLE_CHOICES, help="Override style or 'sample' from 25/55/20% fleet mix.")
+    gen.add_argument("--style", default=None, choices=STYLE_CHOICES, help="Override style or 'sample' from 25/55/20%% fleet mix.")
     gen.add_argument("--dt", type=float, default=0.05, help="Output sample step in seconds (default 0.05 = 50 ms).")
     gen.add_argument("--grade-unit", default="percent", choices=["percent", "fraction"], help="Grade unit in exported files.")
     gen.add_argument("--seed", type=int, default=83, help="Deterministic RNG seed.")
@@ -630,6 +775,8 @@ def _dispatch(args: argparse.Namespace) -> int:
                 f"Generated multi-stop trip ({' -> '.join(generated.manifest.ground_truth['waypoints'])}) via {provider.provider_name} | "
                 f"{len(trips)} legs ({sum(t.distance_km for t in trips):.1f} km) + {len(soaks)} stops"
             )
+            _warn_stopped_on_empty(generated.manifest.events)
+            _warn_weather_fallback(generated.manifest.ground_truth)
             print(f"Manifest written to {manifest_path}")
             if args.make_map:
                 map_prov = provider if isinstance(provider, OSMnxRouteProvider) else None
@@ -691,6 +838,7 @@ def _dispatch(args: argparse.Namespace) -> int:
                 "weather_condition": cycle.metadata["weather_condition"],
                 "road_friction_mu": cycle.metadata["road_friction_mu"],
                 "cold_soak_active": cycle.metadata["cold_soak_active"],
+                **_depletion_ground_truth(cycle),
             },
         )
         manifest = ScheduleManifest(
@@ -732,6 +880,8 @@ def _dispatch(args: argparse.Namespace) -> int:
             f"max {metrics['max_speed_kph']:.1f} kph | stops {int(metrics['stop_count'])} | "
             f"T={metrics['amb_temp_mean_c']:.1f} C{range_str}"
         )
+        _warn_stopped_on_empty(generated.manifest.events)
+        _warn_weather_fallback(generated.manifest.ground_truth)
         print(f"Manifest written to {manifest_path}")
         if args.make_map:
             map_prov = provider if isinstance(provider, OSMnxRouteProvider) else None
@@ -747,9 +897,12 @@ def _dispatch(args: argparse.Namespace) -> int:
             region_name=region.name,
         )
         persona_list = [p.strip() for p in args.personas.split(",") if p.strip()] or None
-        start_dt = _parse_iso_datetime(args.start_date, "--start-date")
+        start_dt = _whole_day_start(_parse_iso_datetime(args.start_date, "--start-date"))
         formats = _parse_formats(args.formats)
         vspec = _vehicle_from_args(args, always_build=False)
+        out_root = Path(args.out)
+        # Checked before the fleet is generated so a long run is not thrown away at the export step
+        _check_fleet_out_dir(out_root, [f"driver_{idx:03d}" for idx in range(1, args.drivers + 1)], clean=args.clean)
         fleet: GeneratedFleet = generate_fleet(
             region=region,
             route_provider=provider,
@@ -767,7 +920,6 @@ def _dispatch(args: argparse.Namespace) -> int:
             cache_dir=args.cache_dir,
             workers=args.workers,
         )
-        out_root = Path(args.out)
         out_root.mkdir(parents=True, exist_ok=True)
         for did, sched in fleet.schedules.items():
             export_schedule(
@@ -787,6 +939,9 @@ def _dispatch(args: argparse.Namespace) -> int:
             f"{sm['total_trips']} trips ({sm['total_distance_km']:.1f} km) | "
             f"charge stops={sm['total_charge_stops']} refuel stops={sm['total_refuel_stops']}"
         )
+        for did, sched in fleet.schedules.items():
+            _warn_stopped_on_empty(sched.manifest.events, label=f"{did} ")
+        _warn_weather_fallback(fleet.fleet_manifest.get("ground_truth") or fleet.fleet_manifest)
         print(f"Fleet manifest written to {fm_path}")
         return 0
 
@@ -877,6 +1032,8 @@ def _dispatch(args: argparse.Namespace) -> int:
                 + (f" | {s.charger_kw:.0f} kW" if s.plugged_in else "")
                 + (f" | source={sgt['station_source']}" if "station_source" in sgt else "")
             )
+        _warn_stopped_on_empty(generated.manifest.events)
+        _warn_weather_fallback(generated.manifest.ground_truth)
         print(f"Manifest written to {manifest_path}")
         if args.make_map:
             map_prov = provider if isinstance(provider, OSMnxRouteProvider) else None
@@ -891,7 +1048,7 @@ def _dispatch(args: argparse.Namespace) -> int:
             elevation=args.elevation,
             region_name=region.name,
         )
-        start_dt = _parse_iso_datetime(args.start_date, "--start-date")
+        start_dt = _whole_day_start(_parse_iso_datetime(args.start_date, "--start-date"))
         formats = _parse_formats(args.formats)
         vspec = _vehicle_from_args(args, always_build=False)
         generated = generate_schedule(
@@ -923,6 +1080,8 @@ def _dispatch(args: argparse.Namespace) -> int:
         plug_soaks = [s for s in soaks if s.plugged_in]
         total_km = sum(t.distance_km for t in trips)
         print(f"Generated {len(trips)} trips ({total_km:.1f} km total) and {len(soaks)} soaks ({len(plug_soaks)} plugged in)")
+        _warn_stopped_on_empty(generated.manifest.events)
+        _warn_weather_fallback(generated.manifest.ground_truth)
         print(f"Manifest written to {manifest_path}")
         return 0
 
@@ -1000,13 +1159,25 @@ def _dispatch(args: argparse.Namespace) -> int:
     return 1
 
 
+def _show_cli_warning(message, category, filename, lineno, file=None, line=None) -> None:
+    """Print library warnings as one plain `warning:` line instead of Python's file/line format."""
+    print(f"warning: {message}", file=sys.stderr)
+
+
 def main(argv: list[str] | None = None) -> int:
     args = _build_parser().parse_args(argv)
     try:
-        return _dispatch(args)
+        with warnings.catch_warnings():
+            warnings.simplefilter("always", ElevationFallbackWarning)
+            warnings.showwarning = _show_cli_warning
+            return _dispatch(args)
     except (ValueError, KeyError, FileNotFoundError, json.JSONDecodeError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2
+    except RuntimeError as exc:
+        # Internal failure (e.g. a generated cycle failed its own validation): report it without a traceback.
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
 
 
 if __name__ == "__main__":
