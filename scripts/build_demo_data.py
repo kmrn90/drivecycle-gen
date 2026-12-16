@@ -20,7 +20,7 @@ import numpy as np
 from drivecycle_gen.elevation import MetroDetroitTerrainProvider, OpenTopoDataProvider
 from drivecycle_gen.kinematics import synthesize_drive_cycle
 from drivecycle_gen.models import ScheduleManifest, TripEventRecord, WaypointStop
-from drivecycle_gen.personas import DEFAULT_PLUG_IN_MIX, FLEET_ARCHETYPES
+from drivecycle_gen.personas import DEFAULT_PLUG_IN_MIX, get_persona
 from drivecycle_gen.regions import get_region
 from drivecycle_gen.routing import OSMnxRouteProvider, OSRMRouteProvider
 from drivecycle_gen.scheduler import GeneratedSchedule, generate_fleet, generate_road_trip
@@ -30,6 +30,37 @@ from drivecycle_gen.web import _config_payload, serialize_fleet_for_ui, serializ
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from demo_fingerprint import backend_fingerprint  # noqa: E402
+
+
+# The sample fleet's drivers: one per Denver-area home, one of each routine. Listed rather than drawn at random,
+# so the published fleet always covers the metro area instead of whichever homes the seed happens to pick.
+SAMPLE_FLEET_DRIVERS = (
+    ("denver_mountain_weekender", "weekend_tripper"),  # Lakewood -> Denver Tech Center
+    ("denver_arvada_commuter", "standard_commuter"),  # Arvada -> Downtown Denver
+    ("denver_broomfield_commuter", "long_commuter"),  # Broomfield -> Boulder
+    ("denver_thornton_commuter", "shift_high_mileage"),  # Thornton -> Downtown Denver
+    ("denver_aurora_commuter", "remote_errand"),  # Aurora -> Denver Tech Center
+    ("denver_highlands_ranch_commuter", "habit_shift"),  # Highlands Ranch -> Denver Tech Center, then Downtown
+)
+
+
+def sample_fleet_anchors() -> list[dict[str, object]]:
+    """Each sample driver's routine, and where they live, work, shop and go at the weekend."""
+    mountain_trip = get_persona("denver_mountain_weekender").road_trip_legs
+    drivers: list[dict[str, object]] = []
+    for persona_name, routine in SAMPLE_FLEET_DRIVERS:
+        per = get_persona(persona_name)
+        drivers.append(
+            {
+                "archetype": routine,
+                "home_id": per.home_id,
+                "work_id": per.work_id,
+                "shift_work_id": "denver_downtown" if routine == "habit_shift" else None,
+                "errand_ids": per.errand_ids,
+                "road_trip_legs": per.road_trip_legs or mountain_trip,
+            }
+        )
+    return drivers
 
 
 def _run_trip_demo(
@@ -414,9 +445,9 @@ def main() -> None:
     co_fleet = generate_fleet(
         region=co_region,
         route_provider=co_prov,
-        n_drivers=6,
+        n_drivers=len(SAMPLE_FLEET_DRIVERS),
         days=7,
-        archetype_mix={k: float(v["default_pct"]) for k, v in FLEET_ARCHETYPES.items()},
+        driver_anchors=sample_fleet_anchors(),
         plug_in_mix=DEFAULT_PLUG_IN_MIX,
         towing_share=0.2,
         vehicle=co_veh,
@@ -430,7 +461,10 @@ def main() -> None:
     sample_fleet_payload = serialize_fleet_for_ui(
         co_fleet,
         co_region,
-        cli_command="drivecycle-gen fleet --region colorado_i70_corridor --drivers 6 --days 7 --start-date 2026-01-19 --segment midsize_suv --vehicle-type bev --ev-range-mi 280 --towing-share 0.20 --condition auto --dt 0.35",
+        cli_command=(
+            "drivecycle-gen fleet --region colorado_i70_corridor --drivers 6 --days 7 --start-date 2026-01-19 --segment midsize_suv --vehicle-type bev --ev-range-mi 280 --towing-share 0.20 --condition auto --dt 0.35"
+            "  # closest CLI command; not reproduced: the sample's fixed homes and routines and its plug-in mix"
+        ),
         router_used="OSMnx · Colorado I-70 Corridor",
     )
     # What the fleet was built with, so the page can set its controls to match what it shows

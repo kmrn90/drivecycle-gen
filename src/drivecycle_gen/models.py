@@ -247,7 +247,7 @@ class VehicleSpec(BaseModel):
             wh_per_mi = max(210.0, (f_n * 1609.344 / 3600.0) / 0.83 + 22.0)
             self.usable_ev_kwh = round((self.ev_range_mi * wh_per_mi) / 1000.0, 2)
         if self.vehicle_type in ("ice", "hybrid", "phev") and self.fuel_range_mi > 0.0 and self.usable_fuel_gal <= 0.0:
-            eff_mpg = 38.0 if self.vehicle_type in ("hybrid", "phev") else 26.0
+            eff_mpg = 38.0 if self.vehicle_type in ("hybrid", "phev") else 29.0
             self.usable_fuel_gal = round(self.fuel_range_mi / eff_mpg, 2)
         return self
 

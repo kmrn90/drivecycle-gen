@@ -85,6 +85,40 @@ python scripts/build_demo_data.py
 
 The build uses the local `cache/` directory and fetches any route or elevation data it does not have yet from the public OSRM and OpenTopoData services. `python scripts/demo_fingerprint.py --check` reports whether the committed file matches the current source; the test suite runs the same check, and the Pages workflow refuses to publish a file that does not match.
 
+## Checking the energy model against EPA tests
+
+`scripts/validate_epa_cycles.py` runs the energy model over EPA's city, highway and US06 speed traces with each certified car's own test weight and road load, and compares the result with the fuel economy EPA's laboratory tests measured (unadjusted, not the window-sticker figures). It needs four public EPA files, listed at the top of the script:
+
+```bash
+python scripts/validate_epa_cycles.py --test-cars cache/epa/26-testcar.xlsx --traces cache/epa
+```
+
+Results for model year 2026 (+ means the model uses more energy than the laboratory measured):
+
+| Cars | Test | Tested setups | Median error | Within 10% |
+|---|---|---|---|---|
+| Gasoline | City / highway / US06 | 757 / 757 / 165 | -1.3% / +0.4% / +0.8% | 63% / 81% / 84% |
+| Hybrid | City / highway / US06 | 123 / 123 / 90 | +1.7% / +0.7% / +3.9% | 75% / 98% / 87% |
+| Electric | City / highway | 56 / 56 | +3.8% / +4.9% | 61% / 93% |
+
+Gasoline and hybrid cars are calibrated per vehicle segment, so that each segment's cars, weighted by US sales, match the laboratory on the city and highway tests. A Mustang therefore counts for as much of the midsize segment as it sells. Gasoline engines get an efficiency scale and an idle fuel burn; hybrids get one efficiency scale for city speeds and one for highway speeds. Weighted by sales, over all segments:
+
+| Cars | Test | Average error | Sales within 10% |
+|---|---|---|---|
+| Gasoline | City / highway / US06 | +0.0% / +0.0% / +0.2% | 83% / 95% / 95% |
+| Hybrid | City / highway / US06 | +0.0% / +0.0% / +3.1% | 81% / 100% / 90% |
+
+Add `--sales` with a CSV of US sales by nameplate to repeat the fit; the sales file is not included.
+
+* City and highway were used for the fit, so those averages are not an independent check. US06 was not fitted. When each hybrid nameplate is left out of its own fit, the average error is +2.4% (city) and +0.7% (highway), with 66% and 99% of sales within 10%.
+* A segment stands for its typical car. Individual models still differ: a Mustang V8 uses more than the model says, an Accord less. Midsize and large cars vary most. Among hybrids, the truck, midsize SUV and three-row SUV segments vary most in the city: trucks mix car-based models (Maverick) with truck-based ones (Tundra, F-150).
+* Some hybrid segments rest on very few models: large cars on one (Crown), minivans and large SUVs on two each.
+* Truck-based hybrids are assumed to recover less braking energy (35%, and 48% for the truck segment's mix, against 68% for car-based hybrids). The tests do not show this figure separately. At a steady 25-40 mph, the model's large hybrid SUV uses slightly more fuel than its gasoline version.
+* Plug-in hybrids running on fuel use the hybrid calibration but were not part of the fit. The 12 tested use less than the model says: median error +6.1% (city), +7.7% (highway) and +11.2% (US06, 11 cars).
+* Makers rarely publish hybrid or heavy-duty shares. Where none was found, a nameplate sold both ways counts as half hybrid, and 62% of Ford, GM and Ram full-size pickup sales count as light-duty. The shares used are listed in `scripts/us_nameplates.py`.
+* The city test starts with a cold engine, which the model does not represent in mild weather.
+* The comparison covers energy use only, not how realistic the simulated driving is.
+
 ## License & Attribution
 
 * **Code:** [MIT License](LICENSE).
