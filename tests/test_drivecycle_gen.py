@@ -2966,7 +2966,7 @@ def test_physics_vehicle_energy_regen_idle_pack_temp_and_stop_on_empty() -> None
     assert abs(f_29 - f_31) / max(f_29, 1e-6) < 0.05
 
     # 5. Hybrid rolling 60 s regen cap holds identically at dt=0.01 s and dt=0.05 s (saturated 45 kW regen for 55 s)
-    v_hyb = build_vehicle_spec("large_suv", "hybrid")
+    v_hyb = build_vehicle_spec("large_suv", "hybrid", regen_efficiency=0.68)
     for dt_t in (0.05, 0.01):
         n_h = int(round(55.0 / dt_t)) + 1
         c_h = DriveCycle(
@@ -5919,7 +5919,7 @@ def test_regression_low_severity_web_findings(tmp_path: Path) -> None:
         if params["mode"] == "road-trip":
             assert " --no-overpass" in cmd
             assert (" --no-plug" in cmd) == (params["stop_mode"] in ("park", "refuel")), preset["preset_id"]
-    assert demo["sample_fleet"]["cli_command"].endswith("--dt 0.35")
+    assert "--dt 0.35  # closest CLI command; not reproduced:" in demo["sample_fleet"]["cli_command"]
 
     # W29: the oldest supported Python is tested, and the site is published only from a commit that passes.
     # The merge rule on main waits for a check named exactly "pytest".
@@ -6094,3 +6094,219 @@ def test_app_mode_stops_with_its_last_browser_window(tmp_path: Path, monkeypatch
         assert b"\r" not in (root / name).read_bytes()
     rules = (root / ".gitattributes").read_text().split("\n")
     assert {"*.bat      text eol=crlf", "*.command  text eol=lf", "*.sh       text eol=lf"} <= set(rules)
+
+
+def test_colorado_fleet_homes_are_spread_over_the_metro_area(tmp_path: Path) -> None:
+    """Colorado drivers live around Denver, not all in one Lakewood street, in the sample fleet and the UI alike."""
+    import json
+    from itertools import combinations
+
+    from drivecycle_gen.city_fleet import _haversine_km, expand_curated_fleet_region
+    from drivecycle_gen.personas import FLEET_ARCHETYPES, PERSONAS
+    from drivecycle_gen.regions import US_CROSS_COUNTRY
+    from drivecycle_gen.scheduler import _compatible_personas_for_region
+
+    homes = [a for a in COLORADO_I70_CORRIDOR.anchors.values() if a.location_type == "home"]
+    assert len(homes) >= 6
+    assert min(_haversine_km(a.lat, a.lon, b.lat, b.lon) for a, b in combinations(homes, 2)) > 8.0
+    # Every home has a built-in driver, who shops near home instead of across town
+    local = [PERSONAS[n] for n in _compatible_personas_for_region(COLORADO_I70_CORRIDOR)]
+    assert {p.home_id for p in local} == {h.id for h in homes}
+    for per in local:
+        home = COLORADO_I70_CORRIDOR.anchors[per.home_id]
+        shops = [COLORADO_I70_CORRIDOR.anchors[e] for e in per.errand_ids]
+        assert min(_haversine_km(home.lat, home.lon, s.lat, s.lon) for s in shops) < 10.0, per.name
+
+    # The published sample fleet: six drivers, six homes, one of each routine
+    root = Path(__file__).resolve().parents[1]
+    sample = json.loads((root / "docs" / "demo_data.json").read_text())["sample_fleet"]["fleet"]["drivers"]
+    assert {d["home_id"] for d in sample} == {h.id for h in homes[:6]} and len(sample) == 6
+    assert {d["archetype"] for d in sample} == set(FLEET_ARCHETYPES)
+
+    # A six-driver fleet started from the UI uses the same six homes
+    _, drivers, _ = expand_curated_fleet_region(
+        COLORADO_I70_CORRIDOR, n_drivers=6, rng=np.random.default_rng(3), cache_dir=tmp_path, use_overpass=False
+    )
+    assert [d["home_id"] for d in drivers] == [d["home_id"] for d in sample]
+
+    # More homes in Denver than in Detroit must not move the cross-country fleet, which starts from Detroit
+    _, _, summary = expand_curated_fleet_region(
+        US_CROSS_COUNTRY, n_drivers=6, rng=np.random.default_rng(3), cache_dir=tmp_path, use_overpass=False
+    )
+    assert abs(summary["center_lat"] - 42.5) < 0.2 and abs(summary["center_lon"] + 83.15) < 0.2
+
+
+def test_epa_validation_script_reads_the_lab_tests_correctly(tmp_path: Path) -> None:
+    """`scripts/validate_epa_cycles.py`: units, hybrids and unusable rows are sorted out before anything is compared."""
+    import importlib.util
+
+    import pytest
+
+    path = Path(__file__).resolve().parents[1] / "scripts" / "validate_epa_cycles.py"
+    spec = importlib.util.spec_from_file_location("validate_epa_cycles", path)
+    assert spec and spec.loader
+    val = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(val)
+
+    def row(car: str, test: str, fe: str, fuel: str = "61", derived: str = "No") -> dict[str, str]:
+        electric = fuel == "62"
+        return {
+            "Represented Test Veh Make": "X", "Represented Test Veh Model": car, "Test Vehicle ID": car,
+            "Test Veh Configuration #": "0", "RND_ADJ_FE": fe, "Equivalent Test Weight (lbs.)": "4000",
+            "Target Coef A (lbf)": "30", "Target Coef B (lbf/mph)": "0.1", "Target Coef C (lbf/mph**2)": "0.018",
+            "Analytically Derived FE?": derived, "Test Fuel Type Cd": fuel,
+            "Test Category": "CD" if electric else test, "Test Procedure Description": test if electric else "",
+        }
+
+    city, highway = "Charge Depleting UDDS", "Charge Depleting Highway"
+    tests = val.collect_tests([
+        row("gas", "FTP", "28"), row("gas", "FTP", "32"), row("gas", "HWY", "45"),
+        row("hybrid", "FTP", "60"), row("hybrid", "HWY", "58"),
+        row("unclear", "FTP", "40"), row("unclear", "HWY", "47"),
+        row("named hybrid", "FTP", "22"), row("named hybrid", "HWY", "30"),
+        row("calculated", "FTP", "30", derived="Yes"), row("calculated", "HWY", "45"),
+        row("mpge", city, "168.5", "62"), row("mpge", highway, "134.8", "62"),
+        row("kwh", city, "20", "62"), row("kwh", highway, "25", "62"),
+        row("placeholder", city, "999", "62"), row("placeholder", highway, "999", "62"),
+    ])
+    got = {(t["car"][2:], t["cycle"]): (t["powertrain"], round(t["measured"], 3)) for t in tests}
+    assert got == {
+        ("gas", "city"): ("ice", round((33.7 / 28 + 33.7 / 32) / 2, 3)), ("gas", "highway"): ("ice", round(33.7 / 45, 3)),
+        ("hybrid", "city"): ("hybrid", round(33.7 / 60, 3)), ("hybrid", "highway"): ("hybrid", round(33.7 / 58, 3)),
+        ("named hybrid", "city"): ("hybrid", round(33.7 / 22, 3)), ("named hybrid", "highway"): ("hybrid", round(33.7 / 30, 3)),
+        ("mpge", "city"): ("bev", 0.2), ("mpge", "highway"): ("bev", 0.25),
+        ("kwh", "city"): ("bev", 0.2), ("kwh", "highway"): ("bev", 0.25),
+    }
+
+    # A steady 36 mph for 100 s between two 10 s ramps is 1.1 miles; the wheel energy has a closed form
+    trace = tmp_path / "t.txt"
+    speeds = [3.6 * s for s in range(10)] + [36.0] * 101 + [36.0 - 3.6 * s for s in range(1, 11)]
+    trace.write_text("T.TXT\tTest\nTest Time, secs Target Speed, mph\n" + "".join(f"{i}\t{v:.1f}\n" for i, v in enumerate(speeds)))
+    cyc = val.load_trace(trace, 0.5)
+    miles = cyc.vel_mps.sum() * 0.5 / 1609.344
+    assert miles == pytest.approx(1.1, rel=1e-3)
+    kinetic_kwh = 1.04 * 0.5 * 4000 * 0.45359237 * (36.0 / 2.23693629) ** 2 / 3.6e6
+    assert val.wheel_energy_kwh_per_mi(cyc, 4000.0, 0.0, 0.0, 0.0) * miles == pytest.approx(kinetic_kwh, rel=1e-3)
+
+
+def test_gasoline_engines_are_calibrated_per_segment_and_tank_follows() -> None:
+    """Each segment has its own gasoline engine: big vehicles idle thirstier, and a tank still gives the rated range."""
+    from typing import get_args
+
+    import pytest
+
+    from drivecycle_gen.models import DriveCycle, VehicleSegment
+    from drivecycle_gen.vehicle import GASOLINE_ENGINE_CALIBRATION, build_vehicle_spec, estimate_cycle_energy
+
+    assert set(GASOLINE_ENGINE_CALIBRATION) == set(get_args(VehicleSegment))
+
+    def steady(mph: float, n: int = 601) -> DriveCycle:
+        return DriveCycle(
+            trip_id="steady", time_s=np.arange(n, dtype=float), vel_mps=np.full(n, mph / 2.23693629), accel_mps2=np.zeros(n),
+            grade_pct=np.zeros(n), ambient_temp_c=np.full(n, 20.0), dt_s=1.0, elevation_m=np.zeros(n),
+        )
+
+    idle_gal: dict[str, float] = {}
+    for segment, engine in GASOLINE_ENGINE_CALIBRATION.items():
+        ice = build_vehicle_spec(segment, "ice")
+        res = estimate_cycle_energy(steady(55.0), ice)
+        fuel_kw = res["trip_fuel_gal"] * 33.7 / (601 / 3600.0)
+        assert 0.28 <= (float(res["wheel_power_kw"][0]) + 0.3) / fuel_kw <= 0.33
+        # Rated range is mixed driving, so a steady 55 mph goes further on a tank, by about the same in every segment
+        assert 1.3 <= res["mpg"] * ice.usable_fuel_gal / ice.fuel_range_mi <= 1.5
+        # At cruising speeds a hybrid of the same segment still uses less fuel
+        for mph in (55.0, 65.0, 75.0):
+            hybrid_mpg = estimate_cycle_energy(steady(mph), build_vehicle_spec(segment, "hybrid"))["mpg"]
+            assert hybrid_mpg > estimate_cycle_energy(steady(mph), ice)["mpg"], (segment, mph)
+
+        idle_gal[segment] = estimate_cycle_energy(steady(0.0, 3601), ice)["trip_fuel_gal"]
+        accessories_kw = 0.3 / 0.20  # accessory load at the model's 20% floor for a standing engine
+        assert idle_gal[segment] == pytest.approx((engine.idle_fuel_kw + accessories_kw) * 3601 / 3600 / 33.7, abs=0.002)
+    assert idle_gal["compact_car"] < idle_gal["midsize_suv"] < idle_gal["light_duty_truck"]
+
+
+def test_hybrids_are_calibrated_per_segment_for_city_and_highway() -> None:
+    """The city figure applies at low speed, the highway one at high speed, and plug-ins running on fuel use the same."""
+    from typing import get_args
+
+    import pytest
+
+    from drivecycle_gen.models import VehicleSegment
+    from drivecycle_gen.vehicle import HYBRID_CALIBRATION, build_vehicle_spec, propulsion_efficiency_vs_speed
+
+    assert set(HYBRID_CALIBRATION) == set(get_args(VehicleSegment))
+    v = np.array([20.0, 40.0, 65.0, 90.0, 120.0]) / 3.6
+    per_segment = {s: propulsion_efficiency_vs_speed(v, "hybrid", s) for s in HYBRID_CALIBRATION}
+    ref = per_segment["compact_car"]
+    ref_cal = HYBRID_CALIBRATION["compact_car"]
+    for segment, cal in HYBRID_CALIBRATION.items():
+        ratio = per_segment[segment] / ref
+        assert ratio[:2] == pytest.approx(cal.city_efficiency_scale / ref_cal.city_efficiency_scale, rel=1e-6)
+        assert ratio[3:] == pytest.approx(cal.highway_efficiency_scale / ref_cal.highway_efficiency_scale, rel=1e-6)
+        assert min(ratio[1], ratio[3]) - 1e-9 <= ratio[2] <= max(ratio[1], ratio[3]) + 1e-9
+        assert propulsion_efficiency_vs_speed(v, "phev", segment) == pytest.approx(per_segment[segment])
+
+    # Truck-based hybrids recover less braking energy, unless the caller sets it
+    assert build_vehicle_spec("large_suv", "hybrid").regen_efficiency < build_vehicle_spec("compact_suv", "hybrid").regen_efficiency
+    assert build_vehicle_spec("large_suv", "hybrid", regen_efficiency=0.6).regen_efficiency == 0.6
+
+
+def test_epa_validation_weights_cars_by_sales() -> None:
+    """A car that sells ten times as much counts ten times as much, and the fit returns the engine that fits that mix."""
+    import importlib.util
+
+    import pytest
+
+    path = Path(__file__).resolve().parents[1] / "scripts" / "validate_epa_cycles.py"
+    spec = importlib.util.spec_from_file_location("validate_epa_cycles", path)
+    assert spec and spec.loader
+    val = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(val)
+
+    def segment(name: str, powertrain: str = "ice") -> str | None:
+        return val.nameplate_segment(name, powertrain)
+
+    assert segment("Ford F150 PICKUP 4WD") == "light_duty_truck"
+    assert segment("TOYOTA COROLLA CROSS") == "compact_suv" and segment("TOYOTA COROLLA XSE") == "compact_car"
+    assert segment("CHEVROLET CORVETTE E-RAY") is None and segment("Ferrari 296 GTB") is None
+    # The Sequoia is only sold as a hybrid
+    assert segment("TOYOTA SEQUOIA 4WD") is None and segment("TOYOTA SEQUOIA 4WD", "hybrid") == "large_suv"
+
+    def car(name: str, cycle: str, measured: float, predicted: float) -> dict[str, object]:
+        return {"car": name, "powertrain": "ice", "cycle": cycle, "measured": measured, "predicted": predicted}
+
+    now = val.GASOLINE_ENGINE_CALIBRATION["midsize_car"]
+    idle_per_kw = {"city": 0.015, "highway": 0.0005}
+    moving = {"city": 1.0, "highway": 0.7}  # fuel apart from idling, before any efficiency scale
+
+    def lab(scale: float, idle_kw: float, cycle: str) -> float:
+        return moving[cycle] / scale + idle_kw * idle_per_kw[cycle]
+
+    tests = []
+    for cyc in ("city", "highway"):
+        predicted = lab(now.efficiency_scale, now.idle_fuel_kw, cyc)
+        tests += [car("NISSAN ALTIMA SV", cyc, lab(1.2, 5.0, cyc), predicted), car("Ford Mustang", cyc, lab(0.9, 20.0, cyc), predicted)]
+        # One rare extreme version does not move the nameplate, whose middle version counts
+        tests += [car("Ford Mustang", cyc, lab(0.9, 20.0, cyc), predicted), car("Ford Mustang GTD", cyc, 9.0, predicted)]
+
+    only_altima = val.nameplate_results(tests, {"Nissan Altima": 50_000.0, "Ford Mustang": 1e-6})
+    assert val.fit_engine(only_altima, "midsize_car", idle_per_kw) == pytest.approx((1.2, 5.0), rel=1e-4)
+    mixed = val.nameplate_results(tests, {"Nissan Altima": 50_000.0, "Ford Mustang": 5_000.0})
+    scale, idle_kw = val.fit_engine(mixed, "midsize_car", idle_per_kw)
+    assert 1.0 / scale == pytest.approx((10 / 1.2 + 1 / 0.9) / 11, rel=1e-6) and idle_kw == pytest.approx((10 * 5.0 + 20.0) / 11, rel=1e-6)
+
+    # A nameplate sold both ways is split between its gasoline and its hybrid share (Honda: 44% of Accords are hybrids)
+    def hybrid(name: str, cycle: str, city_scale: float, highway_scale: float) -> dict[str, object]:
+        low, high = {"city": (0.5, 0.1), "highway": (0.1, 0.6)}[cycle]  # fuel at low and high speed, before any scale
+        return {**car(name, cycle, low / city_scale + high / highway_scale, low + high), "powertrain": "hybrid",
+                "low_speed": low, "high_speed": high}
+
+    both = [car("HONDA ACCORD", c, 1.0, 1.0) for c in moving] + [hybrid("HONDA ACCORD HYBRID", c, 0.8, 1.1) for c in moving]
+    for powertrain, weight in (("ice", 56.0), ("hybrid", 44.0)):
+        accord = val.nameplate_results(both, {"Honda Accord": 100.0}, powertrain)
+        assert [r["weight"] for r in accord] == pytest.approx([weight])
+
+    # The hybrid fit returns the two scales the cars were made with; a plug-in version does not count
+    assert val.fit_hybrid(accord) == pytest.approx((0.8, 1.1), rel=1e-6)
+    rav4 = [hybrid("TOYOTA RAV4 HYBRID AWD", c, 0.9, 1.0) for c in moving] + [hybrid("TOYOTA RAV4 PHEV AWD", c, 0.5, 0.5) for c in moving]
+    assert val.fit_hybrid(val.nameplate_results(rav4, {"Toyota RAV4": 1.0}, "hybrid")) == pytest.approx((0.9, 1.0), rel=1e-6)

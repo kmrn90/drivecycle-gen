@@ -119,6 +119,57 @@ def towing_road_load_coeffs(
 
 
 @dataclass(frozen=True)
+class GasolineEngineCalibration:
+    """How a segment's gasoline engines differ from the base efficiency curve."""
+
+    efficiency_scale: float  # multiplies the efficiency curve
+    idle_fuel_kw: float  # fuel burned standing still, fading out with speed
+
+
+# Fitted so that the gasoline cars of each segment, weighted by US sales, burn on average what EPA measured on the city
+# and highway tests (scripts/validate_epa_cycles.py --sales). Idle burn mostly follows engine size.
+GASOLINE_ENGINE_CALIBRATION: dict[VehicleSegment, GasolineEngineCalibration] = {
+    "compact_car": GasolineEngineCalibration(1.124, 3.8),
+    "midsize_car": GasolineEngineCalibration(1.051, 8.8),
+    "large_car": GasolineEngineCalibration(1.107, 4.7),
+    "compact_suv": GasolineEngineCalibration(1.143, 3.3),
+    "midsize_suv": GasolineEngineCalibration(1.133, 9.9),
+    "three_row_suv": GasolineEngineCalibration(1.107, 10.3),
+    "minivan": GasolineEngineCalibration(1.067, 14.9),
+    "large_suv": GasolineEngineCalibration(1.094, 17.7),
+    "light_duty_truck": GasolineEngineCalibration(1.121, 16.7),
+}
+
+
+@dataclass(frozen=True)
+class HybridCalibration:
+    """How a segment's hybrids (and plug-in hybrids once their charge is used) differ from the base efficiency curve."""
+
+    city_efficiency_scale: float  # up to 40 km/h
+    highway_efficiency_scale: float  # from 90 km/h; blended in between
+
+
+# Fitted like the gasoline engines, on the hybrids of each segment. Truck-based hybrids (Tundra, Sequoia, F-150) save far
+# less in the city than car-based ones, which is why the larger segments have a low city figure.
+HYBRID_CALIBRATION: dict[VehicleSegment, HybridCalibration] = {
+    "compact_car": HybridCalibration(1.049, 1.076),
+    "midsize_car": HybridCalibration(1.018, 1.076),
+    "large_car": HybridCalibration(0.938, 1.033),
+    "compact_suv": HybridCalibration(0.974, 1.045),
+    "midsize_suv": HybridCalibration(0.790, 1.067),
+    "three_row_suv": HybridCalibration(0.845, 1.052),
+    "minivan": HybridCalibration(0.905, 1.098),
+    "large_suv": HybridCalibration(0.650, 1.056),
+    "light_duty_truck": HybridCalibration(0.729, 1.057),
+}
+
+# Truck-based hybrids have one small motor next to a large engine, so they recover far less braking energy (taken as 35%)
+# than car-based ones (68%). By sales, trucks are a mix: the car-based Maverick is 40% of the segment's hybrids. An
+# assumption: EPA's tests do not separate braking energy from low-speed engine efficiency.
+HYBRID_REGEN_EFFICIENCY: dict[VehicleSegment, float] = {"large_suv": 0.35, "light_duty_truck": 0.48}
+
+
+@dataclass(frozen=True)
 class EPASegmentStats:
     """Certified MY2026 EPA road-load & test-weight summary for one vehicle segment."""
 
@@ -353,7 +404,7 @@ def build_vehicle_spec(
         ev_rng = 0.0
         fl_rng = st.default_fuel_range_mi if fuel_range_mi is None else float(fuel_range_mi)
         cad = "never"
-        reg_eff = 0.68 if regen_efficiency is None else float(regen_efficiency)
+        reg_eff = HYBRID_REGEN_EFFICIENCY.get(segment, 0.68) if regen_efficiency is None else float(regen_efficiency)
         reg_cap_kw = 45.0
         reg_60s_kwh = 0.50  # Top-of-charge protection: disable regen once rolling 60 s capture hits 0.5 kWh
         reg_soc_cut = 1.01
@@ -367,8 +418,18 @@ def build_vehicle_spec(
         reg_soc_cut = 1.01
 
     usable_ev_kwh = round((ev_rng * _nominal_wh_per_mi(a, b, c, eff=0.83)) / 1000.0, 2) if ev_rng > 0.0 else 0.0
-    fuel_eff = 0.33 if vehicle_type in ("hybrid", "phev") else 0.23
-    usable_fuel_gal = round((fl_rng * _nominal_wh_per_mi(a, b, c, eff=fuel_eff)) / (1000.0 * GASOLINE_KWH_PER_GAL), 2) if fl_rng > 0.0 else 0.0
+    # The tank follows from the rated range, so it uses the same engine calibration as the fuel burn
+    if vehicle_type in ("hybrid", "phev"):
+        # In mixed city/highway driving about 47% of the fuel is burned at city speeds
+        hybrid = HYBRID_CALIBRATION[segment]
+        fuel_wh_per_mi = _nominal_wh_per_mi(a, b, c, eff=0.33) * (
+            0.47 / hybrid.city_efficiency_scale + 0.53 / hybrid.highway_efficiency_scale
+        )
+    else:
+        # 0.23 already covers a 7.1 kW idle burn; in mixed city/highway driving each further kW costs 8.3 Wh/mi.
+        engine = GASOLINE_ENGINE_CALIBRATION[segment]
+        fuel_wh_per_mi = _nominal_wh_per_mi(a, b, c, eff=0.23 * engine.efficiency_scale) + 8.3 * (engine.idle_fuel_kw - 7.1)
+    usable_fuel_gal = round((fl_rng * fuel_wh_per_mi) / (1000.0 * GASOLINE_KWH_PER_GAL), 2) if fl_rng > 0.0 else 0.0
 
     return VehicleSpec(
         segment=segment,
@@ -397,8 +458,8 @@ def build_vehicle_spec(
     )
 
 
-def propulsion_efficiency_vs_speed(v_mps: np.ndarray, mode: VehicleType) -> np.ndarray:
-    """Speed-dependent drive efficiency curve for BEV/EV, Hybrid, and Conventional ICE."""
+def propulsion_efficiency_vs_speed(v_mps: np.ndarray, mode: VehicleType, segment: VehicleSegment = "midsize_suv") -> np.ndarray:
+    """Speed-dependent drive efficiency curve for BEV/EV, Hybrid, and Conventional ICE (the last two calibrated per `segment`)."""
     v_kph = np.clip(v_mps * 3.6, 0.0, 150.0)
     if mode == "bev":
         # Electric traction: ~76% at low creep, ~86% peak 50-100 kph, ~83% at 130+ kph
@@ -409,11 +470,13 @@ def propulsion_efficiency_vs_speed(v_mps: np.ndarray, mode: VehicleType) -> np.n
         # Atkinson hybrid: strong city/suburban (~34-37%), slight dip at high highway speeds (~30%)
         knots_v = np.array([0.0, 15.0, 45.0, 80.0, 115.0, 145.0])
         knots_e = np.array([0.30, 0.34, 0.36, 0.35, 0.32, 0.29])
-        return np.interp(v_kph, knots_v, knots_e)
-    # Conventional ICE: low city efficiency (~14-19%), best at steady highway cruise (~28-30%)
+        cal = HYBRID_CALIBRATION[segment]
+        fuel_scale = np.interp(v_kph, [40.0, 90.0], [1.0 / cal.city_efficiency_scale, 1.0 / cal.highway_efficiency_scale])
+        return np.interp(v_kph, knots_v, knots_e) / fuel_scale
+    # Conventional ICE: low city efficiency (~14-25%), best at steady highway cruise (~30-32%)
     knots_v = np.array([0.0, 15.0, 40.0, 75.0, 105.0, 145.0])
     knots_e = np.array([0.13, 0.17, 0.22, 0.27, 0.29, 0.25])
-    return np.interp(v_kph, knots_v, knots_e)
+    return GASOLINE_ENGINE_CALIBRATION[segment].efficiency_scale * np.interp(v_kph, knots_v, knots_e)
 
 
 def cold_road_load_multiplier(
@@ -652,8 +715,9 @@ def estimate_cycle_energy(
 
     # Precompute efficiency and dynamic powertrain-specific HVAC / accessory power arrays
     ev_eff_arr = propulsion_efficiency_vs_speed(v, "bev")
-    hyb_eff_arr = propulsion_efficiency_vs_speed(v, "hybrid")
-    ice_eff_arr = propulsion_efficiency_vs_speed(v, "ice")
+    hyb_eff_arr = propulsion_efficiency_vs_speed(v, "hybrid", vehicle.segment)
+    ice_eff_arr = propulsion_efficiency_vs_speed(v, "ice", vehicle.segment)
+    ice_idle_kw = GASOLINE_ENGINE_CALIBRATION[vehicle.segment].idle_fuel_kw
     aux_kw_arr = hvac_aux_power_kw(
         amb_c,
         vehicle_type=vehicle.vehicle_type,
@@ -829,8 +893,8 @@ def estimate_cycle_energy(
                 depleted_dist_m += step_dist_m
                 depleted_time_s += dt_i
         else:
-            # Conventional ICE: smooth low-speed idle/parasitic fuel burn (~7.1 kW at standstill, fading smoothly over creep)
-            idle_kw = 7.1 * math.exp(-vi / 3.5)
+            # Conventional ICE: smooth low-speed idle/parasitic fuel burn (full at standstill, fading smoothly over creep)
+            idle_kw = ice_idle_kw * math.exp(-vi / 3.5)
             prop_kw = (max(0.0, pw) / float(ice_eff_arr[i])) + (aux_i / max(0.20, float(ice_eff_arr[i]))) + idle_kw
             fuel_kwh = prop_kw * dt_h
             actual_fuel_kwh = min(fuel_rem_kwh, fuel_kwh)

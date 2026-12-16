@@ -902,6 +902,9 @@ def expand_curated_fleet_region(
             a for a in base_region.anchors.values() if a.location_type in ("work", "errand")
         ]
         if core:
+            # One metro only: the cross-country region has homes in Detroit and in Denver, and the middle of
+            # all of them moves from one to the other with how many homes each has
+            core = [a for a in core if _haversine_km(core[0].lat, core[0].lon, a.lat, a.lon) <= _METRO_ANCHOR_KM]
             c_lat = float(np.median([a.lat for a in core]))
             c_lon = float(np.median([a.lon for a in core]))
         else:
