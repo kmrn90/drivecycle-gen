@@ -45,6 +45,7 @@ class MetroDetroitTerrainProvider(ElevationProvider):
         if reference_elevation_m is not None and not all(
             lat_min <= lat <= lat_max and lon_min <= lon <= lon_max for lat, lon in coords
         ):
+            _LAST_LOOKUP.substitute = "flat"
             if not getattr(self, "_warned_outside", False):
                 self._warned_outside = True  # once per provider, i.e. per run
                 warnings.warn(
@@ -68,6 +69,20 @@ class MetroDetroitTerrainProvider(ElevationProvider):
             )
             elevs[i] = base + roll
         return elevs
+
+
+# What this thread's latest elevation lookup used in place of real data, or None (see `Route.elevation_substitute`)
+_LAST_LOOKUP = threading.local()
+
+
+def reset_lookup_substitute() -> None:
+    """Forget this thread's previous elevation lookup."""
+    _LAST_LOOKUP.substitute = None
+
+
+def lookup_substitute() -> str | None:
+    """Stand-in terrain used since `reset_lookup_substitute()`: "flat", "detroit", "explicit", or None."""
+    return getattr(_LAST_LOOKUP, "substitute", None)
 
 
 class ElevationFallbackWarning(UserWarning):
@@ -234,6 +249,7 @@ class OpenTopoDataProvider(ElevationProvider):
                     "substitute terrain applies outside Metro Detroit; retry later, pass a fallback provider, "
                     "or give a reference elevation."
                 )
+        _LAST_LOOKUP.substitute = kind
         self._count("fallback")
         with self._state_lock:
             first = kind not in self._warned

@@ -49,7 +49,13 @@ from drivecycle_gen.routing import (
     region_crosses_antimeridian,
     waypoints_span_km,
 )
-from drivecycle_gen.scheduler import GeneratedFleet, GeneratedSchedule, generate_fleet, generate_road_trip
+from drivecycle_gen.scheduler import (
+    GeneratedFleet,
+    GeneratedSchedule,
+    _depletion_ground_truth,
+    generate_fleet,
+    generate_road_trip,
+)
 from drivecycle_gen.stations import CURATED_STATIONS, StationFinder
 from drivecycle_gen.vehicle import EPA_VEHICLE_SEGMENTS, build_vehicle_spec, trailer_lbs_to_load_factor
 from drivecycle_gen.weather import get_corridor_temperature_model, get_temperature_model
@@ -204,6 +210,44 @@ def _traffic_color_idx(ratio: float) -> int:
     return 3
 
 
+# Map colour index of road that was planned but not driven (0-3 are the traffic colours)
+_NOT_DRIVEN_IDX = 4
+
+
+def _split_segs_at_km(
+    segs: list[tuple[list[Any], int]], driven_km: float, planned_km: float
+) -> tuple[list[tuple[list[Any], int]], list[tuple[list[Any], int]]]:
+    """Cut a route's map lines where the car stopped, `driven_km` into a route of `planned_km`."""
+    def _len(a: Any, b: Any) -> float:
+        return math.hypot(float(b[0]) - float(a[0]), (float(b[1]) - float(a[1])) * math.cos(math.radians(float(a[0]))))
+
+    total = sum(_len(a, b) for coords, _ in segs for a, b in zip(coords, coords[1:]))
+    # Measured as a share of the line: its points are simplified, so it is a little shorter than the road
+    left = total * min(1.0, driven_km / planned_km) if planned_km > 0.0 else 0.0
+    driven: list[tuple[list[Any], int]] = []
+    rest: list[tuple[list[Any], int]] = []
+    for coords, color in segs:
+        if rest:  # past the stop
+            rest.append((coords, color))
+            continue
+        cut: int | None = None
+        for i, (a, b) in enumerate(zip(coords, coords[1:])):
+            step = _len(a, b)
+            if step > left:
+                cut = i
+                break
+            left -= step
+        if cut is None:
+            driven.append((coords, color))
+            continue
+        a, b = coords[cut], coords[cut + 1]
+        f = left / _len(a, b)
+        mid = (float(a[0]) + f * (float(b[0]) - float(a[0])), float(a[1]) + f * (float(b[1]) - float(a[1])))
+        driven.append(([*coords[: cut + 1], mid], color))
+        rest.append(([mid, *coords[cut + 1 :]], color))
+    return driven, rest
+
+
 def serialize_schedule_for_ui(
     sched: GeneratedSchedule,
     title: str,
@@ -211,8 +255,14 @@ def serialize_schedule_for_ui(
     *,
     max_points: int = _MAX_PROFILE_POINTS,
     dedupe_map_legs: bool = False,
+    destination_name: str = "",
 ) -> dict[str, Any]:
-    """Pack a single-trip or multi-leg GeneratedSchedule into a compact JSON payload for the Studio UI."""
+    """Pack a single-trip or multi-leg GeneratedSchedule into a compact JSON payload for the Studio UI.
+
+    `ran_empty` lists the trips on which the battery or tank ran out before the destination, and
+    `elevation_substitute` names the stand-in terrain if real elevation data was missing for any of them: the
+    page must be able to say so instead of presenting such a run as an ordinary one.
+    """
     trips = [e for e in sched.manifest.events if isinstance(e, TripEventRecord)]
     soaks = [e for e in sched.manifest.events if isinstance(e, SoakEventRecord)]
     region = REGIONS.get(sched.manifest.region)
@@ -240,6 +290,8 @@ def serialize_schedule_for_ui(
     chg_kw_all: list[float] = []
     refuel_all: list[int] = []
     stops_out: list[dict[str, Any]] = []
+    ran_empty: list[dict[str, Any]] = []
+    elevation_substitute: str | None = None
 
     cum_dist_km = 0.0
     cum_time_s = 0.0
@@ -269,11 +321,32 @@ def serialize_schedule_for_ui(
             # Merge adjacent same-color road segments for compact map rendering
             leg_pair = (str(gt.get("origin_id", "")), str(gt.get("destination_id", "")))
             emit_map_segs = not (dedupe_map_legs and leg_pair in seen_leg_pairs)
-            seen_leg_pairs.add(leg_pair)
+            shortfall = _depletion_ground_truth(cyc)
+            map_segs: list[tuple[list[Any], int]] = [
+                (seg.get("coords") or [], _traffic_color_idx(float(seg.get("traffic_ratio", 1.0))))
+                for seg in cyc.route_segments_summary
+            ]
+            if shortfall:
+                # The road beyond the place where the car stopped was not driven: drawn apart, or left out
+                # of a fleet driver's map (where a later trip over the same road draws it)
+                driven, not_driven = _split_segs_at_km(map_segs, float(shortfall["driven_km"]), float(shortfall["planned_route_km"]))
+                map_segs = driven if dedupe_map_legs else driven + [(c, _NOT_DRIVEN_IDX) for c, _ in not_driven]
+                ran_empty.append(
+                    {
+                        "trip_id": trip_rec.trip_id,
+                        "energy": "charge" if str(cyc.metadata.get("vehicle_type", "bev")) == "bev" else "fuel",
+                        "at_km": round(cum_dist_km + float(shortfall["driven_km"]), 2),
+                        "leg_driven_km": round(float(shortfall["driven_km"]), 2),
+                        "leg_planned_km": round(float(shortfall["planned_route_km"]), 2),
+                        "lat": shortfall.get("stopped_lat"),
+                        "lon": shortfall.get("stopped_lon"),
+                    }
+                )
+            else:
+                seen_leg_pairs.add(leg_pair)
+            elevation_substitute = elevation_substitute or cyc.metadata.get("elevation_substitute")
             if emit_map_segs:
-                for seg in cyc.route_segments_summary:
-                    c_idx = _traffic_color_idx(float(seg.get("traffic_ratio", 1.0)))
-                    coords = seg.get("coords") or []
+                for coords, c_idx in map_segs:
                     if len(coords) < 2:
                         continue
                     flat: list[float] = []
@@ -526,6 +599,9 @@ def serialize_schedule_for_ui(
         "mode": sched.manifest.ground_truth.get("mode", "trip"),
         "cli_command": cli_command,
         "summary": summary,
+        "destination_name": destination_name,
+        "ran_empty": ran_empty,
+        "elevation_substitute": elevation_substitute,
         "legs": leg_records,
         "stops": stops_out,
         "anchors": anchors_in_region,
@@ -975,7 +1051,7 @@ class _StudioState:
                 + f" --dt {sched.manifest.dt_s:g}"
                 + _cli_tail(body, load_factor=load_factor, trailer_lbs=trailer_lbs, trailer_type=trailer_type, cadence=cadence)
             )
-            payload = serialize_schedule_for_ui(sched, title=f"{orig.name} → {dest.name}", cli_command=cmd)
+            payload = serialize_schedule_for_ui(sched, title=f"{orig.name} → {dest.name}", cli_command=cmd, destination_name=dest.name)
             payload["router_used"] = router_used
             payload["run_id"] = self._remember_run(sched, cli_reg)
             if progress is not None:
@@ -1069,6 +1145,7 @@ class _StudioState:
             single,
             title=f"{orig.name} → {dest.name}",
             cli_command=cmd,
+            destination_name=dest.name,
         )
         payload["router_used"] = router_used
         payload["run_id"] = self._remember_run(single, cli_reg)
@@ -1186,6 +1263,7 @@ class _StudioState:
             sched,
             title=f"{orig.name} → {dest.name}",
             cli_command=cmd,
+            destination_name=dest.name,
         )
         payload["run_id"] = self._remember_run(sched, cli_reg)
         payload["router_used"] = router_used
@@ -1257,9 +1335,11 @@ class _StudioState:
                     rng=np.random.default_rng(seed),
                     cache_dir=self.cache_dir,
                     use_overpass=use_ov,
+                    check_roads=True,  # its trips are routed online anyway
                 )
             provider = self.get_provider("us_cross_country", router="osrm")
-            router_used = f"OSRM + Real POIs ({poi_summary.get('poi_source', 'osm_photon')})"
+            poi_src = str(poi_summary.get("poi_source", "osm_photon"))
+            router_used = "OSRM + invented places" if poi_src == "synthetic" else f"OSRM + Real POIs ({poi_src})"
             flt_start = 15.0
             cli_region_str = None  # a city fleet is built from live place data: the CLI has no command for it
         else:

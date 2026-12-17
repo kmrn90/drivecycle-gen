@@ -23,6 +23,8 @@ from drivecycle_gen.elevation import (
     MetroDetroitTerrainProvider,
     OpenTopoDataProvider,
     compute_smoothed_grades,
+    lookup_substitute,
+    reset_lookup_substitute,
 )
 from drivecycle_gen.cachefile import read_json_cache, write_json_cache
 from drivecycle_gen.models import GeoPoint, RegionSpec, Route, RouteSegment, RoutingCostConfig
@@ -293,11 +295,31 @@ def _turn_and_signal_penalty_s(
     return sig_p + turn_p
 
 
-def _route_elevations(provider: ElevationProvider, coords: list[tuple[float, float]], region: RegionSpec) -> np.ndarray:
-    """Node elevations for a route; tells a DEM provider the region's altitude in case it must substitute terrain."""
+def _route_elevations(
+    provider: ElevationProvider, coords: list[tuple[float, float]], region: RegionSpec
+) -> tuple[np.ndarray, str | None]:
+    """Node elevations for a route, and what stood in for real data if the service did not answer (or None).
+
+    Tells a DEM provider the region's altitude in case it must substitute terrain.
+    """
+    reset_lookup_substitute()
     if isinstance(provider, (OpenTopoDataProvider, MetroDetroitTerrainProvider)):
-        return provider.get_elevations(coords, reference_elevation_m=region.reference_elevation_m)
-    return provider.get_elevations(coords)
+        elevs = provider.get_elevations(coords, reference_elevation_m=region.reference_elevation_m)
+    else:
+        elevs = provider.get_elevations(coords)
+    return elevs, lookup_substitute()
+
+
+def _largest_connected_part(G: nx.MultiDiGraph) -> nx.MultiDiGraph:
+    """The part of a street graph where every point can be reached from every other.
+
+    The edge of a downloaded box cuts roads off: some can then only be left, or only be reached. A home placed
+    next to one had no way back, and the whole fleet failed with "No drivable route".
+    """
+    if len(G.nodes) <= 100:
+        return G
+    scc = max(nx.strongly_connected_components(G), key=len)
+    return G if len(scc) == len(G.nodes) else G.subgraph(scc).copy()
 
 
 class RouteProvider(ABC):
@@ -329,6 +351,7 @@ class RouteProvider(ABC):
         if len(waypoints) == 2:
             return self.route(waypoints[0], waypoints[1], region, weight=weight, rng=rng)
         all_segs: list[RouteSegment] = []
+        elev_substitute: str | None = None
         total_dist = 0.0
         est_dur = 0.0
         for a, b in zip(waypoints[:-1], waypoints[1:]):
@@ -346,6 +369,7 @@ class RouteProvider(ABC):
                     update={"turn_angle_deg": round(abs(signed), 2), "signed_turn_deg": round(signed, 2)}
                 )
             all_segs.extend(sub.segments)
+            elev_substitute = elev_substitute or sub.elevation_substitute
             total_dist += sub.total_distance_m
             est_dur += sub.estimated_duration_s
         if not all_segs:
@@ -358,6 +382,7 @@ class RouteProvider(ABC):
             total_distance_m=round(total_dist, 2),
             estimated_duration_s=round(est_dur, 2),
             segments=all_segs,
+            elevation_substitute=elev_substitute,
         )
 
 
@@ -485,10 +510,6 @@ class OSMnxRouteProvider(RouteProvider):
             lambda ox: ox.graph_from_bbox(bbox=bbox, custom_filter=hwy_filter, simplify=True, retain_all=True),
             single_tile=True,
         )
-        # Keep the largest strongly-connected component so every corridor anchor/stop is reachable
-        if len(G.nodes) > 100:
-            scc = max(nx.strongly_connected_components(G), key=len)
-            G = G.subgraph(scc).copy()
         return G
 
     def ensure_graph(self, region: RegionSpec, force_download: bool = False) -> nx.MultiDiGraph:
@@ -522,12 +543,14 @@ class OSMnxRouteProvider(RouteProvider):
                 G = self._run_with_overpass_mirrors(
                     lambda o: o.graph_from_bbox(bbox=bbox, network_type="drive", simplify=True)
                 )
-            G = self._enrich_graph_speeds(G)
+            G = self._enrich_graph_speeds(_largest_connected_part(G))
             # Saved under a temporary name first: the file gets its real name only once it is complete
             part_path = path.with_name(path.name + ".part")
             ox.save_graphml(G, part_path)
             os.replace(part_path, path)
 
+        # Not only before saving: street graphs cached by earlier versions were not trimmed
+        G = _largest_connected_part(G)
         if not self._has_travel_times(G):
             G = self._enrich_graph_speeds(G)
         self._graphs[region.name] = G
@@ -762,7 +785,7 @@ class OSMnxRouteProvider(RouteProvider):
             entry_bearings.append(b_in)
             exit_bearings.append(b_out)
 
-        node_elevs = _route_elevations(self.elevation_provider, coords, region)
+        node_elevs, elev_substitute = _route_elevations(self.elevation_provider, coords, region)
         tunnel_flags: list[bool] = []
         bridge_flags: list[bool] = []
         struct_flags: list[bool] = []
@@ -861,8 +884,10 @@ class OSMnxRouteProvider(RouteProvider):
             total_distance_m=round(total_dist, 2),
             estimated_duration_s=round(est_time, 2),
             segments=segments,
+            elevation_substitute=elev_substitute,
         )
-        if cache_key is not None:
+        if cache_key is not None and route.elevation_substitute is None:
+            # A route on stand-in terrain is not kept: the next run asks for the real elevation again
             self._route_cache[cache_key] = route
         return route
 
@@ -878,10 +903,13 @@ def _infer_osrm_highway_type(
 
     A step is the road driven AFTER its maneuver. "on ramp" / "off ramp" steps are the ramp itself, but a
     "merge" step is the road merged onto (the freeway), and a "fork" step is whichever branch was taken,
-    which is a ramp only when it is short, slow, and carries no route number.
+    which is a ramp only when it is short, slow, and carries no route number. OSRM also folds a ramp into the
+    freeway it leads to when both carry the same name: an "on ramp" step can be I-80 for the next 600 miles.
     """
     ref_u = (ref or "").upper()
-    is_ramp = maneuver_type in ("on ramp", "off ramp")
+    is_ramp = maneuver_type in ("on ramp", "off ramp") and (
+        distance_m is None or distance_m < 5000.0 or (distance_m < 10_000.0 and avg_speed_mps < 23.0)
+    )
     if maneuver_type == "fork" and not ref_u.strip():
         is_ramp = avg_speed_mps < 24.6 and (distance_m is None or distance_m < 5000.0)
     if "motorway" in classes or re.search(r"\bI[-\s]?\d+", ref_u):
@@ -1165,7 +1193,7 @@ class OSRMRouteProvider(RouteProvider):
         struct_flags = [bool(rec["is_struct"]) for rec in sub_records]
         hw_types = [str(rec["hw"]) for rec in sub_records]
 
-        raw_elevs = _route_elevations(self.elevation_provider, node_coords, region)
+        raw_elevs, elev_substitute = _route_elevations(self.elevation_provider, node_coords, region)
         smooth_elevs, grades_pct = compute_smoothed_grades(
             seg_lengths,
             raw_elevs,
@@ -1236,6 +1264,7 @@ class OSRMRouteProvider(RouteProvider):
             total_distance_m=round(total_dist, 2),
             estimated_duration_s=round(est_time, 2),
             segments=segments,
+            elevation_substitute=elev_substitute,
         )
 
     def route(
@@ -1266,7 +1295,8 @@ class OSRMRouteProvider(RouteProvider):
             return hit
         payload = self._fetch_osrm_json(waypoints)
         route = self._build_route_from_osrm(waypoints, region, payload, rng=rng)
-        if cache_key is not None:
+        if cache_key is not None and route.elevation_substitute is None:
+            # A route on stand-in terrain is not kept: the next run asks for the real elevation again
             self._route_cache[cache_key] = route
         return route
 

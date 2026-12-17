@@ -9,7 +9,7 @@ import os
 import re
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, Literal, NamedTuple
 
 import numpy as np
 import requests
@@ -18,7 +18,7 @@ from drivecycle_gen.cachefile import read_json_cache, write_json_cache
 from drivecycle_gen.geocoding import reverse_geocode
 from drivecycle_gen.models import GeoPoint, RegionSpec
 from drivecycle_gen.personas import FLEET_ARCHETYPES, sample_weighted_key
-from drivecycle_gen.progress import check_active_cancelled, get_active_progress
+from drivecycle_gen.progress import check_active_cancelled, get_active_progress, sleep_or_cancel
 from drivecycle_gen.regions import REGIONS
 from drivecycle_gen.stations import OVERPASS_URLS, StationFinder
 from drivecycle_gen.weather import climate_reference_elevation_m
@@ -227,6 +227,188 @@ def _sample_feasible_land_point(
     ang = float(rng.uniform(0.0, 2.0 * math.pi))
     cand_lat, cand_lon = _offset_latlon(center_lat, center_lon, rad_km * 0.35, ang)
     return cand_lat, cand_lon, ""
+
+
+# Most points the public OSRM table service takes in one request
+_TABLE_MAX_POINTS = 100
+
+
+class _RoadLeg(NamedTuple):
+    """The drive to a point: whether it is sensible for the distance, its length, and the road at its end."""
+
+    ok: bool
+    km: float
+    lat: float
+    lon: float
+    road: str
+
+
+def _road_legs(
+    sources: list[tuple[float, float]],
+    destinations: list[tuple[float, float]],
+    cache_dir: Path | str,
+    max_snap_m: float = 650.0,
+) -> list[list[_RoadLeg]] | None:
+    """Drives from every source to every destination, by road; None when the routing service does not answer.
+
+    A drive is not `ok` when there is no road, when the point is farther than `max_snap_m` from one, or when the
+    way is far too long or slow for the straight-line distance: across a bay with no bridge, or by ferry.
+    """
+    out: list[list[_RoadLeg]] = [[] for _ in sources]
+    if not sources or not destinations:
+        return out
+    base = (os.environ.get("DRIVECYCLE_OSRM_URL") or "https://router.project-osrm.org").rstrip("/")
+    n_src = len(sources)
+    step = max(1, _TABLE_MAX_POINTS - n_src)
+    for lo in range(0, len(destinations), step):
+        check_active_cancelled()
+        part = destinations[lo : lo + step]
+        coords = ";".join(f"{lon:.5f},{lat:.5f}" for lat, lon in [*sources, *part])
+        key = hashlib.sha256(f"{base}|{n_src}|{coords}".encode()).hexdigest()[:20]
+        cache_file = Path(cache_dir) / "osrm" / f"table_{key}.json"
+        table = read_json_cache(cache_file)
+        if not isinstance(table, dict):
+            params = {
+                "annotations": "duration,distance",
+                "sources": ";".join(str(i) for i in range(n_src)),
+                "destinations": ";".join(str(n_src + i) for i in range(len(part))),
+            }
+            for wait_s in (0.0, 2.0):
+                try:
+                    if wait_s:
+                        sleep_or_cancel(wait_s)
+                    resp = requests.get(f"{base}/table/v1/driving/{coords}", params=params, timeout=(3.0, 15.0))
+                    table = resp.json() if resp.ok else None
+                except (requests.RequestException, ValueError):
+                    return None
+                if resp.status_code not in (429, 502, 503, 504):
+                    break
+            if not (
+                isinstance(table, dict)
+                and table.get("code") == "Ok"
+                and all(len(table.get(k) or []) == n_src for k in ("distances", "durations"))
+                and len(table.get("destinations") or []) == len(part)
+            ):
+                return None
+            try:
+                cache_file.parent.mkdir(parents=True, exist_ok=True)
+                write_json_cache(cache_file, table)
+            except OSError:
+                pass
+        for i, (s_lat, s_lon) in enumerate(sources):
+            for k, (d_lat, d_lon) in enumerate(part):
+                metres, seconds, wp = table["distances"][i][k], table["durations"][i][k], table["destinations"][k]
+                line_km = _haversine_km(s_lat, s_lon, d_lat, d_lon)
+                km = math.inf if metres is None or seconds is None else float(metres) / 1000.0
+                ok = (
+                    km <= 2.0 * line_km + 8.0
+                    and float(seconds) / 60.0 <= 1.8 * line_km + 12.0
+                    and float(wp.get("distance") or 0.0) <= max_snap_m
+                )
+                w_lon, w_lat = wp.get("location") or (d_lon, d_lat)
+                out[i].append(_RoadLeg(ok, km, round(float(w_lat), 5), round(float(w_lon), 5), str(wp.get("name") or "").strip()))
+    return out
+
+
+def _reachable(
+    refs: list[tuple[float, float]], pts: list[tuple[float, float]], cache_dir: Path | str, max_snap_m: float = 650.0
+) -> list[_RoadLeg] | None:
+    """One leg per point, `ok` only when the drive to it is sensible from every reference point."""
+    legs = _road_legs(refs, pts, cache_dir, max_snap_m=max_snap_m)
+    if legs is None:
+        return None
+    return [legs[0][k]._replace(ok=all(row[k].ok for row in legs)) for k in range(len(pts))]
+
+
+def _drop_unreachable(centre: tuple[float, float], places: list[dict[str, Any]], cache_dir: Path | str) -> list[dict[str, Any]]:
+    """The places with a sensible drive from the city centre (all of them when that cannot be told)."""
+    legs = _reachable([centre], [(float(p["lat"]), float(p["lon"])) for p in places], cache_dir)
+    return [p for p, leg in zip(places, legs or []) if leg.ok] or places
+
+
+def _move_to_reachable_land(
+    refs: list[tuple[float, float]],
+    rad_km: float,
+    role: Literal["home", "work", "store"],
+    rng: np.random.Generator,
+    places: list[dict[str, Any]],
+    good_land: list[tuple[float, float]],
+    cache_dir: Path | str,
+    **land_use: Any,
+) -> None:
+    """Put made-up `places` on the road nearest them, and move those with no sensible drive from `refs`.
+
+    A point beside a road is not enough: that road can be on the far side of a bay, hours away by land.
+    New spots are tried over the whole area first, then beside land known to be reachable (`good_land`).
+    """
+    movable = [p for p in places if p.get("invented")]
+    legs = _reachable(refs, [(p["lat"], p["lon"]) for p in movable], cache_dir)
+    if legs is None:
+        return
+    placed = [(float(p["lat"]), float(p["lon"])) for p in places if not p.get("invented")]
+
+    def _settle(p: dict[str, Any], leg: _RoadLeg) -> bool:
+        on_highway = role == "home" and bool(_NON_RESIDENTIAL_ROAD_RE.search(leg.road))
+        if not leg.ok or on_highway or not _is_land_use_compatible(leg.lat, leg.lon, role, existing_same=placed, **land_use):
+            return False
+        p.update({"lat": leg.lat, "lon": leg.lon, "road": leg.road})
+        placed.append((leg.lat, leg.lon))
+        return True
+
+    bad = [p for p, leg in zip(movable, legs) if not _settle(p, leg)]
+    seeds = [*good_land, *placed] or [refs[0]]
+    for attempt in range(5):
+        if not bad:
+            return
+        spots_each = max(1, min(4, (_TABLE_MAX_POINTS - len(refs)) // len(bad)))
+        spots = [
+            _sample_feasible_land_point(
+                refs[0][0], refs[0][1], rad_km, role, rng,
+                land_seeds=seeds, existing_same=placed, use_osrm=False, near_known_land=attempt >= 2, **land_use,
+            )[:2]
+            for _ in range(spots_each * len(bad))
+        ]
+        legs = _reachable(refs, spots, cache_dir)
+        if legs is None:
+            return
+        still_bad = []
+        for k, p in enumerate(bad):
+            if not any(_settle(p, leg) for leg in legs[k * spots_each : (k + 1) * spots_each]):
+                still_bad.append(p)
+        bad = still_bad
+
+
+def _reachable_excursion(
+    centre: tuple[float, float],
+    spot: tuple[float, float],
+    bearing: float,
+    rng: np.random.Generator,
+    cache_dir: Path | str,
+    fallback: tuple[float, float],
+) -> tuple[float, float]:
+    """`spot` on its nearest road, or another day-trip destination when there is no sensible drive to it.
+
+    `fallback` is used where no road leads far out of town, as in Juneau.
+    """
+    legs = _reachable([centre], [spot], cache_dir, max_snap_m=3000.0)
+    for attempt in range(6):
+        if legs is None:
+            return spot
+        good = next((leg for leg in legs if leg.ok), None)
+        if good is not None:
+            return good.lat, good.lon
+        # Look to the same side first, then all around and closer in (an island may be smaller than a day trip)
+        spread = 0.7 if attempt < 2 else math.pi
+        shrink = 0.8 ** max(0, attempt - 1)
+        spots = [
+            _offset_latlon(
+                *centre, float(rng.uniform(62.0, 92.0)) * shrink, bearing + float(rng.uniform(-spread, spread))
+            )
+            for _ in range(16)
+        ]
+        legs = _reachable([centre], spots, cache_dir, max_snap_m=3000.0)
+    good = next((leg for leg in legs or [] if leg.ok), None)
+    return (good.lat, good.lon) if good is not None else fallback
 
 
 def _snap_to_road_osrm(lat: float, lon: float, timeout_s: float = 4.0) -> tuple[float, float]:
@@ -538,13 +720,19 @@ def build_city_fleet_region(
     rng: np.random.Generator | None = None,
     cache_dir: Path | str = "cache",
     use_overpass: bool = True,
+    check_roads: bool | None = None,
 ) -> tuple[RegionSpec, list[dict[str, Any]], dict[str, Any]]:
     """Build a dynamic `RegionSpec` with real named offices, stores, and homes for any city on Earth.
 
     `dispersion` (1..10) controls how many distinct residential areas and offices/stores are sampled
     across `radius_km`. Setting `dispersion_mode="residential_only"` disperses homes across the metro
     area while assigning commuters to a single shared workplace.
+
+    `check_roads` asks the routing service for the drives between places, so that nobody is given a home, an
+    office or a store on the far side of water with no bridge. It follows `use_overpass` unless set.
     """
+    if check_roads is None:
+        check_roads = use_overpass
     rng = rng or np.random.default_rng(42)
     disp = int(np.clip(int(dispersion), 1, 10))
     disp_mode: Literal["both", "residential_only"] = (
@@ -567,6 +755,22 @@ def build_city_fleet_region(
     workplaces = list(pois.get("workplaces") or [])
     stores = list(pois.get("stores") or [])
     neighborhoods = list(pois.get("neighborhoods") or [])
+    centre = (float(center_lat), float(center_lon))
+    check_roads = check_roads and _road_legs([centre], [centre], cache_dir) is not None
+    # Made-up points are checked all together further down. Without that they are looked up one by one.
+    check_singly = use_overpass and not check_roads
+    if check_roads:
+        if disp_mode == "residential_only" and isinstance(shared_workplace, dict) and None not in (
+            shared_workplace.get("lat"), shared_workplace.get("lon")
+        ):
+            # A workplace the user picked across the water from the city centre: its staff live on its side
+            picked = (float(shared_workplace["lat"]), float(shared_workplace["lon"]))
+            leg = _reachable([centre], [picked], cache_dir, max_snap_m=3000.0)
+            if leg is not None and not leg[0].ok:
+                centre = picked
+        if prog is not None:
+            prog.report(60.0, f"Checking the roads between places in {city_name}…", force=True)
+        workplaces, stores, neighborhoods = (_drop_unreachable(centre, g, cache_dir) for g in (workplaces, stores, neighborhoods))
 
     # Shuffle deterministically with rng so repeated seeds reproduce exact assignments
     if workplaces:
@@ -596,10 +800,11 @@ def build_city_fleet_region(
         wlat, wlon, _ = _sample_feasible_land_point(
             center_lat, center_lon, rad_km, "work", rng,
             land_seeds=land_seeds, existing_same=existing_w,
-            use_osrm=(use_overpass and idx_w < 14), near_known_land=use_overpass,
+            use_osrm=(check_singly and idx_w < 14), near_known_land=check_singly,
         )
         workplaces.append({
             "name": f"{short_city} {dir_labels[idx_w % len(dir_labels)]} Business Park",
+            "invented": True,
             "lat": wlat,
             "lon": wlon,
             "category": "office",
@@ -613,10 +818,11 @@ def build_city_fleet_region(
         slat, slon, _ = _sample_feasible_land_point(
             center_lat, center_lon, rad_km, "store", rng,
             land_seeds=land_seeds, existing_same=existing_s,
-            use_osrm=(use_overpass and idx_s < 14), near_known_land=use_overpass,
+            use_osrm=(check_singly and idx_s < 14), near_known_land=check_singly,
         )
         stores.append({
             "name": f"{short_city} {store_fallbacks[idx_s % len(store_fallbacks)]}",
+            "invented": True,
             "lat": slat,
             "lon": slon,
             "category": "retail",
@@ -637,6 +843,19 @@ def build_city_fleet_region(
     else:
         work_hubs = workplaces[: min(target_works, len(workplaces))]
     store_hubs = stores[: min(target_stores, len(stores))]
+
+    home_refs = [centre]
+    if check_roads:
+        real_land = [(float(p["lat"]), float(p["lon"])) for p in (workplaces + stores + neighborhoods) if not p.get("invented")]
+        for role, hubs in (("work", work_hubs), ("store", store_hubs)):
+            _move_to_reachable_land([centre], rad_km, role, rng, hubs, real_land, cache_dir)  # type: ignore[arg-type]
+        land_seeds = [*real_land, *((float(p["lat"]), float(p["lon"])) for p in (*work_hubs, *store_hubs))]
+        if disp_mode == "residential_only" and work_hubs:
+            # Homes must also reach the shared workplace, unless that itself is cut off from the city centre
+            shared_pt = (float(work_hubs[0]["lat"]), float(work_hubs[0]["lon"]))
+            leg = _reachable([centre], [shared_pt], cache_dir)
+            if leg is not None and leg[0].ok:
+                home_refs.append(shared_pt)
 
     anchors: dict[str, GeoPoint] = {}
     work_ids: list[str] = []
@@ -674,6 +893,9 @@ def build_city_fleet_region(
 
     # Create 2 regional weekend excursion anchors (~65-95 km out) with real reverse-geocoded town names when online
     excursion_ids: list[str] = []
+    far_place = max(
+        ((anchors[pid].lat, anchors[pid].lon) for pid in [*store_ids, *work_ids]), key=lambda q: _haversine_km(*centre, *q)
+    )
     base_bearings = [float(rng.uniform(0.0, math.pi)), float(rng.uniform(math.pi, 2.0 * math.pi))]
     for i, brg in enumerate(base_bearings, start=1):
         check_active_cancelled()
@@ -681,6 +903,9 @@ def build_city_fleet_region(
         ename = f"{short_city} Regional Excursion {i}"
         if use_overpass:
             elat, elon = _snap_to_road_osrm(elat, elon)
+        if check_roads:
+            elat, elon = _reachable_excursion(centre, (elat, elon), brg, rng, cache_dir, fallback=far_place)
+        if use_overpass:
             try:
                 rev = reverse_geocode(elat, elon, cache_dir=cache_dir, timeout_s=3.5)
                 if rev and rev.get("short_name"):
@@ -713,6 +938,7 @@ def build_city_fleet_region(
         )
     ]
     home_hub_ids: list[str] = []
+    homes: list[dict[str, Any]] = []
     for h_i in range(n_home_hubs):
         check_active_cancelled()
         hid = f"home_{h_i + 1:02d}"
@@ -727,18 +953,20 @@ def build_city_fleet_region(
                     hlat, hlon = cand_la, cand_lo
                     break
             hname = f"Home ({nb['name']})"
+            made_up = False
         else:
+            made_up = True
             hlat, hlon, road_nm = _sample_feasible_land_point(
                 center_lat, center_lon, rad_km, "home", rng,
                 land_seeds=land_seeds, workplaces=wp_dicts, stores=st_dicts,
                 shared_workplace=shared_wp_dict, existing_same=placed_homes,
-                use_osrm=(use_overpass and h_i < 24), near_known_land=use_overpass,
+                use_osrm=(check_singly and h_i < 24), near_known_land=check_singly,
             )
             if road_nm and any(ch.isalpha() for ch in road_nm):
                 hname = f"Home ({road_nm})"
             else:
                 hname = f"Home ({short_city} {dir_labels[h_i % len(dir_labels)]} #{h_i + 1})"
-                if use_overpass and h_i < 8:
+                if check_singly and h_i < 8:
                     try:
                         rev = reverse_geocode(hlat, hlon, cache_dir=cache_dir, timeout_s=2.5)
                         sn = str((rev or {}).get("short_name") or "").strip()
@@ -747,15 +975,45 @@ def build_city_fleet_region(
                     except Exception:
                         pass
         placed_homes.append((hlat, hlon))
-        anchors[hid] = GeoPoint(
-            id=hid,
-            name=hname,
-            lat=round(hlat, 5),
-            lon=round(hlon, 5),
+        homes.append({"id": hid, "name": hname, "lat": hlat, "lon": hlon, "invented": made_up})
+
+    if check_roads:
+        _move_to_reachable_land(
+            home_refs, rad_km, "home", rng, homes, land_seeds, cache_dir,
+            workplaces=wp_dicts, stores=st_dicts, shared_workplace=shared_wp_dict,
+        )
+    for h_i, hm in enumerate(homes):
+        if hm.get("road"):
+            hm["name"] = f"Home ({hm['road']})"
+        anchors[hm["id"]] = GeoPoint(
+            id=hm["id"],
+            name=hm["name"],
+            lat=round(hm["lat"], 5),
+            lon=round(hm["lon"], 5),
             location_type="home",
             charger_kw=7.2,
         )
-        home_hub_ids.append(hid)
+        home_hub_ids.append(hm["id"])
+
+    # The drive from each home to each office, store and excursion, when the routing service can tell
+    legs_by_pair: dict[tuple[str, str], _RoadLeg] = {}
+    if check_roads:
+        place_ids = [*work_ids, *store_ids, *excursion_ids]
+        legs = _road_legs(
+            [(anchors[h].lat, anchors[h].lon) for h in home_hub_ids],
+            [(anchors[p].lat, anchors[p].lon) for p in place_ids],
+            cache_dir,
+        )
+        for hid, row in zip(home_hub_ids, legs or []):
+            legs_by_pair.update({(hid, pid): leg for pid, leg in zip(place_ids, row)})
+
+    def _nearest_first(hid: str, ids: list[str]) -> list[str]:
+        """Places by driving distance from a home, without those that have no sensible drive (if any has one)."""
+        if not legs_by_pair:
+            h = anchors[hid]
+            return sorted(ids, key=lambda pid: _haversine_km(h.lat, h.lon, anchors[pid].lat, anchors[pid].lon))
+        by_road = sorted(ids, key=lambda pid: legs_by_pair[(hid, pid)].km)
+        return [pid for pid in by_road if legs_by_pair[(hid, pid)].ok] or by_road
 
     arch_defaults = {k: float(v["default_pct"]) for k, v in FLEET_ARCHETYPES.items()}
     driver_anchors: list[dict[str, Any]] = []
@@ -786,10 +1044,7 @@ def build_city_fleet_region(
         hlat, hlon = hub_pt.lat, hub_pt.lon
 
         # Sort workplaces by distance from this driver's home
-        w_by_dist = sorted(
-            work_ids,
-            key=lambda wid: _haversine_km(hlat, hlon, anchors[wid].lat, anchors[wid].lon),
-        )
+        w_by_dist = _nearest_first(hid, work_ids)
         if arch == "long_commuter" and len(w_by_dist) >= 2:
             chosen_work = str(rng.choice(w_by_dist[-max(2, len(w_by_dist) // 2) :]))
         else:
@@ -801,11 +1056,9 @@ def build_city_fleet_region(
         shift_work = next((w for w in reversed(w_by_dist) if w != chosen_work), chosen_work)
 
         # Pick 3 nearest real stores for errands
-        s_by_dist = sorted(
-            store_ids,
-            key=lambda sid: _haversine_km(hlat, hlon, anchors[sid].lat, anchors[sid].lon),
-        )
+        s_by_dist = _nearest_first(hid, store_ids)
         chosen_stores = s_by_dist[:3]
+        day_trips = [e for e in excursion_ids if (hid, e) not in legs_by_pair or legs_by_pair[(hid, e)].ok] or excursion_ids
 
         driver_anchors.append(
             {
@@ -814,7 +1067,7 @@ def build_city_fleet_region(
                 "work_id": chosen_work,
                 "shift_work_id": shift_work,
                 "errand_ids": chosen_stores,
-                "road_trip_legs": [excursion_ids[idx % len(excursion_ids)]],
+                "road_trip_legs": [day_trips[idx % len(day_trips)]],
             }
         )
 
@@ -848,6 +1101,9 @@ def build_city_fleet_region(
         "dispersion_mode": disp_mode,
         "n_home_hubs": len(home_hub_ids),
         "n_work_hubs": len(work_ids),
+        # Offices and stores made up to fill the fleet where map data had too few, or did not answer
+        "n_invented_places": sum(1 for p in (*work_hubs, *store_hubs) if p.get("invented")),
+        "n_places": len(work_ids) + len(store_ids),
         "shared_workplace": anchors[work_ids[0]].name if (disp_mode == "residential_only" and work_ids) else None,
         "homes": home_pois_out,
         "workplaces": [
@@ -953,6 +1209,7 @@ def expand_curated_fleet_region(
 
     # Build workplace pool: curated first, then real OSM offices inside bbox
     work_ids: list[str] = [a.id for a in base_works]
+    w_fb = 0  # offices invented because too few are known
     if disp_mode == "residential_only":
         if isinstance(shared_workplace, dict) and shared_workplace.get("lat") is not None and shared_workplace.get("lon") is not None:
             sw_lat = float(shared_workplace["lat"])
@@ -995,7 +1252,6 @@ def expand_curated_fleet_region(
         # Ensure high dispersion still generates distinct office zones inside the region even if offline
         office_labels = ["North", "South", "East", "West", "Midtown", "Tech Park", "Commerce", "Plaza", "Corporate", "Center"]
         short_lbl = city_label.split(",")[0].strip() or "Metro"
-        w_fb = 0
         while len(work_ids) < target_works:
             wid = f"disp_work_{len(work_ids) + 1:02d}"
             ang = (w_fb / max(1, target_works)) * 2.0 * math.pi + float(rng.uniform(-0.25, 0.25))
@@ -1147,6 +1403,9 @@ def expand_curated_fleet_region(
         "dispersion_mode": disp_mode,
         "n_home_hubs": len(home_hub_ids),
         "n_work_hubs": len(work_ids),
+        # Offices and stores made up to fill the fleet where map data had too few, or did not answer
+        "n_invented_places": w_fb,
+        "n_places": len(work_ids) + len(store_ids),
         "shared_workplace": anchors[work_ids[0]].name if (disp_mode == "residential_only" and work_ids) else None,
         "homes": home_pois_out,
         "workplaces": [

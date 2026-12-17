@@ -1180,4 +1180,15 @@ def stop_cycle_on_depletion(
             "fuel_shortfall_gal": depletion_result["fuel_shortfall_gal"],
         }
     )
+    if stopped.elevation_m is not None and len(stopped.elevation_m):
+        # The climb that was driven, not the climb of the whole planned route
+        climb = np.diff(stopped.elevation_m)
+        stopped.metadata.update(
+            {
+                "elev_min_m": round(float(np.min(stopped.elevation_m)), 1),
+                "elev_max_m": round(float(np.max(stopped.elevation_m)), 1),
+                "elevation_gain_m": round(float(np.sum(np.maximum(0.0, climb))), 1),
+                "elevation_loss_m": round(float(np.sum(np.maximum(0.0, -climb))), 1),
+            }
+        )
     return stopped

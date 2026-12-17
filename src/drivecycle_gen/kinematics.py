@@ -1317,6 +1317,9 @@ def synthesize_drive_cycle(
         crosswind_mps=cw_arr,
         route_segments_summary=seg_summaries,
     )
+    if route.elevation_substitute:
+        # Only present when it applies: the grades of this trip are not those of the real road
+        cycle.metadata["elevation_substitute"] = route.elevation_substitute
     out = cycle.resample(dt_out_s)
     if prog is not None:
         prog.report(90.0, "Integrating vehicle road-load & range…")

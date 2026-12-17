@@ -793,7 +793,11 @@ class StationFinder:
         kind: StationKind = "ev_dc_fast",
         max_detour_km: float = 15.0,
     ) -> list[StationRecord]:
-        """Automatically discover evenly spaced real charging/refueling stations along `route`."""
+        """Evenly spaced charging/refueling stops along `route`.
+
+        Real stations where one is known near the target point, otherwise a generic highway stop on the route
+        itself: leaving the stop out would send the vehicle past it without charging or refueling.
+        """
         total_km = route.total_distance_m / 1000.0
         if stop_interval_km <= 0.0 or total_km < stop_interval_km * 1.15:
             return []
@@ -819,7 +823,20 @@ class StationFinder:
             st = self.find_nearest(lat_t, lon_t, kind=kind, max_radius_km=max_detour_km)
             if st is None and max_detour_km < 35.0:
                 st = self.find_nearest(lat_t, lon_t, kind=kind, max_radius_km=35.0)
-            if st is not None and st.id not in seen_ids:
-                seen_ids.add(st.id)
-                stops.append(st)
+            if st is None or st.id in seen_ids:
+                if not 0 < best_idx < len(pts) - 1:
+                    continue  # no route node between the ends to stop at
+                label = {"ev_dc_fast": "DC Fast", "fuel": "Fuel"}.get(kind, "Service")
+                n = len(stops) + 1
+                st = StationRecord(
+                    id=f"corridor_interval_{n}",
+                    name=f"Highway {label} Stop {n}",
+                    lat=lat_t,
+                    lon=lon_t,
+                    station_type=("fuel" if kind == "fuel" else "ev_dc_fast"),
+                    power_kw=(0.0 if kind == "fuel" else 150.0),
+                    source="generic",
+                )
+            seen_ids.add(st.id)
+            stops.append(st)
         return stops

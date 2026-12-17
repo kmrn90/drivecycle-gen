@@ -33,6 +33,9 @@ const NAMES = [
   'markPinsChanged', 'loadFleetPreset', 'switchMode', 'rerenderActiveForUnits',
   // the low-severity web findings (W26-W31)
   'KM_TO_MI', 'MI_TO_KM', 'isImp', 'distUnit', 'convDistKm', 'fmtDist', 'fmtSignedPct', 'drawChartHeader',
+  // typed places and result notices
+  'escHtml', 'resolveTypedPlace', 'resolveTypedPlaces', 'resolveSharedWorkplacePt', 'routeNotices', 'elevationNotice', 'driversRanEmpty',
+  'fleetNotices', 'renderNotices', '_haversineKm', 'dropScenarioStops', 'keepScenarioStop', 'pinMoved',
   'distInputGet', 'distInputSet', 'evRangeMiFromUi', 'setEvRangeUi', 'autoStopsKmFromUi', 'setAutoStopsUi',
   'syncDistanceInputUnits', 'setUnitSystem', 'cliNum', 'handleGlobalEscape', 'mapHoverBound', 'bindLayerHoverOnce',
 ];
@@ -50,7 +53,7 @@ var originPt = null, destPt = null, customStops = [], pinsDirty = false, ptIdx =
 var selectedFleetDriverId = null, mapGl = null, mapGlReady = false, mapUseFallback = true;
 var zoomMinF = 0.0, zoomMaxF = 1.0, routeControlsSnapshot = null;
 var unitSystem = 'imperial', pickingTarget = null, mapPopup = { remove() {} }, __cancels = [];
-var __calls = [], __downloads = [], __fetchStatus = 404, __controls = {};
+var __toggled = {}, __calls = [], __downloads = [], __fetchStatus = 404, __controls = {};
 function __option(value, textContent) { return { value, textContent, disabled: false }; }
 __controls.fleetExportFmtSel = {
   value: 'csv_zip',
@@ -63,7 +66,7 @@ __controls.fleetExportFmtSel = {
 function $(id) {
   if (!__controls[id]) {
     const el = { value: '', checked: false, textContent: '', title: '', hidden: false, disabled: false, dataset: {}, querySelector: () => ({}) };
-    el.classList = { add: () => { el.hidden = true; }, remove: () => { el.hidden = false; }, contains: () => el.hidden };
+    el.classList = { add: () => { el.hidden = true; }, remove: () => { el.hidden = false; }, contains: () => el.hidden, toggle: (_c, on) => { __toggled[id] = on; } };
     __controls[id] = el;
   }
   return __controls[id];
@@ -71,6 +74,9 @@ function $(id) {
 async function fetch(url) { __calls.push('fetch ' + url); return { ok: __fetchStatus === 200, status: __fetchStatus, json: async () => ({}), blob: async () => new Blob(['x']) }; }
 function downloadBlob(blob, name) { __downloads.push({ name, blob }); }
 function cancelActiveSimulation(msg) { __cancels.push(msg); }
+var scenarioStops = null, fleetCenterPt = null, fleetSharedWorkPt = null, fleetLocMode = 'city', __places = {}, __lookups = [];
+async function fetchGeocode(q) { __lookups.push(q); return __places[q.toLowerCase()] || []; }
+function updateFleetControlVisibility() {}
 function setPickingTarget(v) { pickingTarget = v; }
 function syncModeUI() {}
 function highlightPills() {}
@@ -229,6 +235,61 @@ const scenario = `
   for (let i = 0; i < 7; i++) { bindLayerHoverOnce('stops-circle', () => {}); bindLayerHoverOnce('fleet-pois-circle', () => {}); }
   out.hover_handlers = registered;
   mapGl = null;
+
+  // ---- Places typed without picking a suggestion ----
+  isLive = true; activeMode = 'road-trip';
+  __places = { 'memphis, tn': [{ short_name: 'Memphis, Tennessee', lat: 35.15, lon: -90.05 }, { short_name: 'Memphis, Missouri', lat: 40.46, lon: -92.17 }] };
+  originPt = { lat: 36.16, lon: -86.78, name: 'Nashville, TN' };
+  destPt = { lat: 35.93, lon: -86.87, name: 'Franklin, TN' };
+  customStops = [];
+  $('originInput').value = 'nashville, tn '; $('destInput').value = 'Memphis, TN';
+  await resolveTypedPlaces();
+  const typed_dest = { origin: originPt.name, dest: destPt.name, lat: destPt.lat, lookups: __lookups.slice() };
+  const attempt = async () => { try { await resolveTypedPlaces(); return null; } catch (e) { return e.message; } };
+  $('originInput').value = 'Nashville, TN'; $('destInput').value = 'Nowhereville';
+  const not_found = { error: await attempt(), dest: destPt.name };
+  $('destInput').value = '';
+  const empty_box = await attempt();
+  activeMode = 'fleet'; $('fleetLocModeSel').value = 'city'; $('fleetDispModeSel').value = 'both';
+  fleetCenterPt = { lat: 30.27, lon: -97.74, name: 'Austin, TX' };
+  $('fleetCityInput').value = 'Nowhereville';
+  const fleet_city = { error: await attempt(), city: fleetCenterPt.name };
+  $('fleetCityInput').value = 'Austin, TX'; $('fleetDispModeSel').value = 'residential_only';
+  fleetSharedWorkPt = { lat: 30.4, lon: -97.7, name: 'Old Office' }; $('fleetSharedWorkInput').value = 'No Such Office';
+  const shared = await attempt();
+  out.typed_places = { typed_dest, not_found, empty_box, fleet_city, shared };
+
+  // ---- A scenario's stops and stop settings end with its route ----
+  activeMode = 'road-trip';
+  const scenario = () => {
+    const tunnel = { lat: 39.68, lon: -105.9, name: 'Tunnel', mode: 'park', dwell_min: 5 };
+    originPt = { lat: 39.74, lon: -104.99, name: 'Denver, CO' }; destPt = { lat: 39.63, lon: -106.07, name: 'Silverthorne, CO' };
+    customStops = [tunnel]; $('stopModeSel').value = 'park'; setAutoStopsUi(null);
+    scenarioStops = { stops: [tunnel], stopMode: 'park', stopKm: 0 };
+    $('originInput').value = originPt.name; $('destInput').value = destPt.name;
+    return tunnel;
+  };
+  const state = () => [customStops.map(s => s.name), $('stopModeSel').value];
+  scenario(); await resolveTypedPlaces(); const same_route = state();
+  scenario(); $('destInput').value = 'Memphis, TN'; await resolveTypedPlaces(); const new_route = state();
+  const edited = scenario(); keepScenarioStop(edited); keepScenarioStop(null);
+  $('destInput').value = 'Memphis, TN'; await resolveTypedPlaces(); const user_kept = state();
+  out.scenario_stops = { same_route, new_route, user_kept };
+
+  // ---- Notices ----
+  const trip = { legs: [{}], destination_name: 'Seattle <b>', ran_empty: [{ energy: 'charge', at_km: 607.2, leg_driven_km: 607.2, leg_planned_km: 3300 }], elevation_substitute: 'flat' };
+  renderNotices(routeNotices(trip));
+  const shown_box = { html: $('noticeBox').innerHTML, hidden: __toggled.noticeBox };
+  renderNotices(routeNotices({ legs: [{}], ran_empty: [], elevation_substitute: null }));
+  out.notices = {
+    trip: routeNotices(trip), shown_box, clean_hidden: __toggled.noticeBox, old_payload: routeNotices({ legs: [{}] }),
+    fleet: fleetNotices({
+      fleet: { n_drivers: 6, drivers: [{ ran_empty_trips: 3 }, { ran_empty_trips: 0 }, { ran_empty_trips: 2 }], summary: { total_ran_empty_trips: 5 }, elevation_fallback_used: true },
+      fleet_map: { poi_source: 'synthetic', n_invented_places: 25, n_places: 25 },
+    }),
+    fleet_some: fleetNotices({ fleet: { n_drivers: 1, drivers: [{}] }, fleet_map: { poi_source: 'osm_photon', n_invented_places: 3, n_places: 25 } }),
+    fleet_clean: fleetNotices({ fleet: demoBundle.sample_fleet.fleet, fleet_map: demoBundle.sample_fleet.fleet_map }),
+  };
   return JSON.stringify(out);
 })()
 `;
@@ -248,7 +309,7 @@ Object.defineProperty(navigatorStub, 'clipboard', {
   },
 });
 const documentStub = {
-  body: { appendChild() {}, removeChild() {} },
+  body: { appendChild() {}, removeChild() {} }, querySelectorAll: () => [],
   createElement: () => ({ style: {}, setAttribute() {}, select() {} }),
   execCommand: () => clip.exec,
 };
