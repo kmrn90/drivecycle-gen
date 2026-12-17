@@ -6310,3 +6310,426 @@ def test_epa_validation_weights_cars_by_sales() -> None:
     assert val.fit_hybrid(accord) == pytest.approx((0.8, 1.1), rel=1e-6)
     rav4 = [hybrid("TOYOTA RAV4 HYBRID AWD", c, 0.9, 1.0) for c in moving] + [hybrid("TOYOTA RAV4 PHEV AWD", c, 0.5, 0.5) for c in moving]
     assert val.fit_hybrid(val.nameplate_results(rav4, {"Toyota RAV4": 1.0}, "hybrid")) == pytest.approx((0.9, 1.0), rel=1e-6)
+
+
+def _page_harness_result() -> dict:
+    """What tests/ui_page_harness.js saw when it ran the page's own functions."""
+    import json
+    import shutil
+    import subprocess
+
+    import pytest
+
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("Node.js is needed to execute the page's functions")
+    root = Path(__file__).resolve().parents[1]
+    proc = subprocess.run(
+        [node, str(root / "tests" / "ui_page_harness.js"), str(root / "docs")], capture_output=True, text=True, timeout=120
+    )
+    assert proc.returncode == 0, proc.stderr
+    return json.loads(proc.stdout)
+
+
+def test_fleet_workers_start_after_the_map_library_was_used_in_a_finished_thread(monkeypatch) -> None:
+    """The app's second fleet ran for ever: its workers crashed at launch and the parent kept writing to them."""
+    import threading
+
+    from pyproj import CRS
+
+    import drivecycle_gen.scheduler as scheduler_mod
+
+    prov = OSMnxRouteProvider(graph=_build_synthetic_detroit_graph())
+    args = dict(n_drivers=4, days=1, dt_s=2.0, seed=11, workers=2)
+
+    def in_thread(fn):
+        """As the app does it: every job runs in a thread of its own."""
+        box: list[object] = []
+        th = threading.Thread(target=lambda: box.append(fn()), daemon=True)
+        th.start()
+        th.join(120.0)
+        assert not th.is_alive(), "the fleet never finished"
+        return box[0]
+
+    in_thread(lambda: CRS.from_epsg(32617).to_wkt())  # what a street-graph job leaves behind
+    fleet = in_thread(lambda: generate_fleet(METRO_DETROIT_NORTH, prov, **args))
+    assert fleet.fleet_manifest["workers_used"] == 2, "the workers could not start, so the fleet ran on one core"
+
+    # Workers that die at launch end in the one-core fallback with the same result, and leave no file behind
+    made: list[str] = []
+    real_mkstemp = scheduler_mod.tempfile.mkstemp
+
+    def mkstemp(**kwargs):
+        fd, path = real_mkstemp(**kwargs)
+        made.append(path)
+        return fd, path
+
+    monkeypatch.setattr(scheduler_mod.tempfile, "mkstemp", mkstemp)
+    monkeypatch.setattr(scheduler_mod, "_fleet_worker_init_from_file", abs)  # fails in the worker: abs("path")
+    fallback = in_thread(lambda: generate_fleet(METRO_DETROIT_NORTH, prov, **args))
+    assert fallback.fleet_manifest["workers_used"] == 1
+    assert [d["distance_km"] for d in fallback.fleet_manifest["drivers"]] == [d["distance_km"] for d in fleet.fleet_manifest["drivers"]]
+    assert made and not any(Path(p).exists() for p in made)
+
+
+def test_one_bad_draw_is_drawn_again_instead_of_failing_the_fleet(monkeypatch) -> None:
+    """A trip that fails its self-check is simulated again; one that always fails still stops the run."""
+    import pytest
+
+    import drivecycle_gen.scheduler as scheduler_mod
+
+    prov = OSMnxRouteProvider(graph=_build_synthetic_detroit_graph())
+    args = dict(region=METRO_DETROIT_NORTH, route_provider=prov, persona="nightly_commuter", days=1, dt_s=1.0, seed=3)
+    real = scheduler_mod.synthesize_drive_cycle
+    seen: list[str] = []
+
+    def bad(cycle):
+        cycle.accel_mps2 = cycle.accel_mps2 + 0.5  # no longer the derivative of the speed
+        return cycle
+
+    def first_draw_bad(**kwargs):
+        seen.append(kwargs["trip_id"])
+        cycle = real(**kwargs)
+        return bad(cycle) if seen.count(kwargs["trip_id"]) == 1 else cycle
+
+    monkeypatch.setattr(scheduler_mod, "synthesize_drive_cycle", first_draw_bad)
+    sched = generate_schedule(**args)
+    assert sched.cycles and all(seen.count(tid) == 2 and c.validate() == [] for tid, c in sched.cycles.items())
+
+    monkeypatch.setattr(scheduler_mod, "synthesize_drive_cycle", lambda **kw: bad(real(**kw)))
+    with pytest.raises(RuntimeError, match="failed validation 3 times.*kinematic mismatch"):
+        generate_schedule(**args)
+
+    # The drift that ended a 100-driver fleet at a 1 s step (1.25 m/s) is ordinary sampling error
+    t = np.arange(0.0, 601.0)
+    cyc = synthesize_drive_cycle(
+        route=prov.route(*list(METRO_DETROIT_NORTH.anchors.values())[:2], METRO_DETROIT_NORTH), trip_id="x", dt_out_s=1.0,
+        start_time=datetime(2026, 7, 11, 8),
+    )
+    cyc.time_s, cyc.vel_mps, cyc.accel_mps2 = t, np.full(601, 10.0), np.full(601, 1.25 / 600.0)
+    for name in ("grade_pct", "ambient_temp_c"):
+        setattr(cyc, name, np.zeros(601))
+    assert not any("kinematic" in e for e in cyc.validate())
+    cyc.accel_mps2 = np.full(601, 2.2 / 600.0)
+    assert any("kinematic" in e for e in cyc.validate())
+
+
+def test_street_graph_drops_roads_with_no_way_back(tmp_path: Path) -> None:
+    """A home beside a one-way road cut off at the map's edge failed the whole fleet: 'No drivable route'."""
+    import osmnx as ox
+
+    n = 11
+    G = nx.MultiDiGraph(crs="epsg:4326")
+    for i in range(n * n):
+        G.add_node(i, y=42.40 + 0.005 * (i // n), x=-83.20 + 0.005 * (i % n))
+    for i in range(n * n):
+        for j in ([i + 1] if i % n < n - 1 else []) + ([i + n] if i + n < n * n else []):
+            for a, b in ((i, j), (j, i)):
+                G.add_edge(a, b, length=450.0, highway="residential", maxspeed="25 mph")
+    G.add_node(999, y=42.40, x=-83.206)  # can only be left
+    G.add_edge(999, 0, length=500.0, highway="residential", maxspeed="25 mph")
+    (tmp_path / "cache").mkdir()
+    ox.save_graphml(G, tmp_path / "cache" / "metro_detroit_north.graphml")  # as an earlier version cached it
+
+    prov = OSMnxRouteProvider(cache_dir=tmp_path / "cache")
+    home = GeoPoint(id="home", name="Home", lat=42.40, lon=-83.2065)
+    shop = GeoPoint(id="shop", name="Shop", lat=42.44, lon=-83.16)
+    assert prov.route(home, shop, METRO_DETROIT_NORTH).total_distance_m > 1000.0
+    assert prov.route(shop, home, METRO_DETROIT_NORTH).total_distance_m > 1000.0
+    kept = prov.ensure_graph(METRO_DETROIT_NORTH)
+    assert 999 not in kept and len(kept) == n * n
+
+
+def test_missing_elevation_is_recorded_and_not_kept(tmp_path: Path, monkeypatch) -> None:
+    """Flat stand-in terrain is marked on the route, the cycle, the manifest and the page's result."""
+    import warnings
+
+    from drivecycle_gen.elevation import OpenTopoDataProvider
+    from drivecycle_gen.regions import US_CROSS_COUNTRY
+    from drivecycle_gen.web import serialize_schedule_for_ui
+
+    up = [False]
+    _patch_elevation_service(
+        monkeypatch, lambda ds, n, k: _dem_ok(ds, n) if up[0] else _FakeElevationResponse(503)
+    )
+    prov = _straight_corridor_provider(tmp_path, 3)
+    prov.elevation_provider = OpenTopoDataProvider(
+        cache_dir=tmp_path / "e", min_request_interval_s=0.0, retry_delays_s=(), unavailable_cooldown_s=0.0
+    )
+
+    def run():
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            sched = generate_road_trip(
+                waypoints=[_corridor_pt(0, "A"), _corridor_pt(2, "B")], region=US_CROSS_COUNTRY, route_provider=prov,
+                start_time=datetime(2026, 7, 11, 8), weather="climatology", use_overpass=False, dt_s=1.0, cache_dir=tmp_path / "cache",
+            )
+        return sched, serialize_schedule_for_ui(sched, title="A to B", destination_name="B")
+
+    sched, payload = run()
+    assert payload["elevation_substitute"] == "flat" and payload["summary"]["elevation_gain_m"] == 0
+    assert sched.manifest.ground_truth["elevation_fallback_used"] is True
+    assert all(c.metadata["elevation_substitute"] == "flat" for c in sched.cycles.values())
+
+    # The service is back: the same provider looks again instead of reusing the flat route
+    up[0] = True
+    sched, payload = run()
+    assert payload["elevation_substitute"] is None and payload["summary"]["elevation_gain_m"] > 0
+    assert sched.manifest.ground_truth["elevation_fallback_used"] is False
+
+
+def test_running_empty_reaches_the_page(tmp_path: Path) -> None:
+    """A car that ran out of charge used to be drawn all the way to its destination under 'complete'."""
+    from drivecycle_gen.regions import US_CROSS_COUNTRY
+    from drivecycle_gen.vehicle import build_vehicle_spec
+    from drivecycle_gen.web import _NOT_DRIVEN_IDX, serialize_schedule_for_ui
+
+    def run(**kwargs):
+        return generate_road_trip(
+            waypoints=[_corridor_pt(0, "A"), _corridor_pt(6, "B")], region=US_CROSS_COUNTRY,
+            route_provider=_straight_corridor_provider(tmp_path, 6), start_time=datetime(2026, 7, 11, 8), weather="climatology",
+            vehicle=build_vehicle_spec(segment="midsize_suv", vehicle_type="bev", ev_range_mi=100), use_overpass=False,
+            dt_s=1.0, cache_dir=tmp_path / "cache", **kwargs,
+        )
+
+    payload = serialize_schedule_for_ui(run(auto_vehicle_stops=False), title="A to B", destination_name="B")
+    (empty,) = payload["ran_empty"]
+    assert payload["destination_name"] == "B" and empty["energy"] == "charge"
+    assert 0.0 < empty["at_km"] < empty["leg_planned_km"] and abs(empty["leg_planned_km"] - 330.0) < 1.0
+    assert abs(empty["at_km"] - payload["summary"]["distance_km"]) < 0.1
+    # The climb shown is that of the road driven, not of the whole plan
+    elev = np.asarray(payload["prof"]["elev_m"])
+    assert abs(payload["summary"]["elevation_gain_m"] - float(np.sum(np.maximum(0.0, np.diff(elev))))) < 5.0
+    # The map line changes colour where the car stopped
+    driven = [c for c, idx in payload["segs"] if idx != _NOT_DRIVEN_IDX]
+    ahead = [c for c, idx in payload["segs"] if idx == _NOT_DRIVEN_IDX]
+    assert abs(driven[-1][-1] - empty["lon"]) < 0.02 and abs(ahead[0][1] - empty["lon"]) < 0.02
+    assert driven[0][1] == -83.0 and abs(ahead[-1][-1] - _corridor_pt(6, "B").lon) < 1e-4
+    # In a fleet driver's map the part that was not driven is left out
+    fleet_view = serialize_schedule_for_ui(run(auto_vehicle_stops=False), title="", dedupe_map_legs=True)
+    assert fleet_view["segs"] and all(idx != _NOT_DRIVEN_IDX for _, idx in fleet_view["segs"])
+
+    ok = serialize_schedule_for_ui(run(plug_at_stops=True), title="A to B")
+    assert ok["ran_empty"] == [] and all(idx != _NOT_DRIVEN_IDX for _, idx in ok["segs"])
+
+
+def test_fleet_counts_empty_trips_and_invented_places(tmp_path: Path, monkeypatch) -> None:
+    """The fleet manifest counts trips that ran out, and the map data how many places are made up."""
+    import drivecycle_gen.scheduler as scheduler_mod
+    from drivecycle_gen.city_fleet import build_city_fleet_region
+    from drivecycle_gen.vehicle import build_vehicle_spec
+
+    prov = OSMnxRouteProvider(graph=_build_synthetic_detroit_graph())
+    args = dict(n_drivers=2, days=3, dt_s=2.0, seed=11, workers=1)
+    weak = build_vehicle_spec(segment="midsize_suv", vehicle_type="bev", ev_range_mi=12, plug_in_cadence="never")
+    with monkeypatch.context() as mp:  # no charger anywhere on the way
+        mp.setattr(scheduler_mod, "_plan_vehicle_road_trip_stops", lambda **kw: ([], {}, [], None, set()))
+        manifest = generate_fleet(METRO_DETROIT_NORTH, prov, vehicle=weak, **args).fleet_manifest
+    per_driver = [d["ran_empty_trips"] for d in manifest["drivers"]]
+    assert sum(per_driver) == manifest["summary"]["total_ran_empty_trips"] > 0
+    fine = generate_fleet(METRO_DETROIT_NORTH, prov, **args).fleet_manifest
+    assert fine["summary"]["total_ran_empty_trips"] == 0 and fine["elevation_fallback_used"] is False
+
+    _, _, pois = build_city_fleet_region(
+        center_lat=30.2672, center_lon=-97.7431, city_name="Austin, TX", n_drivers=4, cache_dir=tmp_path / "cache", use_overpass=False
+    )
+    assert pois["poi_source"] == "synthetic"
+    assert pois["n_invented_places"] == pois["n_places"] == len(pois["workplaces"]) + len(pois["stores"])
+
+
+def test_page_looks_up_typed_places_and_shows_notices() -> None:
+    """Text typed without picking a suggestion is what runs, and the page says when a result is not what it seems."""
+    res = _page_harness_result()
+
+    tp = res["typed_places"]
+    # The box said Memphis while Franklin, picked earlier, was simulated. Unchanged text is not looked up again.
+    assert tp["typed_dest"] == {"origin": "Nashville, TN", "dest": "Memphis, Tennessee", "lat": 35.15, "lookups": ["Memphis, TN"]}
+    assert 'could not find the destination "Nowhereville"' in tp["not_found"]["error"]
+    assert tp["not_found"]["dest"] == "Memphis, Tennessee" and tp["empty_box"] == "Enter the destination."
+    assert "the fleet city" in tp["fleet_city"]["error"] and tp["fleet_city"]["city"] == "Austin, TX"
+    assert 'the shared workplace "No Such Office"' in tp["shared"]
+
+    # The page opens on a climb with "Park only" and a tunnel stop: kept for a new route, the car was never charged
+    sc = res["scenario_stops"]
+    assert sc["same_route"] == [["Tunnel"], "park"] and sc["new_route"] == [[], "both"]
+    assert sc["user_kept"] == [["Tunnel"], "park"]
+
+    n = res["notices"]
+    assert len(n["trip"]) == 2 and n["old_payload"] == []
+    assert n["trip"][0].startswith("The car ran out of charge after 377.3 mi and did not reach Seattle")
+    assert "flat ground was used" in n["trip"][1]
+    assert n["shown_box"]["hidden"] is False and "Seattle &lt;b&gt;" in n["shown_box"]["html"] and n["clean_hidden"] is True
+    empty, elev, places = n["fleet"]
+    assert empty.startswith("2 of 6 cars ran out of charge or fuel, on 5 trips") and "No elevation data" in elev
+    assert places.startswith("25 of the 25 offices and stores are invented, because the place search did not answer")
+    assert len(n["fleet_some"]) == 1 and "found too few real ones" in n["fleet_some"][0]
+    assert n["fleet_clean"] == []
+
+
+def test_long_stretch_after_a_ramp_is_not_a_ramp(tmp_path: Path) -> None:
+    """OSRM folds the ramp into the freeway: 633 miles of I-80 got a ramp's 55 mph, and the stop plan half the energy."""
+    from drivecycle_gen import OSRMRouteProvider, US_CROSS_COUNTRY
+
+    prov = OSRMRouteProvider(cache_dir=tmp_path / "cache")
+    a, b, z = (41.0, -112.0), (41.0, -112.01), (41.0, -115.0)
+    pts = [GeoPoint(id=n, name=n, lat=la, lon=lo) for n, (la, lo) in zip("AZ", (a, z))]
+
+    def limits(ramp_to, ramp_m, ramp_s):
+        steps = [
+            _osrm_step("on ramp", _osrm_line(*a, *ramp_to), ramp_m, ramp_s, 270, 270, classes=(), ref="I 80", name="I 80"),
+            _osrm_arrive(*ramp_to, 270),
+        ]
+        route = prov._build_route_from_osrm(pts, US_CROSS_COUNTRY, {"routes": [{"legs": [{"steps": steps}]}]})
+        return {(sg.highway_type, round(sg.speed_limit_mps * 2.23694)) for sg in route.segments}
+
+    assert limits(z, 250_000, 9_150) == {("motorway", 70)}
+    assert {hw for hw, _ in limits(b, 840, 45)} == {"motorway_link"}
+
+
+def test_driver_stops_sooner_when_the_next_stop_is_out_of_reach(tmp_path: Path, monkeypatch) -> None:
+    """The stop plan is a forecast. A leg that uses more than planned used to leave the car on the shoulder."""
+    import drivecycle_gen.scheduler as scheduler_mod
+    from drivecycle_gen.models import WaypointStop
+    from drivecycle_gen.regions import US_CROSS_COUNTRY
+    from drivecycle_gen.vehicle import build_vehicle_spec
+
+    real = scheduler_mod._plan_vehicle_road_trip_stops
+    calls: list[float] = []
+
+    def too_hopeful(**kwargs):
+        """The plan made before leaving sees no need to stop at all."""
+        calls.append(kwargs["init_ev_frac"])
+        stops, stations, pos, route, hotels = real(**kwargs)
+        return ([], {}, [], route, set()) if len(calls) == 1 else (stops, stations, pos, route, hotels)
+
+    monkeypatch.setattr(scheduler_mod, "_plan_vehicle_road_trip_stops", too_hopeful)
+    via = WaypointStop(point=_corridor_pt(5, "Via"), dwell_min=0.0, mode="pass_through")
+    args = dict(
+        waypoints=[_corridor_pt(0, "A"), via, _corridor_pt(6, "B")], region=US_CROSS_COUNTRY,
+        start_time=datetime(2026, 7, 11, 8), weather="climatology", use_overpass=False, dt_s=1.0, cache_dir=str(tmp_path / "cache"),
+    )
+    ev = build_vehicle_spec(segment="midsize_suv", vehicle_type="bev", ev_range_mi=150)
+    sched = generate_road_trip(route_provider=_straight_corridor_provider(tmp_path, 6), vehicle=ev, **args)
+    trips, soaks = _road_trip_events(sched)
+    assert sched.manifest.ground_truth["completed"] is True and len(calls) >= 2
+    assert [s for s in soaks if s.plugged_in] and abs(sum(t.distance_km for t in trips) - 330.0) < 2.0
+    assert [t.trip_id for t in trips] == [f"rt_leg{k + 1:02d}" for k in range(len(trips))]
+    assert [t for t in trips if t.ground_truth["via_ids"]] == [trips[-1]]  # the pass-through point stays in its own part
+
+    # Stops switched off by the user stay off
+    sched = generate_road_trip(
+        route_provider=_straight_corridor_provider(tmp_path, 6), vehicle=ev, auto_vehicle_stops=False, **args
+    )
+    assert sched.manifest.ground_truth["completed"] is False
+
+
+def test_fixed_interval_stops_do_not_need_a_known_station(tmp_path: Path, monkeypatch) -> None:
+    """'Stop every 150 km' planned no stop at all where no station was known, and the car ran out of gas."""
+    from drivecycle_gen.regions import US_CROSS_COUNTRY
+    from drivecycle_gen.stations import StationFinder
+    from drivecycle_gen.vehicle import build_vehicle_spec
+
+    monkeypatch.setattr(StationFinder, "find_nearest", lambda self, *a, **k: None)
+    for vtype in ("ice", "bev"):
+        sched = generate_road_trip(
+            waypoints=[_corridor_pt(0, "A"), _corridor_pt(15, "B")], region=US_CROSS_COUNTRY,
+            route_provider=_straight_corridor_provider(tmp_path, 15), start_time=datetime(2026, 7, 11, 8), weather="climatology",
+            vehicle=build_vehicle_spec(segment="midsize_suv", vehicle_type=vtype), auto_stop_interval_km=160.0,
+            use_overpass=False, dt_s=1.0, cache_dir=str(tmp_path / "cache"),
+        )
+        _, soaks = _road_trip_events(sched)
+        assert sched.manifest.ground_truth["completed"] is True
+        assert len(soaks) == 5 and sum(s.refueled if vtype == "ice" else s.plugged_in for s in soaks) >= 4
+        assert sched.manifest.ground_truth["snapped_stations"] == []
+
+
+def test_fleet_ev_charges_on_the_way_when_the_trip_is_too_long() -> None:
+    """Fleet drivers only charged where they parked, so a commute beyond the battery always ended on the shoulder."""
+    from drivecycle_gen.vehicle import build_vehicle_spec
+
+    graph = _build_synthetic_detroit_graph()
+    for _, _, edge in graph.edges(data=True):
+        edge["length"] *= 4.0  # a commute of about 50 miles
+    prov = OSMnxRouteProvider(graph=graph)
+    ev = build_vehicle_spec(segment="midsize_suv", vehicle_type="bev", ev_range_mi=45)
+    args = dict(vehicle=ev, n_drivers=4, days=3, dt_s=2.0, seed=11)
+    one = generate_fleet(METRO_DETROIT_NORTH, prov, workers=1, **args)
+    assert one.fleet_manifest["summary"]["total_ran_empty_trips"] == 0
+    n_stops = 0
+    for sched in one.schedules.values():
+        ev_list = sched.manifest.events
+        for k, e in enumerate(ev_list):
+            if getattr(e, "ground_truth", {}).get("purpose") != "bev_en_route_dc_fast":
+                continue
+            n_stops += 1
+            before, after = ev_list[k - 1], ev_list[k + 1]
+            here = e.ground_truth["location_id"]
+            assert before.ground_truth["destination_id"] == here == after.ground_truth["origin_id"]
+            end, start = sched.cycles[before.trip_id], sched.cycles[after.trip_id]
+            assert abs(end.lat[-1] - start.lat[0]) < 2e-3 and abs(end.lon[-1] - start.lon[0]) < 2e-3
+            assert before.end_time <= e.start_time < e.end_time <= after.start_time
+    assert n_stops > 0
+    many = generate_fleet(METRO_DETROIT_NORTH, prov, workers=2, **args)
+    assert many.fleet_manifest["workers_used"] == 2
+    assert [d["distance_km"] for d in many.fleet_manifest["drivers"]] == [d["distance_km"] for d in one.fleet_manifest["drivers"]]
+
+
+def test_city_fleet_places_stay_on_the_reachable_side_of_the_water(tmp_path: Path, monkeypatch) -> None:
+    """Nobody gets a home, office, store or day trip that is only a long way round a bay by road."""
+    import requests as rq
+
+    import drivecycle_gen.city_fleet as cf
+
+    c_lat, c_lon, shore = 47.60, -122.33, -122.40  # west of `shore` is the far side: 150 km round by road
+    n_calls = {"table": 0}
+
+    def fake_get(url, params=None, **_kw):
+        assert "/table/v1/driving/" in url, url
+        n_calls["table"] += 1
+        pts = [tuple(float(v) for v in p.split(",")) for p in url.rsplit("/", 1)[1].split(";")]
+        assert len(pts) <= 100
+        n_src = len(params["sources"].split(";"))
+        src, dst = pts[:n_src], pts[n_src:]
+        km = [
+            [cf._haversine_km(a[1], a[0], b[1], b[0]) * 1.3 + (150.0 if (a[0] < shore) != (b[0] < shore) else 0.0) for b in dst]
+            for a in src
+        ]
+        return _FakeHttp(200, {
+            "code": "Ok",
+            "distances": [[v * 1000.0 for v in row] for row in km],
+            "durations": [[v * 72.0 for v in row] for row in km],
+            "destinations": [{"location": list(b), "distance": 5.0, "name": "Elm Street"} for b in dst],
+        })
+
+    def build(seed: int, cache: str, **kw):
+        return cf.build_city_fleet_region(
+            center_lat=c_lat, center_lon=c_lon, city_name="Bay City, WA", n_drivers=10,
+            rng=np.random.default_rng(seed), cache_dir=tmp_path / cache, use_overpass=False, **kw,
+        )
+
+    def sides(region, drivers) -> set[bool]:
+        ids = {i for d in drivers for i in (d["home_id"], d["work_id"], d["shift_work_id"], *d["errand_ids"], *d["road_trip_legs"])}
+        return {region.anchors[i].lon < shore for i in ids}
+
+    monkeypatch.setattr(cf.requests, "get", fake_get)
+    for seed in (1, 2, 3):
+        # Without the check the same draw does put places on both sides
+        assert sides(*build(seed, "off")[:2]) == {True, False}
+        assert sides(*build(seed, "on", check_roads=True)[:2]) == {False}
+
+    # The same fleet again comes from the cache, place for place
+    first, before = build(1, "on", check_roads=True), n_calls["table"]
+    assert n_calls["table"] == before and first[1] == build(1, "on", check_roads=True)[1]
+    assert n_calls["table"] == before
+
+    # A shared workplace picked on the far side: its staff live over there too
+    far_office = {"lat": 47.62, "lon": -122.52, "name": "Island Office"}
+    reg, drivers, _ = build(4, "on", check_roads=True, dispersion_mode="residential_only", shared_workplace=far_office)
+    assert sides(reg, drivers) == {True}
+
+    # No answer from the routing service: the fleet is still built, as without the check
+    def no_network(*_a, **_kw):
+        raise rq.ConnectionError("offline")
+
+    monkeypatch.setattr(cf.requests, "get", no_network)
+    assert build(1, "none", check_roads=True)[1] == build(1, "off")[1]

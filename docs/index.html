@@ -405,6 +405,17 @@
       color: var(--muted);
       line-height: 1.38;
     }
+    .notice-box {
+      border: 1px solid var(--warn);
+      border-left-width: 4px;
+      border-radius: 8px;
+      padding: 8px 12px;
+      font-size: 12.5px;
+      line-height: 1.45;
+      background: var(--card);
+    }
+    .notice-box p { margin: 0; }
+    .notice-box p + p { margin-top: 5px; }
     .local-run-box {
       border: 1px solid var(--border);
       border-radius: 8px;
@@ -1346,6 +1357,9 @@
 
     <!-- Right Visualization Area -->
     <section class="main">
+      <!-- What the reader must know before trusting the numbers below (ran empty, missing map data) -->
+      <div id="noticeBox" class="notice-box hidden" role="status"></div>
+
       <!-- KPI Cards -->
       <div id="kpiGrid" class="kpi-grid"></div>
 
@@ -1500,7 +1514,8 @@
   </main>
 
 <script>
-const TRAFFIC_COLORS = ['#16a34a', '#d97706', '#ea580c', '#dc2626'];
+// The fifth colour is road that was planned but not driven, because the car ran out of charge or fuel
+const TRAFFIC_COLORS = ['#16a34a', '#d97706', '#ea580c', '#dc2626', '#94a3b8'];
 const KM_TO_MI = 0.621371;
 const KPH_TO_MPH = KM_TO_MI;
 const MI_TO_KM = 1.609344;
@@ -1532,6 +1547,8 @@ let originPt = { lat: 39.7392, lon: -104.9903, name: 'Denver, CO' };
 let destPt = { lat: 39.6303, lon: -106.0715, name: 'Silverthorne, CO' };
 // Each stop: { lat, lon, name, anchor_id?, dwell_min, mode }
 let customStops = [];
+const SCENARIO_STOPS_DROPPED = " The scenario's stops and stop settings no longer apply.";
+let scenarioStops = null;  // what the loaded scenario set for its own route: { stops, stopMode, stopKm }
 let pinsDirty = false;
 let pickingTarget = null; // null | 'origin' | 'dest' | { stopIdx } | 'fleet_city'
 
@@ -2049,6 +2066,8 @@ function attachAutocomplete(inputEl, listEl, onSelect) {
       const myId = ++lastReqId;
       const items = await fetchGeocode(q);
       if (myId !== lastReqId) return;
+      // Answered after the box was left or its text replaced (by Run, for one): a list opened now stays open
+      if (document.activeElement !== inputEl || inputEl.value.trim() !== q) return;
       if (!items.length) { close(); return; }
       listEl.innerHTML = '';
       for (const it of items) {
@@ -2094,6 +2113,59 @@ function attachAutocomplete(inputEl, listEl, onSelect) {
 }
 
 // ---------- Pick-on-Map Mode & Pin Synchronization ----------
+// The place a text box stands for. Text typed without picking a suggestion is looked up here, so a run never
+// goes to the place that was in the box before. Throws when the text cannot be found.
+async function resolveTypedPlace(inputEl, pt, what) {
+  const typed = inputEl.value.trim();
+  if (pt && typed && typed.toLowerCase() === String(pt.name || '').trim().toLowerCase()) return pt;
+  if (typed.length < 2) throw new Error(`Enter ${what}.`);
+  const hits = await fetchGeocode(typed);
+  if (!hits || !hits.length) {
+    throw new Error(`could not find ${what} "${typed}", or the place search is not answering. Pick a suggestion from the list, enter lat,lon, or click the map.`);
+  }
+  const it = hits[0];
+  return { lat: Number(it.lat), lon: Number(it.lon), name: it.short_name || it.label, anchor_id: it.anchor_id || undefined };
+}
+
+// Look up every place box of the current mode that holds typed text. Throws if one cannot be found.
+async function resolveTypedPlaces() {
+  if (activeMode === 'fleet') {
+    if ($('fleetLocModeSel') && $('fleetLocModeSel').value === 'city') {
+      const pt = await resolveTypedPlace($('fleetCityInput'), fleetCenterPt, 'the fleet city');
+      if (pt !== fleetCenterPt) {
+        fleetCenterPt = { lat: pt.lat, lon: pt.lon, name: pt.name };
+        $('fleetCityInput').value = pt.name;
+        refreshDraggableMarkers();
+      }
+    }
+    if ($('fleetDispModeSel') && $('fleetDispModeSel').value === 'residential_only') {
+      const bias = (fleetLocMode === 'city' && fleetCenterPt) ? fleetCenterPt : null;
+      await resolveSharedWorkplacePt(bias, bias ? String(bias.name || '').split(',')[0].trim() : '');
+    }
+    return;
+  }
+  const from = await resolveTypedPlace($('originInput'), originPt, 'the origin');
+  const to = await resolveTypedPlace($('destInput'), destPt, 'the destination');
+  const stopInputs = Array.from(document.querySelectorAll('#stopsList .place-input-wrap input'));
+  const stops = [];
+  for (let i = 0; i < customStops.length; i++) {
+    const st = customStops[i];
+    const shown = { ...st, name: st.name || `${st.lat.toFixed(4)}, ${st.lon.toFixed(4)}` };
+    const pt = stopInputs[i] ? await resolveTypedPlace(stopInputs[i], shown, `stop #${i + 1}`) : shown;
+    stops.push(pt === shown ? st : { ...st, ...pt });
+  }
+  if (from === originPt && to === destPt && stops.every((st, i) => st === customStops[i])) return;
+  const moved = pinMoved(originPt, from) || pinMoved(destPt, to);
+  if (scenarioStops) {  // a stop whose box was retyped is the user's own from now on
+    scenarioStops.stops = scenarioStops.stops.filter(s => stops.includes(s));
+  }
+  originPt = from;
+  destPt = to;
+  customStops = stops;
+  if (moved) dropScenarioStops();
+  markPinsChanged(null, to);
+}
+
 async function resolveSharedWorkplacePt(biasPt, cityShort) {
   const inp = $('fleetSharedWorkInput');
   if (!inp) return fleetSharedWorkPt;
@@ -2139,7 +2211,7 @@ async function resolveSharedWorkplacePt(biasPt, cityShort) {
     refreshDraggableMarkers();
     return fleetSharedWorkPt;
   }
-  return fleetSharedWorkPt;
+  throw new Error(`could not find the shared workplace "${typed}", or the place search is not answering. Pick a suggestion from the list or click the map.`);
 }
 
 function setPickingTarget(target) {
@@ -2183,6 +2255,40 @@ function syncWaypointInputs() {
   setCliText(buildCliCommand());
 }
 
+/** Drop the scenario's own stops and stop settings once the route is no longer the scenario's.
+ *  The page opens on a climb with "Park only" and a tunnel stop: kept for a typed route, they sent the car
+ *  past every charger and gas station until it was empty. What the user changed since loading is kept. */
+function dropScenarioStops() {
+  const sc = scenarioStops;
+  scenarioStops = null;
+  if (!sc) return false;
+  const before = customStops.length;
+  customStops = customStops.filter(s => !sc.stops.includes(s));
+  let changed = customStops.length !== before;
+  if (sc.stopMode && sc.stopMode !== 'both' && $('stopModeSel').value === sc.stopMode) {
+    $('stopModeSel').value = 'both';
+    changed = true;
+  }
+  if (sc.stopKm > 0 && Math.abs(autoStopsKmFromUi() - sc.stopKm) < 1) {
+    setAutoStopsUi(null);
+    changed = true;
+  }
+  if (changed) updateVehicleSettingsReadouts();
+  return changed;
+}
+
+/** The user edited this stop, or the stop settings when no stop is given: they now outlive the scenario. */
+function keepScenarioStop(st) {
+  if (!scenarioStops) return;
+  if (st) scenarioStops.stops = scenarioStops.stops.filter(s => s !== st);
+  else { scenarioStops.stopMode = null; scenarioStops.stopKm = 0; }
+}
+
+/** True when a pin is somewhere else than before (a new label for the same place does not count). */
+function pinMoved(was, now) {
+  return !was || !now || Math.abs(was.lat - now.lat) > 0.02 || Math.abs(was.lon - now.lon) > 0.02;
+}
+
 function markPinsChanged(msg, panToPt = null) {
   pinsDirty = true;
   activePresetId = null;
@@ -2211,17 +2317,20 @@ function markPinsChanged(msg, panToPt = null) {
 async function assignMapPin(target, lat, lon, knownName = null) {
   const placeholder = knownName || `${lat.toFixed(4)}, ${lon.toFixed(4)}`;
   const ptObj = { lat: Number(lat.toFixed(5)), lon: Number(lon.toFixed(5)), name: placeholder };
+  let dropped = false;
   if (target === 'origin') {
     originPt = ptObj;
+    dropped = dropScenarioStops();
   } else if (target === 'dest') {
     destPt = ptObj;
+    dropped = dropScenarioStops();
   } else if (target === 'add_stop') {
     customStops.push({ ...ptObj, dwell_min: activeMode === 'trip' ? 5 : 20, mode: activeMode === 'trip' ? 'park' : 'auto' });
   } else if (target && typeof target === 'object' && customStops[target.stopIdx]) {
     customStops[target.stopIdx] = { ...customStops[target.stopIdx], ...ptObj, anchor_id: undefined };
   }
   setPickingTarget(null);
-  markPinsChanged(`Pin placed (${placeholder}). Click Run Simulation to route.`);
+  markPinsChanged(`Pin placed (${placeholder}).${dropped ? SCENARIO_STOPS_DROPPED : ''} Click Run Simulation to route.`);
 
   if (!knownName) {
     const rev = await fetchReverse(lat, lon);
@@ -2531,7 +2640,8 @@ function ensureMapLayers() {
   }
 
   if (!mapGl.getSource('route-src')) {
-    mapGl.addSource('route-src', { type: 'geojson', data: emptyFC });
+    // tolerance 0: a route is many short pieces, and simplification drops those too small for the zoom level
+    mapGl.addSource('route-src', { type: 'geojson', data: emptyFC, tolerance: 0 });
     mapGl.addLayer({
       id: 'route-casing',
       type: 'line',
@@ -2592,7 +2702,7 @@ function ensureMapLayers() {
   }
 
   if (!mapGl.getSource('fleet-corridors-src')) {
-    mapGl.addSource('fleet-corridors-src', { type: 'geojson', data: emptyFC });
+    mapGl.addSource('fleet-corridors-src', { type: 'geojson', data: emptyFC, tolerance: 0 });
     mapGl.addLayer({
       id: 'fleet-corridors-line',
       type: 'line',
@@ -2698,6 +2808,15 @@ function buildMapGeoJSON(payload) {
       type: 'Feature',
       properties: { kind: 'stop', color: col, html },
       geometry: { type: 'Point', coordinates: [st.lon, st.lat] },
+    });
+  }
+
+  for (const e of (payload.ran_empty || [])) {
+    if (!isFinite(e.lat) || !isFinite(e.lon) || e.lat === null || e.lon === null) continue;
+    stopFeatures.push({
+      type: 'Feature',
+      properties: { kind: 'ran_empty', color: '#dc2626', html: `<strong>Ran out of ${escHtml(e.energy)}</strong><br/>@ ${fmtDist(e.at_km)}` },
+      geometry: { type: 'Point', coordinates: [e.lon, e.lat] },
     });
   }
 
@@ -2947,7 +3066,7 @@ function renderStopRows() {
     const dwIn = document.createElement('input');
     dwIn.type = 'number'; dwIn.min = '0'; dwIn.max = '960'; dwIn.step = '5';
     dwIn.value = String(st.dwell_min ?? 10); dwIn.title = 'Dwell minutes (0 = pass-through via)';
-    dwIn.addEventListener('input', () => { st.dwell_min = parseFloat(dwIn.value || '0'); setCliText(buildCliCommand()); });
+    dwIn.addEventListener('input', () => { keepScenarioStop(st); st.dwell_min = parseFloat(dwIn.value || '0'); setCliText(buildCliCommand()); });
 
     const mSel = document.createElement('select');
     for (const [mv, ml] of [['auto', 'Auto'], ['pass_through', 'Via (0m)'], ['park', 'Park'], ['charge', 'Charge'], ['refuel', 'Refuel'], ['hotel', 'Hotel']]) {
@@ -2955,6 +3074,7 @@ function renderStopRows() {
     }
     mSel.value = st.mode || 'auto';
     mSel.addEventListener('change', () => {
+      keepScenarioStop(st);
       st.mode = mSel.value;
       if (st.mode === 'pass_through') { st.dwell_min = 0; dwIn.value = '0'; }
       else if (st.mode === 'hotel' && (!st.dwell_min || st.dwell_min < 120)) { st.dwell_min = 600; dwIn.value = '600'; }
@@ -3177,6 +3297,7 @@ function loadPreset(pid) {
     if (anc) return { lat: anc.lat, lon: anc.lon, name: anc.name.split('(')[0].trim(), anchor_id: anc.id, dwell_min: dwell, mode };
     return { lat: 0.5 * (originPt.lat + destPt.lat), lon: 0.5 * (originPt.lon + destPt.lon), name: String(locId), dwell_min: dwell, mode };
   });
+  scenarioStops = { stops: customStops.slice(), stopMode: pa.stop_mode || null, stopKm: Number(pa.auto_stops_km) || 0 };
   pinsDirty = false;
   setPickingTarget(null);
   syncModeUI();
@@ -3549,27 +3670,28 @@ function applyViewerMode() {
 }
 
 
+let resolvingPlaces = false;
+
 async function runSimulation() {
   const btn = $('runBtn');
   if (!isLive) return; // viewer: no simulator to call (the Run button is not shown)
 
-  // If user typed a new city or shared workplace without clicking autocomplete, geocode first
-  if (activeMode === 'fleet' && ($('fleetLocModeSel') && $('fleetLocModeSel').value === 'city') && $('fleetCityInput')) {
-    const typed = $('fleetCityInput').value.trim();
-    if (typed.length >= 2 && (!fleetCenterPt || typed.toLowerCase() !== String(fleetCenterPt.name || '').toLowerCase())) {
-      const hits = await fetchGeocode(typed);
-      if (hits && hits.length) {
-        fleetCenterPt = { lat: Number(hits[0].lat), lon: Number(hits[0].lon), name: hits[0].short_name || hits[0].label };
-        $('fleetCityInput').value = fleetCenterPt.name;
-        refreshDraggableMarkers();
-      }
-    }
+  // Places typed without picking a suggestion are looked up first; if one cannot be found nothing runs
+  if (resolvingPlaces) return;
+  resolvingPlaces = true;
+  document.querySelectorAll('.ac-list').forEach(l => l.classList.add('hidden'));
+  const modeAtClick = activeMode;
+  btn.disabled = true;
+  try {
+    await resolveTypedPlaces();
+  } catch (err) {
+    setStatus('Not started: ' + (err ? err.message : String(err)));
+    return;
+  } finally {
+    resolvingPlaces = false;
+    btn.disabled = false;
   }
-  if (activeMode === 'fleet' && $('fleetDispModeSel') && $('fleetDispModeSel').value === 'residential_only') {
-    const bias = (fleetLocMode === 'city' && fleetCenterPt) ? fleetCenterPt : null;
-    const cShort = (fleetLocMode === 'city' && fleetCenterPt) ? String(fleetCenterPt.name || '').split(',')[0].trim() : '';
-    await resolveSharedWorkplacePt(bias, cShort);
-  }
+  if (activeMode !== modeAtClick) return; // another tab was opened meanwhile
 
   // Cancel any prior in-flight simulation cleanly before starting the new one
   if (activeSimJob) {
@@ -3734,7 +3856,10 @@ async function runSimulation() {
 
     if (runMode === 'fleet') {
       renderFleet(data);
-      setStatus(`Live fleet simulation complete in ${totalElapsed}s.`);
+      const nEmpty = driversRanEmpty(data.fleet);
+      setStatus(nEmpty
+        ? `Fleet simulation finished in ${totalElapsed}s, but ${nEmpty} of ${data.fleet.n_drivers} cars ran out of charge or fuel.`
+        : `Live fleet simulation complete in ${totalElapsed}s.`);
     } else {
       ensureProfileRangeFields(data);
       pinsDirty = false;
@@ -3744,7 +3869,10 @@ async function runSimulation() {
       resetZoom(false);
       renderRoutePayload(currentPayload, true);
       const rInfo = data.router_used ? ` via ${data.router_used}` : '';
-      setStatus(`Live simulation complete${rInfo} (${totalElapsed}s).`);
+      const empty = (data.ran_empty || [])[0];
+      setStatus(empty
+        ? `Simulation finished${rInfo} (${totalElapsed}s), but the car ran out of ${empty.energy} after ${fmtDist(empty.at_km)}.`
+        : `Live simulation complete${rInfo} (${totalElapsed}s).`);
     }
     finishSimJobUI(900);
   } catch (err) {
@@ -3753,6 +3881,59 @@ async function runSimulation() {
     finishSimJobUI(0);
     setStatus('Error: ' + (err ? err.message : String(err)));
   }
+}
+
+// ---------- Notices ----------
+// Each returns plain sentences; an empty list hides the box.
+function routeNotices(payload) {
+  const out = [];
+  const empty = (payload.ran_empty || [])[0];
+  if (empty) {
+    const left = Math.max(0, empty.leg_planned_km - empty.leg_driven_km);
+    const dest = payload.destination_name || 'the destination';
+    const legs = payload.legs || [];
+    out.push(`The car ran out of ${empty.energy} after ${fmtDist(empty.at_km)} and did not reach ${dest}. `
+      + `It was still ${fmtDist(left)} from ${legs.length > 1 ? 'its next stop' : dest}. `
+      + 'All figures below cover only the distance driven; the grey line on the map was not driven.');
+  }
+  if (payload.elevation_substitute) out.push(elevationNotice(payload.elevation_substitute));
+  return out;
+}
+
+function elevationNotice(kind) {
+  const used = kind === 'detroit' ? 'an approximate terrain model was used' : (kind === 'explicit' ? 'stand-in terrain was used' : 'flat ground was used');
+  return `No elevation data: the elevation service did not answer, so ${used} for some or all of the road. Hills, grades and their effect on energy use are missing. Run it again later for real terrain.`;
+}
+
+function driversRanEmpty(fl) {
+  return ((fl && fl.drivers) || []).filter(d => d.ran_empty_trips > 0).length;
+}
+
+function fleetNotices(data) {
+  const out = [];
+  const fl = data.fleet || {};
+  const n = driversRanEmpty(fl);
+  if (n) {
+    const trips = (fl.summary && fl.summary.total_ran_empty_trips) || 0;
+    out.push(`${n} of ${fl.n_drivers} cars ran out of charge or fuel, on ${trips} ${trips === 1 ? 'trip' : 'trips'} in all (marked in the table). `
+      + 'Each of those trips ends where the car stopped, and the driver\'s next trip still starts from the planned place.');
+  }
+  if (fl.elevation_fallback_used) out.push(elevationNotice('flat'));
+  const fm = data.fleet_map || {};
+  if (fm.n_invented_places > 0) {
+    const why = String(fm.poi_source || '').includes('synthetic')
+      ? 'the place search did not answer or found nothing'
+      : 'the place search found too few real ones';
+    const one = fm.n_invented_places === 1;
+    out.push(`${fm.n_invented_places} of the ${fm.n_places} offices and stores ${one ? 'is' : 'are'} invented, because ${why}: ${one ? 'it is not a real business' : 'they are not real businesses'}.`);
+  }
+  return out;
+}
+
+function renderNotices(list) {
+  const box = $('noticeBox');
+  box.innerHTML = list.map(t => `<p>${escHtml(t)}</p>`).join('');
+  box.classList.toggle('hidden', !list.length);
 }
 
 // ---------- KPI & Cards Rendering ----------
@@ -3793,11 +3974,15 @@ function renderRoutePayload(payload, fitMap = false) {
   const windStr = Math.abs(hwMps) >= 0.4
     ? ` · ${hwMps > 0 ? '+' : '-'}${fmtSpd(hwKph)} ${hwMps > 0 ? 'headwind' : 'tailwind'}`
     : '';
+  renderNotices(routeNotices(payload));
+  const empty = (payload.ran_empty || [])[0];
   renderKPIs([
-    ['Distance', fmtDist(s.distance_km), `${payload.legs.length} leg(s)`],
+    ['Distance', fmtDist(s.distance_km), empty ? `Ran out of ${empty.energy}` : `${payload.legs.length} leg(s)`],
     ['Drive / Stop Time', driveHrs, stopStr],
     ['Avg / Max Speed', fmtSpd(s.mean_speed_kph), `Peak ${fmtSpd(s.max_speed_kph)}`],
-    ['Elevation & Grade', `+${fmtElev(s.elevation_gain_m)}`, `[${fmtSignedPct(s.grade_min_pct)}, ${fmtSignedPct(s.grade_max_pct)}]`],
+    payload.elevation_substitute
+      ? ['Elevation & Grade', 'No data', payload.elevation_substitute === 'flat' ? 'Flat ground used' : 'Approximate terrain used']
+      : ['Elevation & Grade', `+${fmtElev(s.elevation_gain_m)}`, `[${fmtSignedPct(s.grade_min_pct)}, ${fmtSignedPct(s.grade_max_pct)}]`],
     ['Surface & Temp', `${s.weather_condition} (μ=${Number(s.road_friction_mu).toFixed(2)})`, `${fmtTemp(s.amb_temp_mean_c)}${windStr}${s.cold_soak_active ? ' · Cold Soak' : ''}`],
     formatDynamicsKpi(s),
   ]);
@@ -3946,7 +4131,7 @@ function renderFleetTable() {
       <td>${Number(d.trips) || 0}</td>
       <td>${fmtDist(d.distance_km)}</td>
       <td>${convSpdKph(d.mean_speed_kph).toFixed(1)} / ${convSpdKph(d.max_speed_kph).toFixed(1)}</td>
-      <td>${Number(d.charge_stops) || 0}c / ${Number(d.refuel_stops) || 0}f</td>
+      <td>${Number(d.charge_stops) || 0}c / ${Number(d.refuel_stops) || 0}f${d.ran_empty_trips > 0 ? ` <strong style="color:var(--bad)">ran empty ×${Number(d.ran_empty_trips)}</strong>` : ''}</td>
     </tr>`;
   }
   html += '</tbody></table>';
@@ -4353,6 +4538,7 @@ function renderFleet(data, opts = {}) {
     ? ['Peak Charging Load', `${an.diurnal.peak_charging_kw.toFixed(1)} kW`, `${sm.total_charge_stops} chg · ${sm.total_refuel_stops} fuel stops`]
     : ['Charge / Fuel', `${sm.total_charge_stops} chg`, `Refuels: ${sm.total_refuel_stops}`];
 
+  renderNotices(fleetNotices(data));
   renderKPIs([
     ['Fleet Size', `${fl.n_drivers} drivers`, `${fl.days}d · ${locLabel}`],
     ddKpi,
@@ -5816,11 +6002,13 @@ bindPlotInteractions($('energyCanvas'));
 // ---------- Place Search & Pin Controls ----------
 attachAutocomplete($('originInput'), $('originAc'), (sel) => {
   originPt = sel;
-  markPinsChanged(`Origin set to ${sel.name}. Click Run Simulation to route.`, sel);
+  const note = dropScenarioStops() ? SCENARIO_STOPS_DROPPED : '';
+  markPinsChanged(`Origin set to ${sel.name}.${note} Click Run Simulation to route.`, sel);
 });
 attachAutocomplete($('destInput'), $('destAc'), (sel) => {
   destPt = sel;
-  markPinsChanged(`Destination set to ${sel.name}. Click Run Simulation to route.`, sel);
+  const note = dropScenarioStops() ? SCENARIO_STOPS_DROPPED : '';
+  markPinsChanged(`Destination set to ${sel.name}.${note} Click Run Simulation to route.`, sel);
 });
 attachAutocomplete($('fleetCityInput'), $('fleetCityAc'), (sel) => {
   fleetCenterPt = { lat: sel.lat, lon: sel.lon, name: sel.name };
@@ -5944,6 +6132,7 @@ for (const [key, cid] of [['top', 'fleetChartTop'], ['bot', 'fleetChartBot']]) {
 
 $('pickOrigBtn').addEventListener('click', () => setPickingTarget(pickingTarget === 'origin' ? null : 'origin'));
 $('pickDestBtn').addEventListener('click', () => setPickingTarget(pickingTarget === 'dest' ? null : 'dest'));
+['stopModeSel', 'autoKmInput'].forEach(id => $(id).addEventListener('change', () => keepScenarioStop(null)));
 $('swapOdBtn').addEventListener('click', () => {
   const tmp = originPt;
   originPt = destPt;

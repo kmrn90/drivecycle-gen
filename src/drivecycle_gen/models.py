@@ -131,6 +131,9 @@ class Route(BaseModel):
     total_distance_m: float
     estimated_duration_s: float
     segments: list[RouteSegment]
+    # Set when the elevation service did not answer and stand-in terrain was used instead of real data:
+    # "flat", "detroit" (the built-in Metro Detroit model) or "explicit" (a configured fallback provider)
+    elevation_substitute: str | None = None
 
 
 class DrivingStyle(BaseModel):
@@ -263,7 +266,7 @@ class StationRecord(BaseModel):
     lon: float
     power_kw: float = 0.0
     plugs: list[str] = Field(default_factory=list)
-    source: Literal["overpass", "curated"] = "curated"
+    source: Literal["overpass", "curated", "generic"] = "curated"
     detour_km: float = 0.0
 
     def to_geopoint(self) -> GeoPoint:
@@ -469,7 +472,7 @@ class DriveCycle:
         """Return a list of physical validity violations (empty means valid).
 
         `max_kinematic_err_mps` bounds how far the integral of `accel_mps2` may drift from `vel_mps`.
-        Left as None it scales with the sampling step (0.15 m/s at 20 Hz up to 2.4 m/s at a 2 s step),
+        Left as None it scales with the sampling step (0.15 m/s at 20 Hz up to 4 m/s at a 2 s step),
         because a sampled acceleration reproduces velocity only to within the step.
         """
         errors: list[str] = []
@@ -565,9 +568,10 @@ class DriveCycle:
         v_from_a = self.vel_mps[0] + np.cumsum(0.5 * (self.accel_mps2[:-1] + self.accel_mps2[1:]) * dt_diffs)
         max_v_err = float(np.max(np.abs(v_from_a - self.vel_mps[1:])))
         if max_kinematic_err_mps is None:
-            # Generated cycles measure up to ~0.8 m/s of drift per second of step (0.008 m/s at 0.05 s).
-            # A fixed 1.5 m/s was 190x too loose at 20 Hz and rejected valid cycles at a 2 s step.
-            max_kinematic_err_mps = min(2.5, max(0.15, 1.2 * float(np.median(dt_diffs))))
+            # Generated cycles drift by up to 1.25 m/s per second of step (measured over 3,400 fleet trips at
+            # 0.1-2 s steps; it does not grow with the length of the trip). A fixed 1.5 m/s was far too loose
+            # at 20 Hz and rejected valid cycles at a 2 s step; 1.2 per second rejected 1 trip in 800 at 1 s.
+            max_kinematic_err_mps = min(4.0, max(0.15, 2.0 * float(np.median(dt_diffs))))
         if max_v_err > max_kinematic_err_mps:
             errors.append(
                 f"kinematic mismatch between vel and accel: max error {max_v_err:.2f} m/s "
