@@ -232,11 +232,12 @@ def _run_roadtrip_demo(
         vehicle=vspec,
         auto_stop_interval_km=auto_stops_km,
         snap_stops=snap_stops,
-        use_overpass=False,
         dt_s=dt_s,
         seed=83,
         cache_dir=cache_dir,
     )
+    if not sched.manifest.ground_truth["station_search"]["complete"]:
+        raise SystemExit(f"{preset_id}: the station search did not answer, so some stops are made up. Try again later.")
     stop_tokens = [
         (f"{s['location']}:{int(s['dwell_min'])}m:{s.get('mode', 'auto')}" if isinstance(s, dict) else s)
         for s in stop_ids
@@ -252,7 +253,7 @@ def _run_roadtrip_demo(
         + ("" if plug else "--no-plug ")
         + ("--refuel-stops " if refuel else "")
         + f"--datetime {dt_str} --style {style} --weather {weather} "
-        f"--condition {condition} --load-factor {load_factor:.1f} --no-overpass --dt {dt_s:g}"
+        f"--condition {condition} --load-factor {load_factor:.1f} --dt {dt_s:g}"
     )
     payload = serialize_schedule_for_ui(sched, title=title, cli_command=cmd)
     payload["preset_id"] = preset_id

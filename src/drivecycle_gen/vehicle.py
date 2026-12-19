@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Literal
 
 import numpy as np
 
@@ -362,6 +362,7 @@ def build_vehicle_spec(
     cold_road_load_scale: float = 1.0,
     aux_cold_scale: float = 1.0,
     aux_hot_scale: float = 1.0,
+    dc_plug: Literal["any", "ccs", "nacs"] = "any",
 ) -> VehicleSpec:
     """Create a VehicleSpec backed by MY2026 EPA segment road-load & test-weight statistics."""
     if segment not in EPA_VEHICLE_SEGMENTS:
@@ -455,6 +456,7 @@ def build_vehicle_spec(
         cold_road_load_scale=float(np.clip(cold_road_load_scale, 0.0, 2.0)),
         aux_cold_scale=float(np.clip(aux_cold_scale, 0.0, 40.0)),
         aux_hot_scale=float(np.clip(aux_hot_scale, 0.0, 15.0)),
+        dc_plug=dc_plug,
     )
 
 
@@ -664,10 +666,19 @@ def estimate_cycle_energy(
     - BEV & PHEV share identical regen efficiency and disable regen when `ev_frac >= 0.90` (top-of-charge).
     - Hybrid applies both a regen power cap (45 kW) and a rolling 60-second regen energy cap (0.5 kWh).
     - Conventional ICE gets zero regenerative braking and includes idle fuel burn when stopped.
+    - On a ferry (`cycle.on_ferry`) the car is carried, parked on deck and switched off: no energy is used,
+      and the crossing does not count as distance driven in Wh/mi or mpg.
     """
     t = cycle.time_s
     v = cycle.vel_mps
     a = cycle.accel_mps2
+    ferry = (cycle.on_ferry >= 0.5) if cycle.on_ferry is not None else None
+    if ferry is not None and not bool(np.any(ferry)):
+        ferry = None
+    if ferry is not None:
+        # To the energy model the car stands still for the crossing: the boat does the moving
+        v = np.where(ferry, 0.0, v)
+        a = np.where(ferry, 0.0, a)
     g_pct = cycle.grade_pct
     amb_c = np.maximum(-30.0, cycle.ambient_temp_c)
     elev_m = cycle.elevation_m if cycle.elevation_m is not None else np.full_like(t, 200.0)
@@ -771,6 +782,8 @@ def estimate_cycle_energy(
     vtype = vehicle.vehicle_type
     reg_eff = vehicle.regen_efficiency
     reg_cap_kw = vehicle.regen_power_cap_kw
+    if ferry is not None:
+        aux_kw_arr = np.where(ferry, 0.0, aux_kw_arr)  # heating, cooling and electronics are off on deck
     reg_60s_cap = vehicle.regen_rolling_60s_kwh_cap
     reg_soc_cut = vehicle.regen_soc_cutoff
     min_aux_kw = MIN_AUX_POWER_KW.get(vtype, BASE_AUX_KW)
@@ -894,7 +907,7 @@ def estimate_cycle_energy(
                 depleted_time_s += dt_i
         else:
             # Conventional ICE: smooth low-speed idle/parasitic fuel burn (full at standstill, fading smoothly over creep)
-            idle_kw = ice_idle_kw * math.exp(-vi / 3.5)
+            idle_kw = 0.0 if (ferry is not None and ferry[i]) else ice_idle_kw * math.exp(-vi / 3.5)
             prop_kw = (max(0.0, pw) / float(ice_eff_arr[i])) + (aux_i / max(0.20, float(ice_eff_arr[i]))) + idle_kw
             fuel_kwh = prop_kw * dt_h
             actual_fuel_kwh = min(fuel_rem_kwh, fuel_kwh)
@@ -938,7 +951,7 @@ def estimate_cycle_energy(
         fuel_range_arr[i] = fl_mi_left
         est_range_arr[i] = ev_mi_left + fl_mi_left
 
-    total_dist_mi = cycle.distance_m * M_TO_MI
+    total_dist_mi = (cycle.distance_m if ferry is None else float(np.sum(0.5 * (v[1:] + v[:-1]) * np.diff(t)))) * M_TO_MI
     ev_dist_mi = ev_dist_m * M_TO_MI
     fuel_dist_mi = fuel_dist_m * M_TO_MI
     net_ev_kwh = max(0.0, total_ev_used_kwh - ev_regen_kwh)
@@ -1155,6 +1168,7 @@ def stop_cycle_on_depletion(
         headwind_mps=_extend(cycle.headwind_mps, tail_val=0.0),
         crosswind_mps=_extend(cycle.crosswind_mps, tail_val=0.0),
         route_segments_summary=list(cycle.route_segments_summary),
+        on_ferry=_extend(cycle.on_ferry),
     )
     apply_vehicle_energy_to_cycle(
         stopped,

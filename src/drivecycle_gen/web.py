@@ -17,6 +17,7 @@ import socket
 import threading
 import time
 import uuid
+import warnings
 import webbrowser
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
@@ -36,12 +37,23 @@ from drivecycle_gen.elevation import MetroDetroitTerrainProvider, OpenTopoDataPr
 from drivecycle_gen.export import export_cycle_csv_bytes, export_fleet_zip_bytes, stitch_continuous_cycle
 from drivecycle_gen.fleet_stats import compute_fleet_analytics
 from drivecycle_gen.geocoding import geocode_search, reverse_geocode
-from drivecycle_gen.kinematics import DRIVING_STYLES, SAMPLED_STYLE_NAMES, TRAFFIC_PROFILES, get_driving_style, sample_driver_style, synthesize_drive_cycle
+from drivecycle_gen.kinematics import (
+    CRUISE_OVER_MPH_RANGE,
+    DRIVING_STYLES,
+    PASSING_BOOST_MPH_RANGE,
+    SAMPLED_STYLE_NAMES,
+    TRAFFIC_PROFILES,
+    get_driving_style,
+    sample_driver_style,
+    synthesize_drive_cycle,
+    with_speed_settings,
+)
 from drivecycle_gen.models import DriveCycle, GeoPoint, RegionSpec, ScheduleManifest, SoakEventRecord, TripEventRecord, WaypointStop
 from drivecycle_gen.personas import DEFAULT_PLUG_IN_MIX, FLEET_ARCHETYPES, PERSONAS
 from drivecycle_gen.progress import ProgressReporter, SimulationCancelled, activate_progress
 from drivecycle_gen.regions import REGIONS, get_region, point_in_region
 from drivecycle_gen.routing import (
+    MapDownloadError,
     OSMnxRouteProvider,
     OSRMRouteProvider,
     RouteProvider,
@@ -130,6 +142,48 @@ def _num(
     return val
 
 
+PHEV_MAX_EV_RANGE_MI = 150.0
+
+
+SAME_PLACE_MESSAGE = (
+    "The start and the destination are the same place, so there is nothing to drive. "
+    "Choose a different destination, or add a stop on the way to make it a round trip."
+)
+
+
+def _require_somewhere_to_go(points: list[GeoPoint]) -> None:
+    """Refuse a trip whose start, stops and end are all one spot, in words the user can act on."""
+    if len(points) >= 2 and waypoints_span_km(points) < 0.05:
+        raise ValueError(SAME_PLACE_MESSAGE)
+
+
+def _in_plain_words(exc: BaseException) -> str:
+    """The text of an error as the page shows it."""
+    text = str(exc) or type(exc).__name__
+    if "snapped to the same node" in text:
+        # The router's way of saying that the points lie on one spot of the road network
+        return SAME_PLACE_MESSAGE
+    return text
+
+
+def _ev_range_mi(body: dict[str, Any], vehicle_type: str) -> float | None:
+    """The electric range asked for, or None for the vehicle's own.
+
+    Only cars with a plug have one. A plug-in hybrid's is what it drives on its battery alone, so the range of a
+    long-range EV is refused for it: the 280 miles left in the page's box from the EV chosen before gave a
+    "hybrid" a 96 kWh battery, and it never used fuel.
+    """
+    if vehicle_type not in ("bev", "phev") or body.get("ev_range_mi") in (None, "", 0, "0"):
+        return None
+    ev_range = _num(body, "ev_range_mi", None, gt=0.0, hi=2000.0)
+    if vehicle_type == "phev" and ev_range is not None and ev_range > PHEV_MAX_EV_RANGE_MI:
+        raise ValueError(
+            f"ev_range_mi is {ev_range:g} miles, but a plug-in hybrid drives at most {PHEV_MAX_EV_RANGE_MI:g} miles on its "
+            "battery; leave it empty for the usual range, or choose Battery EV."
+        )
+    return ev_range
+
+
 def _int(body: dict[str, Any], key: str, default: int, *, lo: int, hi: int) -> int:
     """A whole number from a request body within [lo, hi] (see `_num`)."""
     val = _num(body, key, float(default), lo=float(lo), hi=float(hi))
@@ -150,6 +204,24 @@ def _thermal_kwargs(body: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _dc_plug(body: dict[str, Any]) -> Any:
+    """Which fast-charging plugs the car can use; anything unknown means its own plug and an adapter."""
+    plug = str(body.get("dc_plug") or "any")
+    return plug if plug in ("ccs", "nacs") else "any"
+
+
+# Stops the simulator places by itself. One without a station behind it is made up.
+_PLANNED_STOP_PURPOSES = ("road_trip_stop", "overnight_hotel", "bev_en_route_dc_fast", "bev_low_range_dc_fast", "refuel_stop")
+
+
+def _speed_settings(body: dict[str, Any]) -> tuple[float | None, float | None]:
+    """The user's own cruising speed over the limit and passing speed-up, in mph; None where left to the style."""
+    return (
+        _num(body, "cruise_over_mph", None, lo=CRUISE_OVER_MPH_RANGE[0], hi=CRUISE_OVER_MPH_RANGE[1]),
+        _num(body, "passing_boost_mph", None, lo=PASSING_BOOST_MPH_RANGE[0], hi=PASSING_BOOST_MPH_RANGE[1]),
+    )
+
+
 def _cli_tail(
     body: dict[str, Any],
     *,
@@ -167,6 +239,13 @@ def _cli_tail(
     tail = f" --load-factor {round(float(load_factor), 3):g}" if load_factor is not None else ""
     if cadence and cadence != "every_day":
         tail += f" --plug-in {cadence}"
+    if _dc_plug(body) != "any":
+        tail += f" --dc-plug {_dc_plug(body)}"
+    cruise_over, passing_boost = _speed_settings(body)
+    if cruise_over is not None:
+        tail += f" --cruise-over-mph {round(cruise_over, 2):g}"
+    if passing_boost is not None:
+        tail += f" --passing-boost-mph {round(passing_boost, 2):g}"
     notes: list[str] = list(extra_notes)
     if trailer_lbs:
         notes.append(f"trailer {trailer_lbs:.0f} lb ({trailer_type}): its aerodynamic drag")
@@ -397,7 +476,7 @@ def serialize_schedule_for_ui(
                 idx_sample = base_idx
             vtype_leg = str(cyc.metadata.get("vehicle_type", "bev"))
             for k in idx_sample:
-                dist_all.append(round(cum_dist_km + float(s_m[k]) / 1000.0, 2))
+                dist_all.append(max(round(cum_dist_km + float(s_m[k]) / 1000.0, 2), dist_all[-1] if dist_all else 0.0))
                 time_all.append(round(cum_time_s + float(cyc.time_s[k]), 1))
                 spd_all.append(round(float(cyc.vel_mps[k] * 3.6), 1))
                 elev_all.append(round(float(elev_arr[k]), 1))
@@ -456,9 +535,11 @@ def serialize_schedule_for_ui(
             sgt = sk.ground_truth
             s_lat = float(sgt.get("lat") or sgt.get("station_lat") or (lat_all[-1] if lat_all else 0.0))
             s_lon = float(sgt.get("lon") or sgt.get("station_lon") or (lon_all[-1] if lon_all else 0.0))
+            # Never behind the last plotted point: the summed leg lengths can round 10 m short of it
+            stop_km = max(round(cum_dist_km, 2), dist_all[-1] if dist_all else 0.0)
             stops_out.append(
                 {
-                    "dist_km": round(cum_dist_km, 2),
+                    "dist_km": stop_km,
                     "start_time_s": round(cum_time_s, 1),
                     "end_time_s": round(cum_time_s + sk.duration_s, 1),
                     "stop_type": sk.stop_type,
@@ -468,7 +549,13 @@ def serialize_schedule_for_ui(
                     "refueled": sk.refueled,
                     "lat": round(s_lat, 5),
                     "lon": round(s_lon, 5),
-                    "name": str(sgt.get("station_name") or sgt.get("location_name") or sgt.get("location_id") or "Stop"),
+                    "name": ("Overnight near " if sk.stop_type == "hotel" and sgt.get("station_name") else "")
+                    + str(sgt.get("station_name") or sgt.get("location_name") or sgt.get("location_id") or "Stop"),
+                    "made_up": bool(
+                        not sgt.get("station_source")
+                        and sgt.get("stop_origin") != "manual"
+                        and sgt.get("purpose") in _PLANNED_STOP_PURPOSES
+                    ),
                     "brand": str(sgt.get("station_brand") or ""),
                     "plugs": list(sgt.get("station_plugs") or []),
                     "source": str(sgt.get("station_source") or "anchor"),
@@ -510,7 +597,7 @@ def serialize_schedule_for_ui(
                     (cum_time_s, rng_all[-1], ev_rng_all[-1], fl_rng_all[-1], en_pct_all[-1], batt_all[-1]),
                     (cum_time_s + sk.duration_s, end_rng, end_ev_r, end_fl_r, end_en, end_bt),
                 ):
-                    dist_all.append(round(cum_dist_km, 2))
+                    dist_all.append(stop_km)
                     time_all.append(round(t_pt, 1))
                     spd_all.append(0.0)
                     elev_all.append(elev_all[-1])
@@ -540,12 +627,21 @@ def serialize_schedule_for_ui(
     total_ev_kwh = round(sum(float(sched.cycles[t.trip_id].metadata.get("trip_ev_kwh", 0.0)) for t in trips), 2)
     total_fuel_gal = round(sum(float(sched.cycles[t.trip_id].metadata.get("trip_fuel_gal", 0.0)) for t in trips), 2)
     total_regen_kwh = round(sum(float(sched.cycles[t.trip_id].metadata.get("trip_regen_kwh", 0.0)) for t in trips), 2)
-    total_mi = total_km * 0.621371
+    # Ferry crossings: part of the distance covered and of the time the trip takes, but the car is carried
+    # there, so they count neither as driving time nor in the speed and consumption of the driving
+    ferry_parts = [sched.cycles[t.trip_id].ferry_km_and_min() for t in trips]
+    ferry_km = round(sum(p[0] for p in ferry_parts), 2)
+    ferry_min = round(sum(p[1] for p in ferry_parts), 1)
+    total_drive_s = max(0.0, total_drive_s - 60.0 * ferry_min)
+    road_km = max(0.0, total_km - ferry_km)
+    total_mi = road_km * 0.621371
     summary = {
         "distance_km": total_km,
+        "ferry_km": ferry_km,
+        "ferry_min": ferry_min,
         "drive_min": round(total_drive_s / 60.0, 1),
         "stop_min": round(total_stop_s / 60.0, 1),
-        "mean_speed_kph": round((total_km / (total_drive_s / 3600.0)) if total_drive_s > 0 else 0.0, 1),
+        "mean_speed_kph": round((road_km / (total_drive_s / 3600.0)) if total_drive_s > 0 else 0.0, 1),
         "max_speed_kph": round(max((t.summary_metrics["max_speed_kph"] for t in trips), default=0.0), 1),
         "stop_count": int(sum(t.summary_metrics["stop_count"] for t in trips)),
         "elev_min_m": round(min(elev_all), 0) if elev_all else 0.0,
@@ -601,6 +697,7 @@ def serialize_schedule_for_ui(
         "summary": summary,
         "destination_name": destination_name,
         "ran_empty": ran_empty,
+        "station_search": sched.manifest.ground_truth.get("station_search"),
         "elevation_substitute": elevation_substitute,
         "legs": leg_records,
         "stops": stops_out,
@@ -826,6 +923,29 @@ class _StudioState:
                     self._providers[key] = OSMnxRouteProvider(cache_dir=self.cache_dir, elevation_provider=elev)
             return self._providers[key]
 
+    def road_map_or_online(
+        self, provider: RouteProvider, region: RegionSpec, router_used: str, progress: ProgressReporter | None = None
+    ) -> tuple[RouteProvider, str, bool]:
+        """The router as chosen, or the online routing service when the area's street map cannot be had.
+
+        A built-in region is routed on its street map, downloaded once from the OpenStreetMap servers. With
+        those down, a first run of Detroit -> Chicago sat for five minutes and ended in a network error. The
+        third value says whether the online service stands in.
+        """
+        ensure = getattr(provider, "ensure_graph", None)
+        if provider.provider_name != "osmnx" or ensure is None:
+            return provider, router_used, False
+        if progress is not None:
+            progress.report(9.0, "Loading the street map of this area…", force=True)
+        try:
+            ensure(region)
+        except MapDownloadError as exc:
+            warnings.warn(f"{exc} Routing online instead.", UserWarning, stacklevel=2)
+            if progress is not None:
+                progress.report(9.5, "Street map unavailable; routing online instead…", force=True)
+            return self.get_provider("us_cross_country", router="osrm"), "OSRM · Global Road Routing (street map unavailable)", True
+        return provider, router_used, False
+
     def resolve_hybrid_routing(
         self,
         waypoints: list[GeoPoint],
@@ -927,8 +1047,10 @@ class _StudioState:
         dest = self._parse_ui_point(body["destination"], pref_reg, "to")
         ui_stops = self._parse_ui_stops(body.get("stops"), pref_reg)
         all_pts = [orig, *(s.point for s in ui_stops), dest]
+        _require_somewhere_to_go(all_pts)
         dt = datetime.fromisoformat(str(body.get("datetime", "2026-04-06T07:45")))
         style_name = str(body.get("style", "moderate"))
+        cruise_over, passing_boost = _speed_settings(body)
         traffic_val = body.get("traffic")
         if traffic_val in (None, "", "auto"):
             traffic_val = None
@@ -938,7 +1060,7 @@ class _StudioState:
         seed = _int(body, "seed", 83, lo=0, hi=2**32 - 1)
         v_seg = str(body.get("vehicle_segment", "midsize_suv"))
         v_type = str(body.get("vehicle_type", "bev"))
-        ev_rng = _num(body, "ev_range_mi", None, gt=0.0, hi=2000.0) if body.get("ev_range_mi") not in (None, "", 0, "0") else None
+        ev_rng = _ev_range_mi(body, v_type)
         cadence = str(body.get("plug_in_cadence", "every_day"))
         high_detail = bool(body.get("high_detail_osmnx", False))
         vspec = build_vehicle_spec(
@@ -947,6 +1069,7 @@ class _StudioState:
             ev_range_mi=ev_rng,
             plug_in_cadence=cadence,  # type: ignore[arg-type]
             **_thermal_kwargs(body),
+            dc_plug=_dc_plug(body),
         )
         trailer_lbs = _num(body, "trailer_weight_lbs", None, lo=0.0, hi=12000.0)
         trailer_type = str(body.get("trailer_type") or "auto")
@@ -964,6 +1087,7 @@ class _StudioState:
             router=str(body.get("router", "auto")),
             high_detail_osmnx=high_detail,
         )
+        provider, router_used, map_fallback = self.road_map_or_online(provider, region, router_used, progress)
         cli_reg = region.name if region.name in REGIONS else "us_cross_country"
         cli_router_flag = " --router osrm" if provider.provider_name == "osrm" and cli_reg != "us_cross_country" else ""
         stop_cli_tokens = [
@@ -990,6 +1114,8 @@ class _StudioState:
                         route_provider=provider,
                         start_time=dt,
                         style=style_name,
+                        cruise_over_mph=cruise_over,
+                        passing_boost_mph=passing_boost,
                         traffic=traffic_val,
                         weather=weather_mode,
                         weather_condition=condition,
@@ -1020,6 +1146,8 @@ class _StudioState:
                             route_provider=provider,
                             start_time=dt,
                             style=style_name,
+                            cruise_over_mph=cruise_over,
+                            passing_boost_mph=passing_boost,
                             traffic=traffic_val,
                             weather=weather_mode,
                             weather_condition=condition,
@@ -1053,12 +1181,14 @@ class _StudioState:
             )
             payload = serialize_schedule_for_ui(sched, title=f"{orig.name} → {dest.name}", cli_command=cmd, destination_name=dest.name)
             payload["router_used"] = router_used
+            payload["map_fallback"] = map_fallback
             payload["run_id"] = self._remember_run(sched, cli_reg)
             if progress is not None:
                 progress.report(100.0, "Complete", force=True)
             return payload
 
         style_obj = sample_driver_style(rng) if style_name in SAMPLED_STYLE_NAMES else get_driving_style(style_name)
+        style_obj = with_speed_settings(style_obj, cruise_over, passing_boost)
         temp_model = get_corridor_temperature_model(
             points=[(p.lat, p.lon) for p in all_pts],
             mode=weather_mode,
@@ -1148,6 +1278,7 @@ class _StudioState:
             destination_name=dest.name,
         )
         payload["router_used"] = router_used
+        payload["map_fallback"] = map_fallback
         payload["run_id"] = self._remember_run(single, cli_reg)
         if progress is not None:
             progress.report(100.0, "Complete", force=True)
@@ -1163,8 +1294,10 @@ class _StudioState:
         ui_stops = self._parse_ui_stops(body.get("stops"), pref_reg)
         waypoints: list[GeoPoint | WaypointStop] = [orig, *ui_stops, dest]
         all_pts = [orig, *(s.point for s in ui_stops), dest]
+        _require_somewhere_to_go(all_pts)
         dt = datetime.fromisoformat(str(body.get("datetime", "2026-07-11T08:30")))
         style_name = str(body.get("style", "moderate"))
+        cruise_over, passing_boost = _speed_settings(body)
         rt_traffic_raw = body.get("traffic")
         rt_traffic = None if rt_traffic_raw in (None, "", "auto") else str(rt_traffic_raw)
         weather_mode = str(body.get("weather", "climatology"))
@@ -1184,7 +1317,7 @@ class _StudioState:
         seed = _int(body, "seed", 83, lo=0, hi=2**32 - 1)
         v_seg = str(body.get("vehicle_segment", "midsize_suv"))
         v_type = str(body.get("vehicle_type", "bev"))
-        ev_rng = _num(body, "ev_range_mi", None, gt=0.0, hi=2000.0) if body.get("ev_range_mi") not in (None, "", 0, "0") else None
+        ev_rng = _ev_range_mi(body, v_type)
         cadence = str(body.get("plug_in_cadence", "every_day"))
         vspec = build_vehicle_spec(
             segment=v_seg,  # type: ignore[arg-type]
@@ -1192,6 +1325,7 @@ class _StudioState:
             ev_range_mi=ev_rng,
             plug_in_cadence=cadence,  # type: ignore[arg-type]
             **_thermal_kwargs(body),
+            dc_plug=_dc_plug(body),
         )
         trailer_lbs = _num(body, "trailer_weight_lbs", None, lo=0.0, hi=12000.0)
         trailer_type = str(body.get("trailer_type") or "auto")
@@ -1208,7 +1342,8 @@ class _StudioState:
             router=str(body.get("router", "auto")),
             high_detail_osmnx=high_detail,
         )
-        use_overpass = bool(body.get("use_overpass", span_km < 550.0))
+        provider, router_used, map_fallback = self.road_map_or_online(provider, region, router_used, progress)
+        use_overpass = bool(body.get("use_overpass", True))
         rt_rep = progress.subrange(10.0, 92.0) if progress is not None else None
         with activate_progress(rt_rep):
             sched = generate_road_trip(
@@ -1217,6 +1352,8 @@ class _StudioState:
                 route_provider=provider,
                 start_time=dt,
                 style=style_name,
+                cruise_over_mph=cruise_over,
+                passing_boost_mph=passing_boost,
                 traffic=rt_traffic,
                 weather=weather_mode,
                 weather_condition=condition,
@@ -1244,6 +1381,7 @@ class _StudioState:
         ]
         cmd = (
             f"drivecycle-gen road-trip --region {cli_reg} --from {orig.id} --to {dest.id} "
+            + ("--router osrm " if provider.provider_name == "osrm" and cli_reg != "us_cross_country" else "")
             + (f"--stops \"{';'.join(stop_cli_tokens)}\" " if stop_cli_tokens else "")
             + (f"--auto-stops-km {auto_km_f:.0f} " if auto_km_f else "")
             + (f"--max-drive-hours {max_hrs_f:.1f} " if max_hrs_f else "")
@@ -1267,6 +1405,7 @@ class _StudioState:
         )
         payload["run_id"] = self._remember_run(sched, cli_reg)
         payload["router_used"] = router_used
+        payload["map_fallback"] = map_fallback
         if progress is not None:
             progress.report(100.0, "Complete", force=True)
         return payload
@@ -1280,10 +1419,11 @@ class _StudioState:
         weather_mode = str(body.get("weather", "climatology"))
         condition = str(body.get("condition", "auto"))
         towing_share = _num(body, "towing_share", 0.0, lo=0.0, hi=1.0)
+        max_cruise_over, max_passing_boost = _speed_settings(body)  # in a fleet: no driver faster than this
         seed = _int(body, "seed", 83, lo=0, hi=2**32 - 1)
         v_seg = str(body.get("vehicle_segment", "midsize_suv"))
         v_type = str(body.get("vehicle_type", "bev"))
-        ev_rng = _num(body, "ev_range_mi", None, gt=0.0, hi=2000.0) if body.get("ev_range_mi") not in (None, "", 0, "0") else None
+        ev_rng = _ev_range_mi(body, v_type)
         cadence = str(body.get("plug_in_cadence", "every_day"))
         archetype_mix = body.get("archetype_mix") if isinstance(body.get("archetype_mix"), dict) else None
         plug_in_mix = body.get("plug_in_mix") if isinstance(body.get("plug_in_mix"), dict) else None
@@ -1293,6 +1433,7 @@ class _StudioState:
             ev_range_mi=ev_rng,
             plug_in_cadence=cadence,  # type: ignore[arg-type]
             **_thermal_kwargs(body),
+            dc_plug=_dc_plug(body),
         )
 
         location_mode = str(body.get("location_mode", "region"))
@@ -1337,7 +1478,7 @@ class _StudioState:
                     use_overpass=use_ov,
                     check_roads=True,  # its trips are routed online anyway
                 )
-            provider = self.get_provider("us_cross_country", router="osrm")
+            provider, map_fallback = self.get_provider("us_cross_country", router="osrm"), False
             poi_src = str(poi_summary.get("poi_source", "osm_photon"))
             router_used = "OSRM + invented places" if poi_src == "synthetic" else f"OSRM + Real POIs ({poi_src})"
             flt_start = 15.0
@@ -1358,8 +1499,9 @@ class _StudioState:
                     cache_dir=self.cache_dir,
                     use_overpass=use_ov,
                 )
-            provider = self.get_provider(base_reg.name)
-            router_used = f"OSMnx · {base_reg.display_name}"
+            provider, router_used, map_fallback = self.road_map_or_online(
+                self.get_provider(base_reg.name), region, f"OSMnx · {base_reg.display_name}", progress
+            )
             flt_start = 10.0
             cli_region_str = base_reg.name
 
@@ -1378,6 +1520,8 @@ class _StudioState:
                 weather=weather_mode,
                 weather_condition=condition,
                 towing_share=towing_share,
+                max_cruise_over_mph=max_cruise_over,
+                max_passing_boost_mph=max_passing_boost,
                 vehicle=vspec,
                 dt_s=flt_dt,
                 seed=seed,
@@ -1393,7 +1537,9 @@ class _StudioState:
             )
         else:
             cmd = (
-                f"drivecycle-gen fleet --region {cli_region_str} "
+                # The command line routes a fleet on the street map only
+                ("# This run was routed online, as the street map could not be downloaded; the command needs the map.\n" if map_fallback else "")
+                + f"drivecycle-gen fleet --region {cli_region_str} "
                 f"--drivers {n_drivers} --days {days} --start-date {start_dt.strftime('%Y-%m-%d')} "
                 f"--segment {v_seg} --vehicle-type {v_type} "
                 + (f"--ev-range-mi {ev_rng:g} " if ev_rng else "")
@@ -1427,6 +1573,7 @@ class _StudioState:
             fleet_id=fleet_id,
             inline_max_drivers=12,
         )
+        out["map_fallback"] = map_fallback
         if progress is not None:
             progress.report(100.0, "Complete", force=True)
         return out
@@ -1538,7 +1685,7 @@ class _StudioState:
                 with self._jobs_lock:
                     if job.status != "cancelled":
                         job.status = "error"
-                        job.error = str(exc)
+                        job.error = _in_plain_words(exc)
                         job.finished_at = time.monotonic()
 
         job.thread = threading.Thread(target=_worker, name=f"studio-job-{job_id}", daemon=True)

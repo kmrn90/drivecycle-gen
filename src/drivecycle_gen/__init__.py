@@ -12,6 +12,7 @@ from drivecycle_gen.kinematics import (
     TRAFFIC_PROFILES,
     get_driving_style,
     sample_driver_style,
+    with_speed_settings,
     synthesize_drive_cycle,
 )
 from drivecycle_gen.map_view import build_map_viewer_html, extract_vector_basemap, write_map_viewer
@@ -155,6 +156,7 @@ __all__ = [
     "propulsion_efficiency_vs_speed",
     "resolve_weather_condition",
     "sample_driver_style",
+    "with_speed_settings",
     "seasonal_corridor_surge",
     "stitch_continuous_cycle",
     "synthesize_drive_cycle",

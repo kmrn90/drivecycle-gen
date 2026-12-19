@@ -4244,7 +4244,7 @@ def test_regression_station_search_is_not_cut_off_before_the_nearest(tmp_path: P
 
     from drivecycle_gen import stations as st_mod
 
-    lat0, lon0 = 40.0, -100.0  # open country, far from every curated station
+    lat0, lon0 = 47.0, 20.0  # outside North America, where the search is live
 
     def element(el_id: int, amenity: str, km_north: float, km_east: float, **tags: str) -> dict:
         return {
@@ -4261,7 +4261,8 @@ def test_regression_station_search_is_not_cut_off_before_the_nearest(tmp_path: P
             self.elements = sorted(elements, key=lambda e: e["id"])
             self.queries: list[str] = []
 
-        def post(self, url, data=None, timeout=None):
+        def post(self, url, data=None, headers=None, timeout=None):
+            assert headers and headers.get("User-Agent"), "Overpass turns away requests that do not name the program"
             ql = data["data"]
             self.queries.append(ql)
             limit = re.search(r"out center (\d+);", ql)
@@ -5059,39 +5060,42 @@ def test_regression_station_lookup_radius_cells_outages_and_charger_tags(tmp_pat
             asked.append((lat, lon, radius_m))
             return self.answer
 
+        def _query_photon(self, lat, lon, radius_km, kind):
+            return []
+
     # The radius asked for is the radius searched: 20, 28 and 35 km were all cut to 15 km
     finder = Finder(cache_dir=tmp_path / "st")
     for km in (12.0, 20.0, 28.0, 35.0):
-        finder.find_nearest(46.0 + km / 100.0, -100.0, kind="fuel", max_radius_km=km)
+        finder.find_nearest(46.0 + km / 100.0, 20.0, kind="fuel", max_radius_km=km)
     assert [r for _, _, r in asked] == [12_800, 20_800, 28_800, 35_800]
 
     # A fuel station 30 km out is found when 35 km is asked for (the scheduler's last resort)
-    far = {"type": "node", "id": 7, "lat": 48.27, "lon": -100.0, "tags": {"amenity": "fuel", "name": "Far Fuel"}}
+    far = {"type": "node", "id": 7, "lat": 48.27, "lon": 20.0, "tags": {"amenity": "fuel", "name": "Far Fuel"}}
     finder.answer = [far]
-    found = finder.find_nearest(48.0, -100.0, kind="fuel", max_radius_km=35.0)
+    found = finder.find_nearest(48.0, 20.0, kind="fuel", max_radius_km=35.0)
     assert found is not None and found.name == "Far Fuel" and 29.0 < found.detour_km < 31.0
-    assert finder.find_nearest(48.0, -100.0, kind="fuel", max_radius_km=12.0) is None
+    assert finder.find_nearest(48.0, 20.0, kind="fuel", max_radius_km=12.0) is None
 
     # Points in the same cache cell share one answer, fetched around the cell centre with a margin, so it
     # holds for each of them; distances are measured from the point that asked
     asked.clear()
-    near = {"type": "node", "id": 1, "lat": 46.005, "lon": -100.0, "tags": {"amenity": "fuel", "name": "A"}}
+    near = {"type": "node", "id": 1, "lat": 46.005, "lon": 20.0, "tags": {"amenity": "fuel", "name": "A"}}
     finder.answer = [near]
-    north = finder.find_nearest(46.0049, -100.0, kind="fuel")
-    south = finder.find_nearest(45.9951, -100.0, kind="fuel")
-    assert asked == [(46.0, -100.0, 12_800)]
+    north = finder.find_nearest(46.0049, 20.0, kind="fuel")
+    south = finder.find_nearest(45.9951, 20.0, kind="fuel")
+    assert asked == [(46.0, 20.0, 12_800)]
     assert north.detour_km == 0.01 and south.detour_km == 1.1
-    assert len(list((tmp_path / "st").rglob("ov3_46.00_-100.00_fuel_12000.json"))) == 1
+    assert len(list((tmp_path / "st").rglob("ov3_46.00_20.00_fuel_12000.json"))) == 1
 
     # No server answering is not "no stations here": it used to be remembered for the life of the finder
     asked.clear()
     outage = Finder(cache_dir=tmp_path / "st2")
     outage.answer = None
-    assert outage.find_nearest(47.0, -100.0, kind="fuel") is None
-    assert outage.find_nearest(47.0, -100.0, kind="fuel") is None and len(asked) == 1, "no hammering during the outage"
-    outage.answer = [{"type": "node", "id": 2, "lat": 47.001, "lon": -100.0, "tags": {"amenity": "fuel", "name": "B"}}]
+    assert outage.find_nearest(47.0, 20.0, kind="fuel") is None
+    assert outage.find_nearest(47.0, 20.0, kind="fuel") is None and len(asked) == 1, "no hammering during the outage"
+    outage.answer = [{"type": "node", "id": 2, "lat": 47.001, "lon": 20.0, "tags": {"amenity": "fuel", "name": "B"}}]
     outage._outage_until = 0.0  # the cooldown has passed
-    assert outage.find_nearest(47.0, -100.0, kind="fuel").name == "B"
+    assert outage.find_nearest(47.0, 20.0, kind="fuel").name == "B"
 
 
 def test_regression_city_pois_cache_order_and_curated_fleet_regions(tmp_path: Path, monkeypatch) -> None:
@@ -5658,11 +5662,13 @@ def test_regression_low_severity_routing_findings(tmp_path: Path, monkeypatch) -
     assert by_name["Connector"].highway_type in ("trunk", "motorway") and by_name["Connector"].speed_limit_mps > 24.0
     assert by_name["Main St"].highway_type == "primary" and by_name["Main St"].speed_limit_mps < 18.0  # was trunk, 50 mph
     assert by_name["Lake Ferry"].highway_type == "ferry" and abs(by_name["Lake Ferry"].speed_limit_mps - 5.0) < 0.01
-    assert any("6.0 km by ferry" in str(w.message) for w in caught)
+    assert not any("ferry" in str(w.message) for w in caught)  # the crossing is modelled now, not warned about
     crossing = synthesize_drive_cycle(
         route=mixed, trip_id="ferry", dt_out_s=1.0, rng=np.random.default_rng(1), start_time=datetime(2026, 7, 11, 10, 0)
     )
     assert float(crossing.time_s[-1]) > 2750.0  # the boat's pace; 2,334 s when the ferry was a 25 mph street
+    ferry_km, ferry_min = crossing.ferry_km_and_min()
+    assert abs(ferry_km - 6.0) < 0.3 and 17.0 < ferry_min < 24.0
 
     # R26: a bus stop is not a stop sign ...
     assert routing_mod._node_is_stop_sign("stop") and routing_mod._node_is_stop_sign(["crossing", "stop"])
@@ -5910,6 +5916,8 @@ def test_regression_low_severity_web_findings(tmp_path: Path) -> None:
     payload = serialize_schedule_for_ui(sched, title="t", max_points=60)
     true_peak = max(float(c.vel_mps.max()) for c in sched.cycles.values()) * 3.6
     assert abs(max(payload["prof"]["speed_kph"]) - true_peak) < 0.06
+    # ... and never runs backwards, not by the 10 m a rounded stop position used to
+    assert all(b >= a for a, b in zip(payload["prof"]["dist_km"], payload["prof"]["dist_km"][1:]))
     # ... and the demo's commands say how its trips were run
     demo = json_loads_file(root / "docs" / "demo_data.json")
     for preset in demo["presets"]:
@@ -5917,7 +5925,9 @@ def test_regression_low_severity_web_findings(tmp_path: Path) -> None:
         dt = "0.5" if preset["preset_id"] == "detroit_la_cross_country" else "0.2"
         assert cmd.endswith(f" --dt {dt}"), preset["preset_id"]
         if params["mode"] == "road-trip":
-            assert " --no-overpass" in cmd
+            # Its trips stop at real stations, so the command must not turn the lookup off
+            assert " --no-overpass" not in cmd and preset["station_search"]["live"] and preset["station_search"]["complete"]
+            assert not any(st.get("made_up") for st in preset["stops"]), preset["preset_id"]
             assert (" --no-plug" in cmd) == (params["stop_mode"] in ("park", "refuel")), preset["preset_id"]
     assert "--dt 0.35  # closest CLI command; not reproduced:" in demo["sample_fleet"]["cli_command"]
 
@@ -5953,6 +5963,28 @@ def test_regression_low_severity_web_findings(tmp_path: Path) -> None:
     assert abs(units["typed"]["miles"] - 310.69) < 0.01 and units["typed"]["stop_km"] == 200
     assert units["again"] == {"shown": "311", "stop_shown": "124", "stop_km": 200}
     assert units["round_trip"] == {"shown": "280", "miles": 280}  # switching back and forth does not drift
+    # The driver's own cruising and passing speeds: blank leaves them to the style and sends nothing
+    spd = res["speed_settings"]
+    assert spd["blank"]["cruise_mph"] is None and spd["blank"]["pass_mph"] is None and spd["blank"]["cli"] == ""
+    assert spd["blank"]["hints"] == ["Style (13)", "Style (12.5)"] and spd["blank"]["summary"] == ""
+    assert spd["blank"]["labels"] == ["Cruise Over Limit (mph)", "Passing Speed-Up (mph)"]
+    assert (spd["set_mph"]["cruise_mph"], spd["set_mph"]["pass_mph"]) == (5, 0)  # 0 is a setting, not a blank
+    assert spd["set_mph"]["cli"] == " --cruise-over-mph 5 --passing-boost-mph 0"
+    assert spd["set_mph"]["summary"] == " · cruise +5 mph · pass +0"
+    # shown in km/h, sent in mph; the style's own values in the hints follow the unit too
+    assert (spd["in_kph"]["cruise"], spd["in_kph"]["pass"]) == ("8", "0") and spd["in_kph"]["cruise_mph"] == 5
+    assert spd["in_kph"]["labels"] == ["Cruise Over Limit (kph)", "Passing Speed-Up (kph)"]
+    assert spd["in_kph"]["hints"] == ["Style (20.9)", "Style (20.1)"]
+    # a value outside what the simulator accepts is brought to the nearest it does
+    assert (spd["clamped"]["cruise_mph"], spd["clamped"]["pass_mph"]) == (25, 0)
+    assert (spd["clamped"]["cruise"], spd["clamped"]["pass"]) == ("40.2", "0")
+    assert (spd["back"]["cruise"], spd["back"]["pass"], spd["back"]["cruise_mph"], spd["back"]["pass_mph"]) == ("5", "6", 5, 6)
+    assert spd["in_fleet_tab"] == [None, None] and spd["after_fleet_tab"] == [5, 6]  # kept across a visit to Fleet
+    # in a fleet the same two fields are caps, and say so
+    assert spd["fleet"]["labels"] == ["Max Cruise Over Limit (mph)", "Max Passing Speed-Up (mph)"]
+    assert spd["fleet"]["hints"] == ["Each driver's own"] * 2 and "cap for the whole fleet" in spd["fleet"]["note"]
+    assert spd["fleet"]["cli"] == " --cruise-over-mph 5 --passing-boost-mph 6" and spd["fleet"]["summary"].startswith(" · max cruise +5 mph")
+    assert spd["drawn"]["hints"] == ["Style (drawn)"] * 2 and spd["drawn"]["cli"] == " --cruise-over-mph 5 --passing-boost-mph 6"
     assert res["escape"] == {"while_typing": 0, "elsewhere": 1}
     assert res["hover_handlers"] == [
         "mouseenter stops-circle", "mouseleave stops-circle", "mouseenter fleet-pois-circle", "mouseleave fleet-pois-circle",
@@ -6556,6 +6588,10 @@ def test_page_looks_up_typed_places_and_shows_notices() -> None:
 
     n = res["notices"]
     assert len(n["trip"]) == 2 and n["old_payload"] == []
+    assert n["no_map"] == n["fleet_no_map"] and n["no_map"][0].startswith("The street map of this area could not be downloaded")
+    # A plug-in hybrid chosen after an EV does not keep the EV's 280 miles as its electric range
+    changed = res["type_change"]
+    assert changed["as_ev"] == {"shown": "280", "max": "600"} and (changed["shown"], changed["miles"], changed["max"]) == ("", None, "150")
     assert n["trip"][0].startswith("The car ran out of charge after 377.3 mi and did not reach Seattle")
     assert "flat ground was used" in n["trip"][1]
     assert n["shown_box"]["hidden"] is False and "Seattle &lt;b&gt;" in n["shown_box"]["html"] and n["clean_hidden"] is True
@@ -6564,6 +6600,20 @@ def test_page_looks_up_typed_places_and_shows_notices() -> None:
     assert places.startswith("25 of the 25 offices and stores are invented, because the place search did not answer")
     assert len(n["fleet_some"]) == 1 and "found too few real ones" in n["fleet_some"][0]
     assert n["fleet_clean"] == []
+    # A ferry crossing is named, with what it does and does not count towards; a trip without one says nothing
+    assert len(n["ferry"]) == 1 and n["ferry"][0].startswith("110.2 mi of this trip is by ferry (7 h 05 min on board).")
+    assert "uses no fuel or charge" in n["ferry"][0] and not any("ferry" in line for line in n["trip"] + n["no_map"])
+
+    st = res["station_notices"]
+    assert st["all_real"] == []
+    assert st["outage"][0].startswith("2 of the 3 charging and fuel stops are made up, because the station search did not answer")
+    assert st["one"][0].startswith("1 of the 2 charging and fuel stops is made up, because")
+    assert "this run did not look up real stations" in st["off"][0]
+    assert len(st["gap"]) == 2 and st["gap"][1].startswith("No public fast charger that fits this car is known within its reach")
+    assert st["labels"] == [
+        "Source: US/Canada charger list", "Made up: no real station looked up here", "Place not looked up", "Source: OpenStreetMap", "",
+    ]
+    assert st["dated"] == "Source: US/Canada charger list, 2026-12-17"
 
 
 def test_long_stretch_after_a_ramp_is_not_a_ramp(tmp_path: Path) -> None:
@@ -6733,3 +6783,892 @@ def test_city_fleet_places_stay_on_the_reachable_side_of_the_water(tmp_path: Pat
 
     monkeypatch.setattr(cf.requests, "get", no_network)
     assert build(1, "none", check_roads=True)[1] == build(1, "off")[1]
+
+
+def _charger(name: str, km: float, power: float = 250.0, plugs=("CCS1",), off_km: float = 0.2, ports: int = 4, edge_km: float = 55.0):
+    """A fast charger `km` along the straight test corridor, `off_km` north of it."""
+    from drivecycle_gen.models import StationRecord
+
+    at = _corridor_pt(km / edge_km, name, edge_km)
+    return StationRecord(
+        id=f"afdc_{name}", name=name, lat=at.lat + off_km / 111.32, lon=at.lon, station_type="ev_dc_fast",
+        power_kw=power, plugs=list(plugs), ports=ports, source="afdc",
+    )
+
+
+def _build_station_lists():
+    import importlib.util
+
+    path = Path(__file__).resolve().parents[1] / "scripts" / "build_station_lists.py"
+    spec = importlib.util.spec_from_file_location("build_station_lists", path)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def test_bundled_station_lists_are_complete_small_and_searchable() -> None:
+    """North American trips need no station service: the lists come with the package."""
+    from drivecycle_gen.station_lists import DATA_DIR, LIST_FILES, list_dates, station_list
+
+    fuel, fast = station_list("fuel"), station_list("ev_dc_fast")
+    assert len(fuel) > 120_000 and len(fast) > 12_000
+    assert sum((DATA_DIR / f).stat().st_size for f in LIST_FILES.values()) < 5_000_000
+    slow = station_list("ev_l2")
+    assert len(slow) > 50_000 and sum(s.lodging for s in slow.near(39.74, -104.99, 40.0)) >= 5
+    assert all(3.0 <= s.power_kw <= 19.5 and s.station_type == "ev_l2" for s in slow.near(39.74, -104.99, 40.0))
+    assert all(datetime.fromisoformat(d) >= datetime(2026, 12, 1) for d in list_dates().values())
+    for spot in ((42.33, -83.05), (39.74, -104.99), (49.28, -123.12), (43.65, -79.38)):
+        pumps, chargers = fuel.near(*spot, 10.0), fast.near(*spot, 15.0)
+        assert len(pumps) >= 10 and all(p.station_type == "fuel" and p.name for p in pumps)
+        assert len(chargers) >= 3 and all(20.0 <= c.power_kw <= 400.0 and c.source == "afdc" for c in chargers)
+        assert any({"CCS1", "NACS"} & set(c.plugs) for c in chargers)
+    assert len(fuel.near(19.43, -99.13, 10.0)) >= 10  # Mexico City: fuel is listed there, fast chargers are not
+    # The charger lists are used exactly where they are complete: on the US side of the Mexican border, which a
+    # coarse outline had wrong along I-10 near El Paso and in the Rio Grande Valley, and in Puerto Rico
+    from drivecycle_gen.station_lists import covers
+
+    for chargers in (fast, slow):
+        assert covers("ev_dc_fast", chargers.lat, chargers.lon).all()
+    ours = {"El Paso": (31.7619, -106.485), "I-10 at Fort Hancock": (31.175, -105.688), "Brownsville": (25.93, -97.49), "McAllen": (26.2, -98.23),
+            "San Ysidro": (32.555, -117.04), "Laredo": (27.53, -99.48), "San Juan": (18.4655, -66.1057), "Key West": (24.555, -81.78), "Halifax": (44.65, -63.58)}
+    theirs = {"Tijuana": (32.5149, -117.0382), "Ciudad Juarez": (31.69, -106.42), "Nuevo Laredo": (27.48, -99.51), "Reynosa": (26.05, -98.28),
+              "Mexicali": (32.62, -115.45), "Matamoros": (25.85, -97.5), "Nassau": (25.05, -77.35), "Bermuda": (32.3, -64.78), "Havana": (23.11, -82.37)}
+    assert all(covers("ev_dc_fast", *at) and covers("ev_l2", *at) for at in ours.values())
+    assert not any(covers("ev_dc_fast", *at) for at in theirs.values())
+    assert "OpenStreetMap contributors" in (DATA_DIR / "README.md").read_text()
+
+
+def test_station_list_files_keep_what_the_sources_say(tmp_path: Path) -> None:
+    from drivecycle_gen.station_lists import StationList, write_list
+
+    build = _build_station_lists()
+    none = {"power_kw": None, "port_count": 0}
+
+    def station(sid, la, lo, conns, network="eVgo Network", **kw):
+        units = [{"connectors": {"J1772": none, "J1772COMBO": none, "CHADEMO": none, "TESLA": none, **c}} for c in conns]
+        return {"id": sid, "station_name": f"S{sid}", "latitude": la, "longitude": lo, "ev_network": network, "ev_dc_fast_num": len(units),
+                "ev_connector_types": [], "ev_charging_units": units, "restricted_access": None, **kw}
+
+    ccs = {"J1772COMBO": {"power_kw": 350.0, "port_count": 1}}
+    rows = build.charger_rows([
+        station(2, 41.50004, -84.2, [{"TESLA": {"power_kw": None, "port_count": 8}}], network="Tesla"),
+        station(1, 41.51, -85.4, [ccs, {"CHADEMO": {"power_kw": 400.0, "port_count": 1}}]),
+        station(3, 41.50, -84.4, [ccs], restricted_access=True),
+    ])
+    write_list(tmp_path / "c.npz", rows, "2026-12-17")
+    chargers = StationList(tmp_path / "c.npz")
+    (tesla,), (evgo,) = chargers.near(41.5, -84.2, 1.0), chargers.near(41.5, -85.4, 2.0)
+    assert chargers.as_of == "2026-12-17" and len(chargers) == 2
+    assert (tesla.id, tesla.name, tesla.brand, tesla.lat, tesla.lon) == ("afdc_2", "S2", "Tesla", 41.5, -84.2)
+    assert (tesla.power_kw, tesla.plugs, tesla.ports) == (150.0, ["NACS"], 1)
+    assert (evgo.power_kw, evgo.plugs, evgo.ports, evgo.brand) == (350.0, ["CCS1", "CHAdeMO"], 2, "eVgo")
+
+    # Level 2: the hotel's own charger is told from the fast one beside it
+    both = station(5, 41.6, -84.2, [{"J1772": {"power_kw": 9.6, "port_count": 2}}, {"TESLA": {"power_kw": 250.0, "port_count": 8}}],
+                   ev_level2_evse_num=2, facility_type="HOTEL")
+    plain = station(6, 41.6, -84.5, [{"J1772": {"power_kw": None, "port_count": 1}}], network="Non-Networked", ev_level2_evse_num=1, facility_type="LIBRARY")
+    write_list(tmp_path / "l2.npz", build.charger_rows([both, plain], fast=False), "2026-12-17")
+    (hotel,), (library,) = (StationList(tmp_path / "l2.npz").near(41.6, lon, 1.0) for lon in (-84.2, -84.5))
+    assert (hotel.station_type, hotel.power_kw, hotel.plugs, hotel.ports, hotel.lodging) == ("ev_l2", 9.6, ["J1772"], 2, True)
+    assert (library.power_kw, library.brand, library.lodging) == (7.2, "", False)
+    # Most stations give no facility type: the name says it then. A "hotel de ville" is a town hall
+    assert all(build.at_lodging(n) for n in ("Hampton Inn Kearney", "HYATT GARAGE 1ST FL", "Auberge du Lac", "Moab KOA", "Red Lion Hotel"))
+    assert not any(build.at_lodging(n) for n in ("City Library", "BRCC - Roberval - Hôtel de Ville", "Elks Lodge 1204", "Winnipeg Transit"))
+    assert build.at_lodging("Budget Host", "HOTEL") and not build.at_lodging("Budget Host", "LIBRARY")
+
+    head = "s,lat,lon,name,brand,operator,access\n"
+    rows = build.fuel_rows(head + "a,45.1,-100.2,,Petro‑Canada é,,\nb,45.2,-100.2,,,,\nc,45.3,-100.2,Depot,,,private\n")
+    write_list(tmp_path / "f.npz", rows, "2026-12-12")
+    assert [r.name for r in StationList(tmp_path / "f.npz").near(45.2, -100.2, 50.0)] == ["Petro‑Canada é", "Gas station"]
+
+
+def test_stations_along_a_route_need_no_request_in_north_america_and_outages_are_not_taken_for_none(tmp_path: Path, monkeypatch) -> None:
+    import requests as rq
+
+    import drivecycle_gen.corridor as co
+    from drivecycle_gen.station_lists import covers
+    from drivecycle_gen.stations import StationFinder
+
+    asked: list[str] = []
+
+    def down(url, *_a, **_k):
+        asked.append(url)
+        raise rq.ConnectionError("offline")
+
+    monkeypatch.setattr(co.requests, "post", down)
+    monkeypatch.setattr(co.requests, "get", down)
+
+    def line(lat0: float, lon0: float, km: int = 300):
+        return np.full(km + 1, lat0), lon0 - np.arange(km + 1) / (111.32 * np.cos(np.radians(lat0))), np.arange(km + 1) * 1000.0
+
+    # I-94 country, west of Detroit
+    lat, lon, cum = line(42.27, -83.2)
+    cs = co.CorridorStations(cache_dir=tmp_path / "c")
+    for kind, radius in (("fuel", 4.0), ("ev_dc_fast", 8.0)):
+        found, complete = cs.along(lat, lon, cum, kind)
+        assert complete and len(found) >= 5 and all(f.offset_km <= radius for f in found)
+        assert [f.pos_m for f in found] == sorted(f.pos_m for f in found)
+        part, _ = cs.along(lat, lon, cum, kind, 50_000.0, 120_000.0)
+        assert {f.record.id for f in part} <= {f.record.id for f in found} and all(50_000.0 <= f.pos_m <= 120_000.0 for f in part)
+    near = StationFinder(cache_dir=tmp_path / "c").find_nearest(42.33, -83.05, kind="fuel")
+    assert near is not None and near.source == "osm_list" and near.detour_km < 5.0
+    assert not cs.incomplete and asked == []
+
+    # Passing the same station on the way out and on the way back gives two places to stop
+    rec = _charger("Once", 100.0)
+    lat, lon = np.full(301, 41.5), -83.0 - np.arange(301) / 83.4
+    out_back = co.place_on_route([rec], np.r_[lat, lat[:-1]], np.r_[lon, lon[-2::-1]], np.arange(601) * 1000.0, 5.0)
+    assert [round(f.pos_m / 1000.0) for f in out_back] == [100, 500]
+
+    # Elsewhere the search is live. Nobody answers: that is not "no stations here"
+    lat, lon, cum = line(51.5, 0.0)
+    assert cs.along(lat, lon, cum, "ev_dc_fast") == ([], False) and cs.incomplete and asked
+
+    # Where the lists hold good: Detroit, El Paso, San Luis Potosi, Ciudad Juarez, London
+    lats, lons = [42.3, 31.8, 22.2, 31.5, 51.5], [-83.0, -106.3, -100.9, -106.6, -0.1]
+    assert list(covers("ev_dc_fast", lats, lons)) == [True, True, False, False, False]
+    assert list(covers("fuel", lats, lons)) == [True, True, True, True, False]
+
+
+def test_driver_looks_ahead_and_picks_among_the_chargers_in_reach(tmp_path: Path, monkeypatch) -> None:
+    """The stop was the station nearest to where the battery ran low, or a made-up charger at that very spot."""
+    import drivecycle_gen.scheduler as scheduler_mod
+    from drivecycle_gen.corridor import CorridorStations, place_on_route
+    from drivecycle_gen.regions import US_CROSS_COUNTRY
+    from drivecycle_gen.vehicle import build_vehicle_spec
+
+    def drive(chargers, edges=9, complete=True, plug="any", vtype="bev", fuel=(), level2=(), **kw):
+        n = edges * 11
+        class Known(CorridorStations):
+            def along(self, lat, lon, cum_m, kind, lo_m=0.0, hi_m=float("inf"), radius_km=None):
+                self.incomplete |= not complete
+                found = place_on_route(list({"ev_dc_fast": chargers, "fuel": fuel, "ev_l2": level2}[kind]), lat, lon, cum_m, 8.0)
+                return [f for f in found if lo_m <= f.pos_m <= hi_m], complete
+
+        monkeypatch.setattr(scheduler_mod, "CorridorStations", Known)
+        monkeypatch.setattr(scheduler_mod.StationFinder, "find_nearest", lambda self, *a, **k: None)
+        sched = generate_road_trip(
+            waypoints=[_corridor_pt(0, "A", 5.0), _corridor_pt(n, "B", 5.0)], region=US_CROSS_COUNTRY,
+            route_provider=_straight_corridor_provider(tmp_path, n, 5.0), start_time=datetime(2026, 7, 11, 8), weather="climatology",
+            vehicle=build_vehicle_spec("midsize_suv", vtype, ev_range_mi=280 if vtype == "bev" else None, dc_plug=plug),
+            use_overpass=True, dt_s=1.0, seed=0, cache_dir=str(tmp_path / "cache"), **kw,
+        )
+        _, soaks = _road_trip_events(sched)
+        return sched.manifest.ground_truth, [s.ground_truth["location_name"] for s in soaks], soaks, sched
+
+    # The fast one wins over a slow one that is nearer to where the battery runs low
+    gt, names, soaks, _ = drive([_charger("Fast", 290.0), _charger("Slow", 330.0, power=50.0)])
+    assert gt["completed"] and names == ["Fast"] and soaks[0].ground_truth["station_source"] == "afdc"
+    # A station right beside the road wins over one 6 km off it
+    assert drive([_charger("Beside", 300.0), _charger("Far off", 320.0, off_km=6.0)])[1] == ["Beside"]
+
+    # There is nothing between 170 and 390 km, so the driver charges before the gap, well before running low
+    gt, names, soaks, _ = drive([_charger("Before gap", 170.0), _charger("After gap", 390.0)], edges=10)
+    assert gt["completed"] and names[0] == "Before gap" and float(soaks[0].ground_truth["energy_pct_start"]) > 45.0
+
+    # Plugs that do not fit are passed by; a CHAdeMO-only charger fits no car here
+    mix = [_charger("Tesla", 250.0, plugs=("NACS",)), _charger("Combo", 190.0), _charger("Old", 255.0, plugs=("CHAdeMO",))]
+    assert [drive(mix, plug=p)[1] for p in ("any", "ccs", "nacs")] == [["Tesla"], ["Combo"], ["Tesla"]]
+
+    # All stations are known and none is in reach: no charger is made up, and the car runs out
+    gt, names, *_ = drive([_charger("Too far", 480.0)])
+    search = gt["station_search"]
+    assert gt["completed"] is False and names == []
+    assert (search["live"], search["complete"], search["no_charger_in_reach"], set(search["list_dates"])) == (True, True, True, {"afdc", "osm_list"})
+    # A gap too long for the car: it gets as far as it can, without charging again and again before the gap
+    gt, names, *_ = drive([_charger("Before gap", 170.0), _charger("Too far", 700.0)], edges=13)
+    assert gt["completed"] is False and names == ["Before gap"]
+    # The search did not answer: the stop is still planned, and can be told from a real one
+    gt, names, soaks, _ = drive([], complete=False)
+    assert gt["completed"] and names and all("station_source" not in s.ground_truth for s in soaks)
+    assert gt["station_search"]["complete"] is False
+    from drivecycle_gen.web import serialize_schedule_for_ui
+
+    def shown(*args, **kw):
+        return serialize_schedule_for_ui(drive(*args, **kw)[3], title="t", cli_command="c")
+
+    made_up, real = shown([], complete=False), shown([_charger("Fast", 290.0)])
+    assert [s["made_up"] for s in made_up["stops"]] == [True] and made_up["station_search"]["complete"] is False
+    assert [(s["name"], s["made_up"], s["source"]) for s in real["stops"]] == [("Fast", False, "afdc")]
+
+    # The night is spent at a Level 2 charger, rather a hotel's than one nearer by, and charges at its power
+    def slow(name, km, power, lodging):
+        return _charger(name, km, power=power, plugs=("J1772",)).model_copy(
+            update={"id": f"afdc_l2_{name}", "station_type": "ev_l2", "lodging": lodging})
+
+    road = [_charger(f"DC {k}", 60.0 * k) for k in range(1, 13)]
+    day = dict(edges=13, max_daily_drive_hours=3.5)
+    nights = [slow("Town hall", 415.0, 7.2, False), slow("Inn", 395.0, 11.0, True), slow("Museum", 430.0, 19.2, False)]
+    gt, names, soaks, _ = drive(road, level2=nights, **day)
+    night = next(s for s in soaks if s.stop_type == "hotel")
+    assert gt["completed"] and night.ground_truth["location_name"] == "Inn" and night.charger_kw == 11.0
+    assert night.ground_truth["energy_pct_end"] > 90.0
+    # No hotel around: any Level 2 charger, at no more than the 11.5 kW the car takes. None at all: as before
+    night = next(s for s in drive(road, level2=nights[2:], **day)[2] if s.stop_type == "hotel")
+    assert (night.ground_truth["location_name"], night.charger_kw) == ("Museum", 11.5)
+    night = next(s for s in drive(road, **day)[2] if s.stop_type == "hotel")
+    assert night.ground_truth["location_name"].startswith("DC") and night.charger_kw == 7.2
+
+    # Fuel stops use the real stations too
+    pumps = [_charger("Pump", 330.0 + 14.0 * k).model_copy(update={"id": f"f{k}", "name": f"Pump {k}", "station_type": "fuel"}) for k in range(20)]
+    gt, names, soaks, _ = drive([], edges=13, vtype="ice", fuel=pumps)
+    assert gt["completed"] and names and all(n.startswith("Pump") and s.refueled for n, s in zip(names, soaks))
+
+
+def test_plugin_hybrid_sleeps_at_a_level2_hotel_and_never_fast_charges(tmp_path: Path, monkeypatch) -> None:
+    """A plug-in hybrid charged overnight at a gas station, and at 50 kW where the user asked for a charge."""
+    import drivecycle_gen.scheduler as scheduler_mod
+    from drivecycle_gen.corridor import CorridorStations, place_on_route
+    from drivecycle_gen.regions import US_CROSS_COUNTRY
+    from drivecycle_gen.scheduler import _apply_charge_soak
+    from drivecycle_gen.vehicle import build_vehicle_spec
+
+    def place(name, km, kind, power=0.0, lodging=False):
+        return _charger(name, km, power=power, plugs=()).model_copy(update={"id": f"{kind}_{name}", "station_type": kind, "lodging": lodging})
+
+    pumps = [place(f"Pump {k}", 20.0 * k, "fuel") for k in range(1, 70)]
+    fast = [_charger(f"DC {k}", 30.0 * k) for k in range(1, 46)]
+
+    def drive(level2, cadence="every_day", stops=(), fuel_range=None, n=1300 // 5):
+        class Known(CorridorStations):
+            def along(self, lat, lon, cum_m, kind, lo_m=0.0, hi_m=float("inf"), radius_km=None):
+                found = place_on_route(list({"ev_dc_fast": fast, "fuel": pumps, "ev_l2": level2}[kind]), lat, lon, cum_m, 8.0)
+                return [f for f in found if lo_m <= f.pos_m <= hi_m], True
+
+        monkeypatch.setattr(scheduler_mod, "CorridorStations", Known)
+        monkeypatch.setattr(scheduler_mod.StationFinder, "find_nearest", lambda self, *a, **k: None)
+        car = build_vehicle_spec("midsize_suv", "phev", plug_in_cadence=cadence, fuel_range_mi=fuel_range)
+        sched = generate_road_trip(
+            waypoints=[_corridor_pt(0, "A", 5.0), *stops, _corridor_pt(n, "B", 5.0)], region=US_CROSS_COUNTRY,
+            route_provider=_straight_corridor_provider(tmp_path, n, 5.0), start_time=datetime(2026, 7, 11, 8), weather="climatology",
+            vehicle=car, use_overpass=True, dt_s=1.0, seed=0, cache_dir=str(tmp_path / "cache"), max_daily_drive_hours=6.0,
+        )
+        _, soaks = _road_trip_events(sched)
+        assert sched.manifest.ground_truth["completed"]
+        assert all(not s.plugged_in or s.charger_kw <= 7.2 for s in soaks) and not any("DC" in s.ground_truth["location_name"] for s in soaks)
+        return [s for s in soaks if s.stop_type == "hotel"], [s for s in soaks if s.stop_type != "hotel"]
+
+    inns = [place(f"Inn {k}", 45.0 * k, "ev_l2", power=11.0, lodging=True) for k in range(1, 29)]
+    for fuel_range in (None, 300.0):  # also with a small tank, which then runs low around bedtime
+        nights, days = drive(inns, fuel_range=fuel_range)
+        assert nights and all(s.ground_truth["location_name"].startswith("Inn") for s in nights)
+        # It leaves with a full battery, and gets its fuel at a fuel station
+        assert all(s.plugged_in and s.charger_kw == 7.2 and s.ground_truth["energy_added_kwh"] > 5.0 and not s.refueled for s in nights)
+        assert days and all(s.refueled and not s.plugged_in and s.ground_truth["location_name"].startswith("Pump") for s in days)
+
+    # A library's charger is no place to sleep. Without a hotel charger the car stays uncharged, as it does for
+    # a driver who never plugs in
+    libraries = [c.model_copy(update={"lodging": False, "id": f"lib_{k}"}) for k, c in enumerate(inns)]
+    # nor is a charger with only Tesla's plug of use: a plug-in hybrid has no adapter for it
+    tesla_only = [c.model_copy(update={"plugs": ["NACS"]}) for c in inns]
+    for level2, cadence in (((), "every_day"), (libraries, "every_day"), (tesla_only, "every_day"), (inns, "never")):
+        nights, _ = drive(level2, cadence=cadence)
+        assert nights and all(not s.plugged_in and s.charger_kw == 0.0 for s in nights)
+        assert all(s.ground_truth["location_name"].startswith("Pump") for s in nights)
+
+    from drivecycle_gen.scheduler import _fits_level2
+
+    tesla_plug, both_plugs = tesla_only[0], tesla_only[0].model_copy(update={"plugs": ["J1772", "NACS"]})
+    ev = {plug: build_vehicle_spec("midsize_suv", "bev", dc_plug=plug) for plug in ("any", "ccs", "nacs")}
+    assert [_fits_level2(ev[plug], tesla_plug) for plug in ("any", "ccs", "nacs")] == [True, False, True]
+    assert not _fits_level2(build_vehicle_spec("midsize_suv", "phev"), tesla_plug)
+    assert all(_fits_level2(car, both_plugs) and _fits_level2(car, inns[0]) for car in (*ev.values(), build_vehicle_spec("midsize_suv", "phev")))
+
+    # A charge stop the user adds is a Level 2 stop too
+    from drivecycle_gen.models import WaypointStop
+
+    _, days = drive(inns, stops=[WaypointStop(point=_corridor_pt(40, "Lunch", 5.0), mode="charge", dwell_min=60.0)])
+    (lunch,) = [s for s in days if s.ground_truth["location_name"] == "Lunch"]
+    assert lunch.plugged_in and lunch.charger_kw == 7.2 and 4.0 < lunch.ground_truth["energy_added_kwh"] < 7.0
+    phev = build_vehicle_spec("midsize_suv", "phev")
+    soak = dict(vehicle=phev, cur_ev_frac=0.0, cur_fuel_frac=1.0, soak_dur_s=1800.0, plugged=True)
+    assert _apply_charge_soak(charger_kw=150.0, **soak) == _apply_charge_soak(charger_kw=7.2, **soak)
+
+
+def test_driver_drives_on_to_the_hotel_they_planned(tmp_path: Path, monkeypatch) -> None:
+    """Late in the day a charge stop became the night's stop, even an hour short of the hotel the user had planned."""
+    import drivecycle_gen.scheduler as scheduler_mod
+    from drivecycle_gen.corridor import CorridorStations, place_on_route
+    from drivecycle_gen.models import WaypointStop
+    from drivecycle_gen.regions import US_CROSS_COUNTRY
+    from drivecycle_gen.vehicle import build_vehicle_spec
+
+    fast = [_charger(f"DC {k}", 30.0 * k) for k in range(1, 46)]
+
+    class Known(CorridorStations):
+        def along(self, lat, lon, cum_m, kind, lo_m=0.0, hi_m=float("inf"), radius_km=None):
+            found = place_on_route(fast if kind == "ev_dc_fast" else [], lat, lon, cum_m, 8.0)
+            return [f for f in found if lo_m <= f.pos_m <= hi_m], True
+
+    monkeypatch.setattr(scheduler_mod, "CorridorStations", Known)
+    monkeypatch.setattr(scheduler_mod.StationFinder, "find_nearest", lambda self, *a, **k: None)
+
+    def stops_before_the_motel(mode, dwell_min):
+        motel = WaypointStop(point=_corridor_pt(140, "Motel", 5.0), mode=mode, dwell_min=dwell_min)  # 700 km on, an hour past the last charge
+        sched = generate_road_trip(
+            waypoints=[_corridor_pt(0, "A", 5.0), motel, _corridor_pt(260, "B", 5.0)], region=US_CROSS_COUNTRY,
+            route_provider=_straight_corridor_provider(tmp_path / mode, 260, 5.0), start_time=datetime(2026, 7, 11, 8), weather="climatology",
+            vehicle=build_vehicle_spec("midsize_suv", "bev", ev_range_mi=180.0), use_overpass=True, dt_s=1.0, seed=0,
+            cache_dir=str(tmp_path / "cache"), max_daily_drive_hours=5.6,
+        )
+        _, soaks = _road_trip_events(sched)
+        assert sched.manifest.ground_truth["completed"]
+        names = [s.ground_truth["location_name"] for s in soaks]
+        return [s.stop_type for s in soaks[: names.index("Motel")]]
+
+    before = stops_before_the_motel("hotel", 600.0)
+    assert len(before) >= 4 and set(before) == {"charge"}
+    # A stop that is no bed changes nothing: the day's driving still ends at the charger
+    assert stops_before_the_motel("park", 20.0)[-1] == "hotel"
+
+
+def test_driver_copes_where_chargers_are_slow_far_apart_or_off_the_route(tmp_path: Path, monkeypatch) -> None:
+    """Found by driving the app: an EV ran out in northern BC and after Death Valley on trips that can be driven."""
+    import drivecycle_gen.scheduler as scheduler_mod
+    from drivecycle_gen.corridor import CorridorStations, place_on_route
+    from drivecycle_gen.models import WaypointStop
+    from drivecycle_gen.regions import US_CROSS_COUNTRY
+    from drivecycle_gen.scheduler import _MAX_CHARGE_STAY_S, _apply_charge_soak, _dc_charge_dwell_s
+    from drivecycle_gen.vehicle import build_vehicle_spec
+
+    car = build_vehicle_spec("midsize_suv", "bev", ev_range_mi=280)
+    asked_radius: list[float] = []
+
+    def drive(chargers, edges, via=None, vehicle=car, start_hour=8, **kw):
+        n = edges * 11
+
+        class Known(CorridorStations):
+            def along(self, lat, lon, cum_m, kind, lo_m=0.0, hi_m=float("inf"), radius_km=None):
+                asked_radius.append(radius_km or 8.0)
+                found = place_on_route(list(chargers if kind == "ev_dc_fast" else []), lat, lon, cum_m, radius_km or 8.0)
+                return [f for f in found if lo_m <= f.pos_m <= hi_m], True
+
+        monkeypatch.setattr(scheduler_mod, "CorridorStations", Known)
+        monkeypatch.setattr(scheduler_mod.StationFinder, "find_nearest", lambda self, *a, **k: None)
+        sched = generate_road_trip(
+            waypoints=[_corridor_pt(0, "A", 5.0), *([via] if via else []), _corridor_pt(n, "B", 5.0)], region=US_CROSS_COUNTRY,
+            route_provider=_straight_corridor_provider(tmp_path / f"g{len(asked_radius)}", n, 5.0),
+            start_time=datetime(2026, 7, 11, start_hour), weather="climatology", vehicle=vehicle, use_overpass=True, dt_s=1.0, seed=0,
+            cache_dir=str(tmp_path / "cache"), **kw,
+        )
+        _, soaks = _road_trip_events(sched)
+        return sched.manifest.ground_truth, [s.ground_truth["location_name"] for s in soaks], soaks
+
+    # The only charger before a 250 km gap is a 24 kW one. An hour there adds some 19 kWh, which is not enough
+    # for the gap: the driver stays until it is, and no longer.
+    gt, names, soaks = drive([_charger("Slow", 250.0, power=24.0), _charger("Next", 500.0)], edges=12)
+    assert gt["completed"] and names == ["Slow", "Next"]
+    slow, nxt = soaks
+    assert 90.0 * 60.0 < slow.duration_s < _MAX_CHARGE_STAY_S and nxt.duration_s <= 3600.0
+    assert 80.0 < slow.ground_truth["energy_pct_end"] < 97.0 and nxt.ground_truth["energy_pct_start"] > 4.0
+
+    # The hour is the limit where it does: the wait is for what the plan needs, up to where a session ends
+    assert _dc_charge_dwell_s(car, 0.2, 24.0) == 3600.0 == _dc_charge_dwell_s(car, 0.2, 24.0, until_frac=0.3)
+    need_s = _dc_charge_dwell_s(car, 0.2, 24.0, until_frac=0.8)
+    assert 3600.0 < need_s < _MAX_CHARGE_STAY_S == _dc_charge_dwell_s(car, 0.05, 24.0, until_frac=1.0)
+    left, _ = _apply_charge_soak(vehicle=car, cur_ev_frac=0.2, cur_fuel_frac=0.0, soak_dur_s=need_s, plugged=True, charger_kw=24.0, target_soc=1.0)
+    assert 0.80 <= left < 0.82
+    assert _dc_charge_dwell_s(car, 0.2, 150.0, until_frac=1.0) == _dc_charge_dwell_s(car, 0.2, 150.0)  # 85% is still the end
+
+    # A gap far ahead that nothing bridges spoiled every choice before it: the stop was the last charger in
+    # reach whatever its power (62 kW for an hour, and then the 300 kW one a kilometre on)
+    gt, names, _ = drive([_charger("Fast", 295.0), _charger("Slow", 300.0, power=62.0), _charger("Too far", 1000.0)], edges=20)
+    assert gt["completed"] is False and names == ["Fast"]
+
+    # No charger beside the route, one 20 km off it: a driver with no other choice goes there
+    asked_radius.clear()
+    gt, names, soaks = drive([_charger("Off the route", 230.0, off_km=20.0)], edges=8)
+    assert gt["completed"] and names == ["Off the route"] and max(asked_radius) == 40.0
+    assert gt["station_search"]["no_charger_in_reach"] is False
+    # But not to one where the way there and back uses what the charge gives: a truck with a trailer drove
+    # Salina - Abilene - Salina three times, 78 km each time, and was no further for it
+    gt, names, soaks = drive([_charger("Near", 200.0), _charger("No gain", 210.0, off_km=30.0)], edges=10)
+    assert gt["completed"] is False and names == ["Near"]
+
+    # A stop of the user's where the car does not charge, 200 km before the next charger: the plan for the
+    # part before it ended there on 20%, and the car ran out after it. Now it charges at the last charger
+    # before the stop.
+    road = [_charger("Before", 230.0), _charger("After", 450.0)]
+    lookout = WaypointStop(point=_corridor_pt(50, "Lookout", 5.0), mode="park", dwell_min=60.0)
+    gt, names, soaks = drive(road, edges=11, via=lookout)
+    assert gt["completed"] and names == ["Before", "Lookout", "After"]
+    assert soaks[1].ground_truth["energy_pct_start"] > 60.0 and soaks[2].ground_truth["energy_pct_start"] > 5.0
+    # Where the car charges at that stop, nothing is added before it
+    plug_in = lookout.model_copy(update={"mode": "charge", "charger_kw": 150.0})
+    assert drive(road, edges=11, via=plug_in)[1][0] == "Lookout"
+
+    # A short night beside a fast charger, with no Level 2 charger near and 320 km to the next charger. The
+    # hotel's outlet gives a large battery 40% by the morning, so the driver fast-charges before leaving. (The
+    # car used to leave on what the night gave, as the charger it slept at counted as used.)
+    road = [_charger(f"DC {k}", float(k)) for k in (400, 720, 780, 840)]
+    long_range = build_vehicle_spec("midsize_suv", "bev", ev_range_mi=400)
+    gt, names, soaks = drive(road, edges=16, vehicle=long_range, start_hour=22, max_daily_drive_hours=3.2)
+    night, top_up, after_gap = soaks[:3]
+    assert gt["completed"] and names[:3] == ["DC 400", "DC 400", "DC 720"]
+    assert (night.stop_type, night.charger_kw, top_up.stop_type, top_up.charger_kw) == ("hotel", 7.2, "charge", 250.0)
+    assert night.ground_truth["energy_pct_end"] < 60.0 and top_up.ground_truth["energy_pct_end"] > 84.0
+    assert after_gap.ground_truth["energy_pct_start"] > 5.0
+
+
+def test_plugin_hybrid_keeps_its_own_electric_range_and_a_map_outage_is_routed_around(tmp_path: Path, monkeypatch) -> None:
+    """A hybrid chosen after an EV got its 280 miles (a 96 kWh battery); a built-in scenario hung with the map servers down."""
+    import pytest
+
+    import drivecycle_gen.routing as routing_mod
+    from drivecycle_gen.regions import GREAT_LAKES_CORRIDOR
+    from drivecycle_gen.routing import MapDownloadError, _NoLongWaits
+    from drivecycle_gen.web import _StudioState, _ev_range_mi
+
+    assert _ev_range_mi({"ev_range_mi": 280}, "bev") == 280.0 and _ev_range_mi({"ev_range_mi": 40}, "phev") == 40.0
+    assert _ev_range_mi({"ev_range_mi": ""}, "phev") is None and _ev_range_mi({}, "bev") is None
+    assert _ev_range_mi({"ev_range_mi": 280}, "hybrid") is None and _ev_range_mi({"ev_range_mi": 280}, "ice") is None
+    with pytest.raises(ValueError, match="a plug-in hybrid drives at most 150 miles on its battery"):
+        _ev_range_mi({"ev_range_mi": 280}, "phev")
+
+    # A server that says "busy" is left for the next one instead of being asked again every 55 s for ever
+    import osmnx as ox
+
+    with pytest.raises(MapDownloadError):
+        _NoLongWaits.sleep(55)
+    _NoLongWaits.sleep(0.0)
+    asked: list[str] = []
+
+    def busy(o):
+        asked.append(o.settings.overpass_url)
+        assert isinstance(o._overpass.time, _NoLongWaits)
+        o._overpass.time.sleep(55)
+
+    prov = OSMnxRouteProvider(cache_dir=tmp_path / "graphs")
+    with pytest.raises(MapDownloadError, match="none of the 4 OpenStreetMap servers gave it"):
+        prov._run_with_overpass_mirrors(busy)
+    assert asked == list(prov.OVERPASS_MIRRORS) and ox._overpass.time is routing_mod.time
+
+    # The run then goes on with the online routing service, and says so
+    state = _StudioState(cache_dir=str(tmp_path / "cache"))
+
+    class NoMap:
+        provider_name = "osmnx"
+
+        def ensure_graph(self, region):
+            raise MapDownloadError("The street map of this area could not be downloaded.")
+
+    class HasMap(NoMap):
+        def ensure_graph(self, region):
+            return None
+
+    with pytest.warns(UserWarning, match="Routing online instead"):
+        online, label, fell_back = state.road_map_or_online(NoMap(), GREAT_LAKES_CORRIDOR, "OSMnx · Great Lakes")
+    assert online.provider_name == "osrm" and fell_back and "street map unavailable" in label
+    kept = HasMap()
+    assert state.road_map_or_online(kept, GREAT_LAKES_CORRIDOR, "OSMnx · Great Lakes") == (kept, "OSMnx · Great Lakes", False)
+    assert state.road_map_or_online(online, GREAT_LAKES_CORRIDOR, "OSRM") == (online, "OSRM", False)
+
+    # A night beside a fast charger and a charge there in the morning are two stops at one spot. The online
+    # router then says the same as the street-map one ("nothing to drive") instead of failing the whole trip.
+    from drivecycle_gen.routing import OSRMRouteProvider
+
+    here, there = _corridor_pt(0, "Inn"), _corridor_pt(1, "Next town")
+    again = here.model_copy(update={"id": "Inn_dc"})
+    nothing = {"routes": [{"legs": [{"steps": []}]}]}
+    with pytest.raises(ValueError, match="snapped to the same node"):
+        online._build_route_from_osrm([here, again], GREAT_LAKES_CORRIDOR, nothing)
+    with pytest.raises(RuntimeError, match="zero traversable segments"):
+        OSRMRouteProvider(cache_dir=tmp_path / "osrm")._build_route_from_osrm([here, there], GREAT_LAKES_CORRIDOR, nothing)
+
+
+def test_fast_charging_is_limited_by_the_car_as_well_as_the_charger() -> None:
+    """A small EV at a 350 kW charger used to fill up at 273 kW."""
+    from drivecycle_gen.scheduler import _apply_charge_soak, _dc_charge_dwell_s
+    from drivecycle_gen.vehicle import build_vehicle_spec
+
+    small = build_vehicle_spec("compact_car", "bev", ev_range_mi=100)
+    assert small.dc_charge_limit_kw == max(50.0, 2.0 * small.usable_ev_kwh) < 150.0
+    assert _dc_charge_dwell_s(small, 0.1, 350.0) == _dc_charge_dwell_s(small, 0.1, 150.0)
+    soak = dict(vehicle=small, cur_ev_frac=0.1, cur_fuel_frac=0.0, soak_dur_s=600.0, plugged=True, target_soc=0.85)
+    assert _apply_charge_soak(charger_kw=350.0, **soak) == _apply_charge_soak(charger_kw=150.0, **soak)
+    assert small.model_copy(update={"max_dc_charge_kw": 120.0}).dc_charge_limit_kw == 120.0
+    assert build_vehicle_spec("light_duty_truck", "bev").dc_charge_limit_kw == 250.0
+
+
+def test_a_ferry_carries_the_car_and_a_replan_uses_the_road_as_it_is(tmp_path: Path, monkeypatch) -> None:
+    """A crossing uses no energy and is no driving; a plan made again mid-trip takes the leg's own road condition."""
+    import pytest
+
+    import drivecycle_gen.scheduler as sched_mod
+    import drivecycle_gen.web as web_mod
+    from drivecycle_gen import OSRMRouteProvider, US_CROSS_COUNTRY
+    from drivecycle_gen.export import export_cycle_csv_bytes
+    from drivecycle_gen.vehicle import build_vehicle_spec
+
+    def pt(pid: str, lat: float, lon: float) -> GeoPoint:
+        return GeoPoint(id=pid, name=pid, lat=lat, lon=lon)
+
+    # 30 km of road, 6 km of ferry at 5 m/s, 30 km of road
+    p0, p1, p2, p3 = (42.60, -83.20), (42.33, -83.20), (42.276, -83.20), (42.006, -83.20)
+    boat = _osrm_step("continue", _osrm_line(*p1, *p2), 6000, 1200, 180, 180, classes=("ferry",), ref="", name="Lake Ferry")
+    boat["mode"] = "ferry"
+    legs = [{"steps": [
+        _osrm_step("depart", _osrm_line(*p0, *p1), 30_000, 1000, 0, 180),
+        boat,
+        _osrm_step("continue", _osrm_line(*p2, *p3), 30_000, 1000, 180, 180),
+        _osrm_arrive(*p3, 180),
+    ]}]
+    route = OSRMRouteProvider(cache_dir=tmp_path / "osrm")._build_route_from_osrm(
+        [pt("a", *p0), pt("z", *p3)], US_CROSS_COUNTRY, {"routes": [{"legs": legs}]}, rng=np.random.default_rng(1)
+    )
+    start = datetime(2026, 7, 11, 10, 0)
+    for vtype in ("ice", "bev", "hybrid"):
+        cyc = synthesize_drive_cycle(
+            route=route, trip_id="boat", dt_out_s=1.0, rng=np.random.default_rng(1), start_time=start,
+            vehicle=build_vehicle_spec("midsize_suv", vtype),
+        )
+        aboard = cyc.on_ferry >= 0.5
+        km, minutes = cyc.ferry_km_and_min()
+        assert abs(km - 6.0) < 0.3 and 17.0 < minutes < 24.0, vtype
+        # parked on deck and switched off: no power at the wheels, none for heating or cooling, nothing used
+        assert float(np.max(np.abs(cyc.wheel_power_kw[aboard]))) == 0.0 and float(np.max(cyc.aux_power_kw[aboard])) == 0.0
+        assert float(np.ptp(cyc.energy_pct[aboard])) < 1e-6, vtype
+        assert float(np.ptp(cyc.energy_pct[~aboard])) > 1.0
+        # consumption is per mile driven: the crossing is not in it
+        road_mi = (cyc.distance_m / 1000.0 - km) * 0.621371
+        if vtype == "bev":
+            assert abs(cyc.metadata["wh_per_mi"] - cyc.metadata["trip_ev_kwh"] * 1000.0 / road_mi) < 3.0
+        else:
+            assert abs(cyc.metadata["mpg"] - road_mi / cyc.metadata["trip_fuel_gal"]) < 0.4
+    assert np.array_equal(cyc.resample(0.5).on_ferry[::2] >= 0.5, aboard[: len(cyc.resample(0.5).on_ferry[::2])])
+    header = export_cycle_csv_bytes(cyc).split(b"\n", 1)[0]
+    assert header.endswith(b",on_ferry")
+    dry_land = OSRMRouteProvider(cache_dir=tmp_path / "osrm")._build_route_from_osrm(
+        [pt("a", *p0), pt("m", *p1)], US_CROSS_COUNTRY,
+        {"routes": [{"legs": [{"steps": [_osrm_step("depart", _osrm_line(*p0, *p1), 30_000, 1000, 0, 180), _osrm_arrive(*p1, 180)]}]}]},
+        rng=np.random.default_rng(1),
+    )
+    no_boat = synthesize_drive_cycle(route=dry_land, trip_id="road", dt_out_s=1.0, rng=np.random.default_rng(1), start_time=start)
+    assert no_boat.on_ferry is None and no_boat.ferry_km_and_min() == (0.0, 0.0)
+    assert not export_cycle_csv_bytes(no_boat).split(b"\n", 1)[0].endswith(b"on_ferry")
+
+    # A trip that goes nowhere is refused in words a user can act on
+    here = pt("x", 39.73924, -104.98486)
+    with pytest.raises(ValueError, match="same place"):
+        web_mod._require_somewhere_to_go([here, pt("y", 39.73925, -104.98487)])
+    web_mod._require_somewhere_to_go([here, pt("far", 39.80, -104.98)])
+    web_mod._require_somewhere_to_go([here, pt("out", 39.80, -104.98), here])  # out and back is a trip
+    assert web_mod._in_plain_words(ValueError("All waypoints between 'a' and 'b' snapped to the same node.")) == web_mod.SAME_PLACE_MESSAGE
+    assert web_mod._in_plain_words(RuntimeError("OSRM routing failed")) == "OSRM routing failed"
+
+    # The leg that runs low is planned again for the road condition it really had. With "auto" and no weather
+    # history the condition is a draw: a second draw of ice for a dry, fast road found no stop to be needed.
+    real_cycle, real_plan = sched_mod._synthesize_checked_cycle, sched_mod._plan_vehicle_road_trip_stops
+    legs_driven: list[str] = []
+    plans: list[tuple[object, float]] = []
+
+    def low_on_snow(label, **kw):
+        cyc = real_cycle(label, **kw)
+        if label == "road-trip leg":
+            legs_driven.append(kw["trip_id"])
+            if len(legs_driven) == 1:
+                cyc.metadata["end_ev_frac"] = 0.01
+                cyc.metadata["weather_condition"] = "snow"
+        return cyc
+
+    def watch_plan(**kw):
+        plans.append((kw["weather_condition"], kw.get("min_route_mi", 45.0)))
+        return real_plan(**kw)
+
+    monkeypatch.setattr(sched_mod, "_synthesize_checked_cycle", low_on_snow)
+    monkeypatch.setattr(sched_mod, "_plan_vehicle_road_trip_stops", watch_plan)
+    generate_road_trip(
+        [_corridor_pt(0, "A"), _corridor_pt(4, "Z")], GREAT_LAKES_CORRIDOR, _straight_corridor_provider(tmp_path, 4),
+        start_time=datetime(2026, 1, 13, 8, 0), vehicle=build_vehicle_spec("midsize_suv", "bev"), weather_condition="auto",
+        use_overpass=False, dt_s=1.0, seed=3, cache_dir=str(tmp_path / "cache"),
+    )
+    assert plans[0] == ("auto", 45.0)
+    assert ("snow", 15.0) in plans
+
+
+def test_place_search_puts_the_town_before_the_county_named_after_it(tmp_path: Path, monkeypatch) -> None:
+    """ "Monterey, CA" is the town, not the middle of Monterey County 62 km away; labels say which is which."""
+    import requests
+
+    import drivecycle_gen.geocoding as geo
+
+    def row(name: str, kind: str, lat: float, lon: float, **addr: str) -> dict:
+        return {"lat": str(lat), "lon": str(lon), "name": name, "addresstype": kind, "display_name": name, "address": addr}
+
+    usa = {"country": "United States"}
+    answers = {
+        "Monterey, CA": [
+            row("Monterey County", "county", 36.22311, -121.38774, county="Monterey County", state="California", **usa),
+            row("Monterey", "city", 36.60026, -121.89464, city="Monterey", county="Monterey County", state="California", **usa),
+            row("Monterey", "city", 36.5814, -121.84455, city="Monterey", county="Monterey County", state="California", **usa),
+        ],
+        "Mendoza, Argentina": [
+            row("Mendoza", "state", -34.59703, -68.73048, state="Mendoza", country="Argentina"),
+            row("Mendoza", "city", -32.88942, -68.84462, city="Mendoza", state="Mendoza", country="Argentina"),
+        ],
+        "London": [
+            row("Greater London", "city", 51.50745, -0.12777, city="Greater London", state="England", country="United Kingdom"),
+            row("City of London", "city", 51.51562, -0.092, city="City of London", state="England", country="United Kingdom"),
+            row("London", "city", 42.98367, -81.24961, city="London", state="Ontario", country="Canada"),
+        ],
+        "Niagara Falls, NY": [
+            row("Niagara Falls", "waterway", 43.08484, -79.07018, city="City of Niagara Falls", county="Niagara County", state="New York", **usa),
+        ],
+        "New York": [
+            row("New York", "city", 40.71273, -74.00602, city="New York", state="New York", **usa),
+            row("New York", "state", 43.15617, -75.84499, state="New York", **usa),
+        ],
+        "Springfield County": [row("Springfield County", "county", 40.0, -90.0, county="Springfield County", state="Illinois", **usa)],
+    }
+    asked: list[dict] = []
+
+    class _Resp:
+        ok = True
+
+        def __init__(self, data):
+            self._data = data
+
+        def json(self):
+            return self._data
+
+    def fake_get(url, params=None, headers=None, timeout=None):
+        if "photon" in url:
+            raise requests.ConnectionError("down")
+        asked.append(dict(params or {}))
+        return _Resp(answers[params["q"]])
+
+    monkeypatch.setattr(geo.requests, "get", fake_get)
+
+    def find(q: str) -> list[dict]:
+        return geo.geocode_search(q, cache_dir=tmp_path / "geo")
+
+    monterey = find("Monterey, CA")
+    assert [r["label"] for r in monterey] == ["Monterey, California", "Monterey County, California"]  # and the town once
+    assert (monterey[0]["lat"], monterey[0]["lon"]) == (36.60026, -121.89464)
+    mendoza = find("Mendoza, Argentina")
+    assert [r["label"] for r in mendoza] == ["Mendoza, Argentina", "Mendoza (state), Argentina"]
+    assert mendoza[0]["lat"] == -32.88942
+    # an area that no town in the list is named after keeps its place, and nothing is reordered among towns
+    london = find("London")
+    assert [r["label"] for r in london] == [
+        "Greater London, England, United Kingdom", "City of London, England, United Kingdom", "London, Ontario, Canada",
+    ]
+    assert [r["short_name"] for r in london] == ["Greater London, England", "City of London, England", "London, Ontario"]
+    assert find("Springfield County")[0]["label"] == "Springfield County, Illinois"
+    assert [r["label"] for r in find("New York")][:2] == ["New York", "New York (state)"]
+    # a part that only repeats the name is dropped: this was "Niagara Falls, City of Niagara Falls"
+    assert find("Niagara Falls, NY")[0]["label"] == "Niagara Falls, New York"
+    assert all(a.get("accept-language") == "en" for a in asked)  # "Seoul", not its name in Korean
+
+    # The first search service: the county is not the town's name ("Duluth, Saint Louis"), and its county
+    # result of the same name goes behind the town
+    def feature(name: str, kind: str, lat: float, lon: float, **props: str) -> dict:
+        return {"geometry": {"coordinates": [lon, lat]}, "properties": {"name": name, "type": kind, **props}}
+
+    duluth = geo._format_photon_feature(feature("Duluth", "city", 46.78, -92.1, county="Saint Louis", state="Minnesota", **usa))
+    assert (duluth["label"], duluth["short_name"]) == ("Duluth, Minnesota", "Duluth, Minnesota")
+    cafe = geo._format_photon_feature(feature("Zeitgeist", "house", 46.79, -92.1, street="Superior St", housenumber="222", city="Duluth", state="Minnesota", **usa))
+    assert (cafe["label"], cafe["short_name"]) == ("Zeitgeist, 222 Superior St, Duluth, Minnesota", "Zeitgeist, Duluth")
+    midland = geo._towns_before_their_regions([
+        geo._format_photon_feature(feature("Midland", "county", 31.83688, -102.01038, state="Texas", **usa)),
+        geo._format_photon_feature(feature("Midland", "city", 31.99737, -102.07795, state="Texas", **usa)),
+        geo._format_photon_feature(feature("Midland", "city", 43.6156, -84.2472, state="Michigan", **usa)),
+    ])
+    assert [r["label"] for r in midland] == ["Midland, Texas", "Midland (county), Texas", "Midland, Michigan"]
+    assert midland[0]["lat"] == 31.99737
+
+
+def test_city_streets_have_their_traffic_lights_and_fill_up_at_busy_hours(tmp_path: Path) -> None:
+    """An online route names a street once however many cross streets it passes: it had one light at most."""
+    from drivecycle_gen import OSRMRouteProvider, US_CROSS_COUNTRY
+    from drivecycle_gen.routing import _crossroads_light_share
+    from drivecycle_gen.traffic import compute_route_congestion
+
+    def pt(pid: str, lat: float, lon: float) -> GeoPoint:
+        return GeoPoint(id=pid, name=pid, lat=lat, lon=lon)
+
+    def street(km: float, every_m: float, speed_mps: float, classes=(), ref="", name="Grid St", lat0: float = 40.75):
+        """A straight street running south with a crossroads every `every_m` metres."""
+        n = int(round(km * 1000.0 / 50.0))
+        lat1 = lat0 - km / 111.2
+        line = _osrm_line(lat0, -73.99, lat1, -73.99, n=n)
+        step = _osrm_step("depart", line, km * 1000.0, km * 1000.0 / speed_mps, 0, 180, classes=classes, ref=ref, name=name)
+        k_step = int(round(every_m / 50.0))
+        step["intersections"] = [{"classes": list(classes), "bearings": [180], "location": line[0]}] + [
+            {"classes": list(classes), "bearings": [0, 90, 180, 270], "location": line[k]} for k in range(k_step, n, k_step)
+        ]
+        return step, (lat1, -73.99)
+
+    def build(step, end):
+        prov = OSRMRouteProvider(cache_dir=tmp_path / "osrm")
+        payload = {"routes": [{"legs": [{"steps": [step, _osrm_arrive(*end, 180)]}]}]}
+        return prov._build_route_from_osrm([pt("a", 40.75, -73.99), pt("z", *end)], US_CROSS_COUNTRY, payload, rng=np.random.default_rng(1))
+
+    # A city-centre street: 3 km at 8 m/s with a crossroads every 100 m
+    centre = build(*street(3.0, 100.0, 8.0))
+    lights = [s for s in centre.segments if s.has_signal]
+    assert len(lights) >= 10  # one at most before
+    assert min(s.length_m for s in centre.segments[:-1]) >= 100.0  # no two lights closer than a block or so
+    assert all(s.crossroads_per_km > 8.0 for s in centre.segments[2:-2])
+    again = build(*street(3.0, 100.0, 8.0))
+    assert [s.length_m for s in again.segments] == [s.length_m for s in centre.segments]  # the same lights on every trip
+    assert abs(sum(s.length_m for s in centre.segments) - 3000.0) < 60.0
+
+    # A suburban arterial: a crossroads every 400 m, about half of them with a light
+    suburb = build(*street(8.0, 400.0, 13.0, name="Mile Rd"))
+    n_cross = 19
+    assert 5 <= sum(s.has_signal for s in suburb.segments) <= 14 < n_cross
+    assert all(s.crossroads_per_km < 4.0 for s in suburb.segments)
+    # A freeway has none, whatever crosses over it
+    freeway = build(*street(8.0, 400.0, 30.0, classes=("motorway",), ref="I 95", name="I 95"))
+    assert not any(s.has_signal for s in freeway.segments) and all(s.crossroads_per_km == 0.0 for s in freeway.segments)
+    assert _crossroads_light_share("residential", 3.0) < 0.1 < 0.8 < _crossroads_light_share("residential", 9.0)
+    assert 0.4 < _crossroads_light_share("secondary", 2.5) < 0.6 and _crossroads_light_share("motorway", 9.0) == 0.0
+    # a slow street the route follows for a long way is a main street of a slow city, not a residential one:
+    # 42nd Street in Manhattan (1.8 km, an avenue every 220 m) had no light at all
+    assert _crossroads_light_share("residential", 4.7, street_m=300.0) < 0.35 < 0.6 < _crossroads_light_share("residential", 4.7, street_m=1760.0)
+    crosstown = build(*street(1.8, 200.0, 7.7, name="Cross St"))
+    assert sum(s.has_signal for s in crosstown.segments) >= 3 and all(2.5 < s.crossroads_per_km < 6.5 for s in crosstown.segments)
+
+    # The centre fills up in the rush and at midday, not at night; the suburb's roads are as they were
+    n = 400
+    s_grid = np.linspace(0.0, 3000.0, n)
+    lat_grid, lon_grid = np.linspace(40.75, 40.723, n), np.full(n, -73.99)
+
+    def congestion(hour: int, per_km: float | None) -> float:
+        return float(np.mean(compute_route_congestion(
+            s_grid=s_grid, lat_grid=lat_grid, lon_grid=lon_grid, hw_grid=["residential"] * n,
+            dt=datetime(2026, 5, 12, hour, 30), bottlenecks=[], rng=np.random.default_rng(4),
+            core_grid=None if per_km is None else np.full(n, per_km),
+        )))
+
+    assert congestion(17, 10.0) > congestion(17, None) + 0.4
+    assert congestion(12, 10.0) > congestion(12, None) + 0.25
+    assert abs(congestion(3, 10.0) - congestion(3, None)) < 0.02
+    assert abs(congestion(17, 3.0) - congestion(17, None)) < 1e-9
+    assert congestion(17, 10.0) > congestion(17, 4.7) > congestion(17, None) + 0.15  # a cross street fills up too, if less
+
+    def drive(route, hour: int):
+        return synthesize_drive_cycle(
+            route=route, trip_id="city", dt_out_s=1.0, rng=np.random.default_rng(2), start_time=datetime(2026, 5, 12, hour, 30)
+        ).summary_metrics()
+
+    rush, night = drive(centre, 17), drive(centre, 3)
+    assert rush["stop_count"] >= 4 and rush["mean_speed_kph"] < 0.85 * night["mean_speed_kph"]
+    assert rush["mean_speed_kph"] < 25.0  # 40 km/h before, at any hour
+
+
+def test_the_user_can_set_how_fast_the_driver_cruises_and_passes(tmp_path: Path, monkeypatch) -> None:
+    """An aggressive driver reached 92 mph in a 65 zone: 13 over, plus 12.5 more while passing. Both can be set."""
+    import pytest
+
+    import drivecycle_gen.scheduler as sched_mod
+    import drivecycle_gen.web as web_mod
+    from drivecycle_gen import OSRMRouteProvider, US_CROSS_COUNTRY
+    from drivecycle_gen.cli import _build_parser, _validate_common_args
+    from drivecycle_gen.kinematics import MPH_TO_MPS, get_driving_style, sample_driver_style, with_speed_settings
+    from drivecycle_gen.vehicle import build_vehicle_spec
+
+    mph = lambda mps: mps / MPH_TO_MPS  # noqa: E731
+    aggressive, moderate, calm = (get_driving_style(n) for n in ("aggressive", "moderate", "calm"))
+
+    # Nothing set: the style as it is (the same object, so results without the settings cannot change)
+    assert with_speed_settings(aggressive) is aggressive and with_speed_settings(aggressive, None, None, as_cap=True) is aggressive
+    # The freeway margin is the number given; arterials and local streets keep their proportion to it
+    eased = with_speed_settings(aggressive, 5.0, 0.0)
+    assert abs(mph(eased.freeway_offset_mps) - 5.0) < 0.01
+    assert abs(mph(eased.arterial_offset_mps) - 5.0 * 11.5 / 13.0) < 0.01 and abs(mph(eased.local_offset_mps) - 5.0 * 7.5 / 13.0) < 0.01
+    assert eased.passing_burst_delta_mps == 0.0 and eased.passing_burst_prob_per_km == 0.0  # 0 = never speeds up to pass
+    assert (eased.name, eased.tier, eased.max_accel_mps2) == (aggressive.name, aggressive.tier, aggressive.max_accel_mps2)
+    under = with_speed_settings(moderate, -5.0)
+    assert mph(under.freeway_offset_mps) == pytest.approx(-5.0, abs=0.01) and under.local_offset_mps < 0.0
+    assert under.passing_burst_delta_mps == moderate.passing_burst_delta_mps  # the one left blank is the style's
+    # a drawn driver with no margin of their own gets the moderate driver's proportions
+    still = moderate.model_copy(update={"freeway_offset_mps": 0.0, "arterial_offset_mps": 0.0, "local_offset_mps": -0.2})
+    assert mph(with_speed_settings(still, 7.5).arterial_offset_mps) == pytest.approx(6.5, abs=0.01)
+    # As a cap, a slower driver is left alone and a faster one is brought down to it
+    assert with_speed_settings(calm, 9.0, 6.0, as_cap=True) is calm
+    capped = with_speed_settings(aggressive, 9.0, 6.0, as_cap=True)
+    assert mph(capped.freeway_offset_mps) == pytest.approx(9.0, abs=0.01) and mph(capped.passing_burst_delta_mps) == pytest.approx(6.0, abs=0.01)
+    half = with_speed_settings(moderate, 9.0, 6.0, as_cap=True)  # 7.5 over is under the cap, an 8 mph pass is not
+    assert half.freeway_offset_mps == moderate.freeway_offset_mps and mph(half.passing_burst_delta_mps) == pytest.approx(6.0, abs=0.01)
+    for bad in ({"cruise_over_mph": 26.0}, {"cruise_over_mph": -11.0}, {"cruise_over_mph": float("nan")}, {"passing_boost_mph": -1.0}, {"passing_boost_mph": 21.0}):
+        with pytest.raises(ValueError, match="_mph must be between"):
+            with_speed_settings(moderate, **bad)
+
+    # On the road: 100 km of open freeway at night
+    a, z = (42.60, -83.20), (41.70, -83.20)
+    payload = {"routes": [{"legs": [{"steps": [_osrm_step("depart", _osrm_line(*a, *z, n=400), 100_000, 3195, 0, 180), _osrm_arrive(*z, 180)]}]}]}
+    route = OSRMRouteProvider(cache_dir=tmp_path / "osrm")._build_route_from_osrm(
+        [GeoPoint(id="a", name="a", lat=a[0], lon=a[1]), GeoPoint(id="z", name="z", lat=z[0], lon=z[1])],
+        US_CROSS_COUNTRY, payload, rng=np.random.default_rng(1),
+    )
+    limit_mph = mph(route.segments[0].speed_limit_mps)
+
+    def drive(style) -> tuple[float, float]:
+        cyc = synthesize_drive_cycle(
+            route=route, trip_id="fwy", dt_out_s=1.0, rng=np.random.default_rng(5), start_time=datetime(2026, 7, 11, 3, 0),
+            style=style, traffic="free_flow",
+        )
+        v = mph(cyc.vel_mps)
+        return float(np.median(v[v > 20.0])), float(v.max())
+
+    as_is, set_down = drive(aggressive), drive(eased)
+    assert as_is[0] == pytest.approx(limit_mph + 13.0, abs=1.5) and as_is[1] > limit_mph + 16.0
+    assert set_down[0] == pytest.approx(limit_mph + 5.0, abs=1.5) and set_down[1] < as_is[1] - 6.0
+    assert drive(with_speed_settings(moderate, 0.0, 0.0))[0] == pytest.approx(limit_mph, abs=1.5)
+
+    # A road trip drives, and forecasts its stops, with the speeds set; they are in its record
+    styles_driven: list[float] = []
+    real_cycle = sched_mod._synthesize_checked_cycle
+
+    def watch_cycle(label, **kw):
+        styles_driven.append(round(mph(kw["style"].freeway_offset_mps), 2))
+        return real_cycle(label, **kw)
+
+    monkeypatch.setattr(sched_mod, "_synthesize_checked_cycle", watch_cycle)
+    trip = generate_road_trip(
+        [_corridor_pt(0, "A"), _corridor_pt(3, "Z")], GREAT_LAKES_CORRIDOR, _straight_corridor_provider(tmp_path, 3),
+        start_time=datetime(2026, 7, 11, 8, 0), style="aggressive", cruise_over_mph=4.0, passing_boost_mph=0.0,
+        vehicle=build_vehicle_spec("midsize_suv", "ice"), use_overpass=False, dt_s=1.0, seed=3, cache_dir=str(tmp_path / "cache"),
+    )
+    assert styles_driven and set(styles_driven) == {4.0}
+    truth = trip.manifest.ground_truth
+    assert (truth["cruise_over_mph"], truth["passing_boost_mph"], truth["driving_style"]) == (4.0, 0.0, "aggressive")
+
+    # A fleet: the same drivers are drawn, and none drives faster than the cap on any day (shift days included)
+    styles_driven.clear()
+    provider = OSMnxRouteProvider(graph=_build_synthetic_detroit_graph())
+    fleet_kw = dict(n_drivers=6, days=2, vehicle=build_vehicle_spec("midsize_suv", "bev"), weather="detroit_winter", weather_condition="dry", dt_s=1.0, seed=83, workers=1)
+    free = generate_fleet(METRO_DETROIT_NORTH, provider, **fleet_kw)
+    assert max(styles_driven) > 9.0  # an aggressive driver is among the six
+    styles_driven.clear()
+    capped_fleet = generate_fleet(METRO_DETROIT_NORTH, provider, max_cruise_over_mph=6.0, max_passing_boost_mph=4.0, **fleet_kw)
+    assert styles_driven and max(styles_driven) <= 6.0 and min(styles_driven) < 6.0  # slower drivers keep their own
+    assert capped_fleet.fleet_manifest["tier_counts"] == free.fleet_manifest["tier_counts"]
+    assert [d["aggressiveness_z"] for d in capped_fleet.fleet_manifest["drivers"]] == [d["aggressiveness_z"] for d in free.fleet_manifest["drivers"]]
+    assert (capped_fleet.fleet_manifest["max_cruise_over_mph"], capped_fleet.fleet_manifest["max_passing_boost_mph"]) == (6.0, 4.0)
+    assert free.fleet_manifest["max_cruise_over_mph"] is None
+    with pytest.raises(ValueError, match="cruise_over_mph must be between"):
+        generate_fleet(METRO_DETROIT_NORTH, provider, max_cruise_over_mph=40.0, **fleet_kw)
+
+    # The app: blank or absent is "the style's", 0 is a setting, and the command line shown says the same
+    assert web_mod._speed_settings({}) == (None, None) and web_mod._speed_settings({"cruise_over_mph": "", "passing_boost_mph": None}) == (None, None)
+    assert web_mod._speed_settings({"cruise_over_mph": 5, "passing_boost_mph": 0}) == (5.0, 0.0)
+    with pytest.raises(ValueError, match="cruise_over_mph must be"):
+        web_mod._speed_settings({"cruise_over_mph": 60})
+    with pytest.raises(ValueError, match="passing_boost_mph must be"):
+        web_mod._speed_settings({"passing_boost_mph": -2})
+    tail = dict(load_factor=1.0, trailer_lbs=None, trailer_type="auto", cadence="every_day")
+    assert "--cruise-over-mph" not in web_mod._cli_tail({}, **tail)
+    assert " --cruise-over-mph 5 --passing-boost-mph 0" in web_mod._cli_tail({"cruise_over_mph": 5, "passing_boost_mph": 0}, **tail)
+
+    # The command line takes the same two settings on a trip, a road trip and a fleet
+    parser = _build_parser()
+    for cmd in (["trip", "--from", "a", "--to", "b"], ["road-trip", "--from", "a", "--to", "b"], ["fleet"]):
+        args = parser.parse_args([*cmd, "--cruise-over-mph", "5", "--passing-boost-mph", "0"])
+        assert (args.cruise_over_mph, args.passing_boost_mph) == (5.0, 0.0)
+        _validate_common_args(args)
+        assert parser.parse_args(cmd).cruise_over_mph is None
+    with pytest.raises(ValueError, match="--cruise-over-mph must be"):
+        _validate_common_args(parser.parse_args(["trip", "--from", "a", "--to", "b", "--cruise-over-mph", "40"]))

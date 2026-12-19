@@ -39,6 +39,9 @@ class WaypointStop(BaseModel):
     dwell_min: float | None = Field(default=None, ge=0.0)
     mode: StopMode = "auto"
     charger_kw: float | None = Field(default=None, ge=0.0)
+    # Set by the stop planner where the next charger is far and this one is slow: the share of the battery
+    # the car waits for here, beyond the usual hour at most
+    charge_until: float | None = Field(default=None, ge=0.0, le=1.0)
 
 
 class BottleneckZone(BaseModel):
@@ -111,6 +114,9 @@ class RouteSegment(BaseModel):
     routing_signal_penalty_s: float = 0.0
     routing_turn_penalty_s: float = 0.0
     road_name: str = ""
+    # Crossroads (four or more roads meeting) per km of the route around this segment: about 3 in a suburb,
+    # 5-12 in a city-centre grid. 0 where the router does not say (street-map routes carry real signal tags).
+    crossroads_per_km: float = 0.0
     is_bridge: bool = False
     is_tunnel: bool = False
     start_lat: float = 0.0
@@ -229,6 +235,10 @@ class VehicleSpec(BaseModel):
     plug_in_cadence: PlugInCadence = "every_day"
     home_charger_kw: float = Field(default=7.2, ge=0.0)
     daily_charge_target_frac: float = Field(default=0.90, gt=0.2, le=1.0)
+    # Highest power the car takes at a fast charger; 0 derives it from the pack size
+    max_dc_charge_kw: float = Field(default=0.0, ge=0.0, le=500.0)
+    # Fast-charging plugs the car can use. "any": its own plug and an adapter, which covers CCS and NACS
+    dc_plug: Literal["any", "ccs", "nacs"] = "any"
     long_trip_ev_buffer_min_mi: float = Field(default=20.0, ge=5.0)
     long_trip_ev_buffer_max_mi: float = Field(default=50.0, ge=10.0)
     long_trip_fuel_min_mi: float = Field(default=200.0, ge=50.0)
@@ -254,6 +264,11 @@ class VehicleSpec(BaseModel):
             self.usable_fuel_gal = round(self.fuel_range_mi / eff_mpg, 2)
         return self
 
+    @property
+    def dc_charge_limit_kw(self) -> float:
+        """Power the car accepts at a fast charger: as given, or about twice the pack size per hour (50-250 kW)."""
+        return self.max_dc_charge_kw or min(250.0, max(50.0, 2.0 * self.usable_ev_kwh))
+
 
 class StationRecord(BaseModel):
     """A real-world refueling or EV charging station discovered along a route or corridor."""
@@ -266,7 +281,10 @@ class StationRecord(BaseModel):
     lon: float
     power_kw: float = 0.0
     plugs: list[str] = Field(default_factory=list)
-    source: Literal["overpass", "curated", "generic"] = "curated"
+    ports: int = 0  # charging ports, 0 when not known
+    lodging: bool = False  # at a hotel, inn or campground: somewhere to stay while the car charges
+    # "generic" is a made-up stop, placed on the route where no real station could be looked up
+    source: Literal["overpass", "curated", "generic", "afdc", "photon", "osm_list"] = "curated"
     detour_km: float = 0.0
 
     def to_geopoint(self) -> GeoPoint:
@@ -310,6 +328,9 @@ class DriveCycle:
     fuel_range_rem_mi: np.ndarray | None = None
     energy_pct: np.ndarray | None = None
     route_segments_summary: list[dict[str, Any]] = field(default_factory=list)
+    # 1 while the car is carried on a ferry: it moves, parked on deck and switched off, and uses no energy.
+    # None on a trip with no crossing.
+    on_ferry: np.ndarray | None = None
 
     @property
     def duration_s(self) -> float:
@@ -358,6 +379,7 @@ class DriveCycle:
         ev_rng_new = np.interp(t_new, self.time_s, self.ev_range_rem_mi) if self.ev_range_rem_mi is not None else None
         fl_rng_new = np.interp(t_new, self.time_s, self.fuel_range_rem_mi) if self.fuel_range_rem_mi is not None else None
         en_new = np.interp(t_new, self.time_s, self.energy_pct) if self.energy_pct is not None else None
+        ferry_new = np.round(np.interp(t_new, self.time_s, self.on_ferry)) if self.on_ferry is not None else None
         meta = dict(self.metadata)
         meta["resampled_from_dt_s"] = self.dt_s
         return DriveCycle(
@@ -386,7 +408,18 @@ class DriveCycle:
             fuel_range_rem_mi=fl_rng_new,
             energy_pct=en_new,
             route_segments_summary=list(self.route_segments_summary),
+            on_ferry=ferry_new,
         )
+
+    def ferry_km_and_min(self) -> tuple[float, float]:
+        """How far and how long the car is carried by ferry on this trip: (km, minutes)."""
+        if self.on_ferry is None or len(self.time_s) < 2:
+            return 0.0, 0.0
+        aboard = self.on_ferry >= 0.5
+        steps = np.diff(self.time_s)
+        both = aboard[1:] & aboard[:-1]
+        km = float(np.sum(0.5 * (self.vel_mps[1:] + self.vel_mps[:-1]) * steps * both)) / 1000.0
+        return km, float(np.sum(steps * both)) / 60.0
 
     def summary_metrics(self) -> dict[str, float]:
         """Compute standard physical and drive-cycle validation metrics."""
@@ -516,6 +549,7 @@ class DriveCycle:
             "ev_range_rem_mi",
             "fuel_range_rem_mi",
             "energy_pct",
+            "on_ferry",
         ):
             opt_arr = getattr(self, name)
             if opt_arr is not None:

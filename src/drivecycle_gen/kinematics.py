@@ -159,6 +159,53 @@ TRAFFIC_PROFILES: dict[str, TrafficProfile] = {
 }
 
 
+# What a user may set, in mph: how far over the posted limit the driver cruises on a freeway, and how much
+# faster still for a few hundred metres while passing.
+CRUISE_OVER_MPH_RANGE = (-10.0, 25.0)
+PASSING_BOOST_MPH_RANGE = (0.0, 20.0)
+
+
+def with_speed_settings(
+    style: DrivingStyle,
+    cruise_over_mph: float | None = None,
+    passing_boost_mph: float | None = None,
+    *,
+    as_cap: bool = False,
+) -> DrivingStyle:
+    """`style` with the user's own speeds in place of the ones that come with it.
+
+    `cruise_over_mph` is the cruising speed over the posted limit on a freeway (below it, when negative).
+    The margins on arterials and on local streets keep their proportion to it: a moderate driver set to 5
+    over on the freeway instead of 7.5 drives 4.3 over on an arterial instead of 6.5. `passing_boost_mph`
+    is the extra speed of a brief freeway pass; 0 means the driver never speeds up to pass.
+
+    With `as_cap` the values are upper limits: a driver who is slower than them anyway is left alone. This
+    is how a fleet, whose drivers each have their own style, uses them.
+    """
+    update: dict[str, float] = {}
+    if cruise_over_mph is not None:
+        lo, hi = CRUISE_OVER_MPH_RANGE
+        if not math.isfinite(cruise_over_mph) or not lo <= cruise_over_mph <= hi:
+            raise ValueError(f"cruise_over_mph must be between {lo:g} and {hi:g}, got {cruise_over_mph!r}")
+        want = float(cruise_over_mph) * MPH_TO_MPS
+        if not as_cap or style.freeway_offset_mps > want:
+            base = style if style.freeway_offset_mps > 0.05 else DRIVING_STYLES["moderate"]
+            scale = want / base.freeway_offset_mps
+            update["freeway_offset_mps"] = round(want, 3)
+            update["arterial_offset_mps"] = round(base.arterial_offset_mps * scale, 3)
+            update["local_offset_mps"] = round(base.local_offset_mps * scale, 3)
+    if passing_boost_mph is not None:
+        lo, hi = PASSING_BOOST_MPH_RANGE
+        if not math.isfinite(passing_boost_mph) or not lo <= passing_boost_mph <= hi:
+            raise ValueError(f"passing_boost_mph must be between {lo:g} and {hi:g}, got {passing_boost_mph!r}")
+        want = float(passing_boost_mph) * MPH_TO_MPS
+        if not as_cap or style.passing_burst_delta_mps > want:
+            update["passing_burst_delta_mps"] = round(want, 3)
+            if want <= 0.0:
+                update["passing_burst_prob_per_km"] = 0.0
+    return style.model_copy(update=update) if update else style
+
+
 def get_driving_style(name: str) -> DrivingStyle:
     canonical = STYLE_ALIASES.get(name, name)
     if canonical not in DRIVING_STYLES:
@@ -552,6 +599,7 @@ def synthesize_drive_cycle(
     lat_grid = np.full(n_grid, route.segments[0].start_lat, dtype=float)
     lon_grid = np.full(n_grid, route.segments[0].start_lon, dtype=float)
     hw_grid: list[str] = ["unclassified"] * n_grid
+    core_grid = np.zeros(n_grid, dtype=float)
     is_hwy_grid = np.zeros(n_grid, dtype=bool)
     seg_s_bounds: list[tuple[float, float]] = []
     thermal_trims_mps: list[float] = []
@@ -570,6 +618,7 @@ def synthesize_drive_cycle(
 
         is_hwy = seg.highway_type in HIGHWAY_CLASSES
         is_hwy_grid[i0:i1] = is_hwy
+        core_grid[i0:i1] = seg.crossroads_per_km
         v_limit_grid[i0:i1] = seg.speed_limit_mps
         for k in range(i0, i1):
             hw_grid[k] = seg.highway_type
@@ -689,6 +738,7 @@ def synthesize_drive_cycle(
         region_name=route.region,
         eta_s_grid=eta_s_grid,
         weather_boost_grid=np.array([c.congestion_boost for c in conds], dtype=float)[cond_idx_grid] if weather_varies else None,
+        core_grid=core_grid if bool(np.any(core_grid > 0.0)) else None,
     )
 
     # 3. Apply freeway passing bursts (where traffic is open) and junction corners/stops
@@ -1173,6 +1223,8 @@ def synthesize_drive_cycle(
     cos_b = np.interp(s_arr, s_grid, np.cos(brg_rad_grid))
     bearing_arr = (np.degrees(np.arctan2(sin_b, cos_b)) + 360.0) % 360.0
     hwy_arr = np.interp(s_arr, s_grid, is_hwy_grid.astype(float)) >= 0.5
+    ferry_grid = np.array([h == "ferry" for h in hw_grid], dtype=float)
+    ferry_arr = (np.interp(s_arr, s_grid, ferry_grid) >= 0.5).astype(float) if bool(np.any(ferry_grid)) else None
 
     # Evaluate ambient temperature and projected headwind/crosswind at ~10 s intervals and interpolate
     n_t = len(t_arr)
@@ -1223,6 +1275,8 @@ def synthesize_drive_cycle(
             amb_arr = np.concatenate([np.full(n_idle, float(amb_arr[0]), dtype=float), amb_arr])
             hw_arr = np.concatenate([np.zeros(n_idle, dtype=float), hw_arr])
             cw_arr = np.concatenate([np.zeros(n_idle, dtype=float), cw_arr])
+            if ferry_arr is not None:
+                ferry_arr = np.concatenate([np.zeros(n_idle, dtype=float), ferry_arr])
 
     seg_summaries: list[dict[str, object]] = []
     sub_step_m = max(300.0, total_len / 600.0)
@@ -1316,6 +1370,7 @@ def synthesize_drive_cycle(
         headwind_mps=hw_arr,
         crosswind_mps=cw_arr,
         route_segments_summary=seg_summaries,
+        on_ferry=ferry_arr,
     )
     if route.elevation_substitute:
         # Only present when it applies: the grades of this trip are not those of the real road

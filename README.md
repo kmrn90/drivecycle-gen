@@ -67,6 +67,32 @@ drivecycle-gen fleet --region colorado_i70_corridor --drivers 10 --days 7 --cond
 pytest
 ```
 
+## Charging and fuel stops
+
+On a road trip the simulator first drives the whole route as a forecast, finds the real stations along it, and then picks each stop among those in reach: by detour, time spent charging, plug, how early the stop is, and how far the trip gets from there. A fast-charge stop ends at 85% and lasts an hour at most. Only where the charger is slow and the next one is far does the driver wait longer, up to four hours. Where no charger beside the route is in reach, one up to 40 km off it is used. A stop you add where the car does not charge (a park stop, say) is planned across: the car charges before it if the next charger after it is far. An EV spends the night at a Level 2 charger, at a hotel where there is one. A plug-in hybrid never stops at a fast charger: it fills up with fuel on the way and charges overnight if there is a hotel with a Level 2 charger. Tesla-only Level 2 chargers are left to Teslas. If an EV's route has no charger in reach, the car runs out, and the page says so.
+
+| Stations | Source |
+|---|---|
+| Fuel stations in the US, Canada and Mexico | List in the package, from OpenStreetMap |
+| Fast and Level 2 chargers in the US and Canada | Lists in the package, from the US Department of Energy's [Alternative Fuel Stations](https://developer.nlr.gov/docs/transportation/alt-fuel-stations-v1/) database |
+| Everywhere else | Live search in OpenStreetMap, through Photon and Overpass |
+
+The lists need no network. To bring them up to date, run `python scripts/build_station_lists.py` in a checkout, then rebuild the demo data with `python scripts/build_demo_data.py`. The charger database allows only a few requests a day without a key of your own. Sources, dates and licences are in [src/drivecycle_gen/data/README.md](src/drivecycle_gen/data/README.md); the fuel list is under the Open Database License, not the MIT licence of the code.
+
+When the live search does not answer, or with `--no-overpass`, stops can be made up. They are marked as such in the results.
+
+The built-in regions route on a street map that is downloaded from the OpenStreetMap servers once and then kept. If those servers do not answer, the web UI routes the run with the online routing service instead and says so in the results.
+
+## Ferries, city streets and place search
+
+**Ferries.** Where a route crosses water by ferry, the car is carried: parked on deck and switched off. It uses no fuel or charge on board. The crossing is part of the trip's distance and of the time it takes, but not of the driving time, the daily driving limit, the average speed or the Wh/mi and mpg figures. The results say how far and how long the crossing is, and the exported cycle has an `on_ferry` column on such trips.
+
+**Traffic lights on online routes.** The online routing service names a street once, from one turn to the next, however many cross streets it passes. The simulator places traffic lights at the crossroads along it: about half of them on a suburban arterial, nearly all in a city-centre grid. Around Detroit this gives the same number of lights per trip as the street map there has tagged (144 against 143 over 16 trips). In a city-centre grid the streets also fill up at busy hours. A drive down Manhattan on its avenues averages about 10 mph in the evening rush, 13 at midday and 20 at night. An expressway through a city is not slowed by this: it has no crossroads to recognise it by, and is congested only as any road of its class, or where a region defines a bottleneck.
+
+**Driver speed.** A driving style sets how far over the posted limit the driver cruises on a freeway (calm 2.5 mph, moderate 7.5, aggressive 13) and how much faster still for a brief pass (5, 8 and 12.5 mph). An aggressive driver therefore peaks near 90 mph in a 65 zone. Both can be set under Advanced in the web UI, or with `--cruise-over-mph` (-10 to 25) and `--passing-boost-mph` (0 to 20, 0 for none) on `trip`, `road-trip` and `fleet`. Other roads keep their proportion to the freeway figure. In a fleet the two are caps: no driver goes faster than them, and slower drivers keep their own style.
+
+**Place search.** A search for "Monterey, CA" gives the town first and the county of the same name after it, marked as a county. Labels name the state, and the country outside the United States.
+
 ## Web UI: Local vs. GitHub Pages
 
 Running `drivecycle-gen ui` locally attaches the simulator to the page: arbitrary free-map routing anywhere on Earth (OSMnx/OSRM + DEM), custom trips, road trips and fleet runs.
@@ -122,6 +148,7 @@ Add `--sales` with a CSV of US sales by nameplate to repeat the fit; the sales f
 ## License & Attribution
 
 * **Code:** [MIT License](LICENSE).
+* **Bundled station lists:** fuel stations © OpenStreetMap contributors (ODbL 1.0); chargers from the U.S. Department of Energy (DOE)/NLR/ALLIANCE. See [src/drivecycle_gen/data/README.md](src/drivecycle_gen/data/README.md).
 * **Map & Routing Data (fetched at runtime):** [OpenStreetMap](https://www.openstreetmap.org/copyright) (ODbL 1.0), [OSRM](https://project-osrm.org/), [MapLibre GL JS](https://maplibre.org/) / [OpenFreeMap](https://openfreemap.org/), and [Photon](https://photon.komoot.io/) / [Nominatim](https://nominatim.org/).
 * **Elevation, Vehicle & Weather Data:** Public-domain USGS 3DEP / SRTM (`OpenTopoData`), U.S. EPA MY2026 Test Car List road-load data, public-domain [NASA POWER](https://power.larc.nasa.gov/) historical climate data, NOAA monthly climate normals (offline fallback), and optional [Open-Meteo](https://open-meteo.com/) historical weather (CC BY 4.0).
 

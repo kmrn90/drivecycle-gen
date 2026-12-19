@@ -18,8 +18,9 @@ from drivecycle_gen.cachefile import read_json_cache, write_json_cache
 from drivecycle_gen.geocoding import reverse_geocode
 from drivecycle_gen.models import GeoPoint, RegionSpec
 from drivecycle_gen.personas import FLEET_ARCHETYPES, sample_weighted_key
-from drivecycle_gen.progress import check_active_cancelled, get_active_progress, sleep_or_cancel
+from drivecycle_gen.progress import check_active_cancelled, get_active_progress
 from drivecycle_gen.regions import REGIONS
+from drivecycle_gen.routing import fetch_osrm_table
 from drivecycle_gen.stations import OVERPASS_URLS, StationFinder
 from drivecycle_gen.weather import climate_reference_elevation_m
 
@@ -263,38 +264,9 @@ def _road_legs(
     for lo in range(0, len(destinations), step):
         check_active_cancelled()
         part = destinations[lo : lo + step]
-        coords = ";".join(f"{lon:.5f},{lat:.5f}" for lat, lon in [*sources, *part])
-        key = hashlib.sha256(f"{base}|{n_src}|{coords}".encode()).hexdigest()[:20]
-        cache_file = Path(cache_dir) / "osrm" / f"table_{key}.json"
-        table = read_json_cache(cache_file)
-        if not isinstance(table, dict):
-            params = {
-                "annotations": "duration,distance",
-                "sources": ";".join(str(i) for i in range(n_src)),
-                "destinations": ";".join(str(n_src + i) for i in range(len(part))),
-            }
-            for wait_s in (0.0, 2.0):
-                try:
-                    if wait_s:
-                        sleep_or_cancel(wait_s)
-                    resp = requests.get(f"{base}/table/v1/driving/{coords}", params=params, timeout=(3.0, 15.0))
-                    table = resp.json() if resp.ok else None
-                except (requests.RequestException, ValueError):
-                    return None
-                if resp.status_code not in (429, 502, 503, 504):
-                    break
-            if not (
-                isinstance(table, dict)
-                and table.get("code") == "Ok"
-                and all(len(table.get(k) or []) == n_src for k in ("distances", "durations"))
-                and len(table.get("destinations") or []) == len(part)
-            ):
-                return None
-            try:
-                cache_file.parent.mkdir(parents=True, exist_ok=True)
-                write_json_cache(cache_file, table)
-            except OSError:
-                pass
+        table = fetch_osrm_table(base, sources, part, cache_dir)
+        if table is None:
+            return None
         for i, (s_lat, s_lon) in enumerate(sources):
             for k, (d_lat, d_lon) in enumerate(part):
                 metres, seconds, wp = table["distances"][i][k], table["durations"][i][k], table["destinations"][k]

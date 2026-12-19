@@ -9,7 +9,9 @@ import math
 import os
 import re
 import threading
+import time
 import warnings
+import zlib
 from abc import ABC, abstractmethod
 from pathlib import Path
 from typing import Any
@@ -57,6 +59,28 @@ DEFAULT_SPEED_MPH: dict[str, float] = {
 
 class NoRouteError(ValueError):
     """The two points cannot be joined by road in the street network that was searched."""
+
+
+class MapDownloadError(RuntimeError):
+    """The street map of an area could not be downloaded: no OpenStreetMap server gave it."""
+
+
+class _NoLongWaits:
+    """Stands in for `time` inside OSMnx's downloader while a street map is fetched.
+
+    A server that answers "busy" (429, 502, 504) makes OSMnx sleep 55 s and ask the same server again, for as
+    long as it keeps saying so, and nothing can cancel that sleep. Here such a wait ends the attempt, so the
+    next server is asked instead.
+    """
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(time, name)
+
+    @staticmethod
+    def sleep(seconds: float) -> None:
+        if seconds >= 30.0:
+            raise MapDownloadError("the server is busy")
+        time.sleep(seconds)
 
 
 # A posted limit outside this range is a tagging mistake ("0", "999") rather than a road rule
@@ -386,6 +410,47 @@ class RouteProvider(ABC):
         )
 
 
+def fetch_osrm_table(
+    base_url: str, sources: list[tuple[float, float]], destinations: list[tuple[float, float]], cache_dir: Path | str
+) -> dict[str, Any] | None:
+    """Road distances (m) and times (s) from every source to every destination; None when OSRM does not answer."""
+    n_src, n_dst = len(sources), len(destinations)
+    coords = ";".join(f"{lon:.5f},{lat:.5f}" for lat, lon in [*sources, *destinations])
+    key = hashlib.sha256(f"{base_url}|{n_src}|{coords}".encode()).hexdigest()[:20]
+    cache_file = Path(cache_dir) / "osrm" / f"table_{key}.json"
+    table = read_json_cache(cache_file)
+    if isinstance(table, dict):
+        return table
+    params = {
+        "annotations": "duration,distance",
+        "sources": ";".join(str(i) for i in range(n_src)),
+        "destinations": ";".join(str(n_src + i) for i in range(n_dst)),
+    }
+    for wait_s in (0.0, 2.0):
+        try:
+            if wait_s:
+                sleep_or_cancel(wait_s)
+            resp = requests.get(f"{base_url}/table/v1/driving/{coords}", params=params, timeout=(3.0, 15.0))
+            table = resp.json() if resp.ok else None
+        except (requests.RequestException, ValueError):
+            return None
+        if resp.status_code not in (429, 502, 503, 504):
+            break
+    if not (
+        isinstance(table, dict)
+        and table.get("code") == "Ok"
+        and all(len(table.get(k) or []) == n_src for k in ("distances", "durations"))
+        and len(table.get("destinations") or []) == n_dst
+    ):
+        return None
+    try:
+        cache_file.parent.mkdir(parents=True, exist_ok=True)
+        write_json_cache(cache_file, table)
+    except OSError:
+        pass
+    return table
+
+
 class CachedRouteProvider(RouteProvider):
     """Lightweight, pickleable RouteProvider backed by pre-routed (origin_id, dest_id) pairs.
 
@@ -471,7 +536,11 @@ class OSMnxRouteProvider(RouteProvider):
             orig_area = ox.settings.max_query_area_size
             orig_rl = ox.settings.overpass_rate_limit
             orig_cache = ox.settings.cache_folder
+            downloader = getattr(ox, "_overpass", None)
+            orig_time = getattr(downloader, "time", None)
             try:
+                if orig_time is not None:
+                    downloader.time = _NoLongWaits()
                 # OSMnx keeps its own copy of every Overpass answer; put it with the rest of this
                 # provider's cache instead of ./cache in whatever directory the program was started from
                 ox.settings.cache_folder = str(self.cache_dir)
@@ -488,13 +557,18 @@ class OSMnxRouteProvider(RouteProvider):
                         last_exc = exc
                         continue
             finally:
+                if orig_time is not None:
+                    downloader.time = orig_time
                 ox.settings.overpass_url = orig_url
                 ox.settings.requests_timeout = orig_timeout
                 ox.settings.max_query_area_size = orig_area
                 ox.settings.overpass_rate_limit = orig_rl
                 ox.settings.cache_folder = orig_cache
             assert last_exc is not None
-            raise last_exc
+            raise MapDownloadError(
+                f"The street map of this area could not be downloaded: none of the {len(self.OVERPASS_MIRRORS)} OpenStreetMap "
+                f"servers gave it (the last one: {type(last_exc).__name__}: {str(last_exc)[:160]})."
+            ) from last_exc
 
     def _download_corridor_graph(self, region: RegionSpec) -> nx.MultiDiGraph:
         """Build a compact interstate corridor graph in a single Overpass query."""
@@ -953,6 +1027,62 @@ def _infer_osrm_speed_limit_mps(hw: str, avg_speed_mps: float) -> float:
     return rounded_mph * MPH_TO_MPS
 
 
+# Traffic lights along a street on an online route. The routing service names a street once, from one turn to
+# the next, however many cross streets it passes, so a street used to get one light at most, at its end: 0.35
+# lights per km on the streets around Detroit, where the street map has 1.9 per km tagged. The lights in
+# between are placed at the crossroads the service lists (four or more roads meeting), at a share of them that
+# grows with how close together they lie: about half on a suburban arterial, nearly all in a downtown grid.
+_LIGHT_MIN_GAP_M = 110.0
+# A street is classed by how fast the service drives it, so in a city with a 25 mph limit every main street
+# looks residential. One the route follows this far is a through street all the same: a route leaves a truly
+# residential street at the first corner. (42nd Street in Manhattan, 1.8 km and 8 avenues, had no light.)
+_THROUGH_STREET_M = 700.0
+
+
+def _crossroads_light_share(hw: str, crossroads_per_km: float, street_m: float = 0.0) -> float:
+    """The share of the crossroads along a street of class `hw`, followed for `street_m`, that have a traffic light."""
+    if hw in ("motorway", "motorway_link", "trunk_link", "ferry"):
+        return 0.0
+    if hw == "residential" and street_m < _THROUGH_STREET_M:
+        # Slow streets: a quiet neighbourhood (about 3 crossroads per km, hardly a light) or a city centre
+        return float(np.clip(0.08 + 0.20 * (crossroads_per_km - 3.5), 0.05, 0.90))
+    share = float(np.clip(0.50 + 0.07 * (crossroads_per_km - 3.0), 0.45, 0.95))
+    return 0.6 * share if hw == "trunk" else share
+
+
+def _lights_along_step(
+    step: dict[str, Any], latlon: list[tuple[float, float]], hw: str, crossroads_per_km: float
+) -> list[int]:
+    """Indices into `latlon` of the crossroads along one routed street that get a traffic light.
+
+    Which crossroads have one is fixed by where they are, so a street has the same lights on every trip.
+    """
+    inters = (step.get("intersections") or [])[1:]
+    cross = [it for it in inters if len(it.get("bearings") or []) >= 4 and len(it.get("location") or []) >= 2]
+    if not cross or len(latlon) < 3:
+        return []
+    cum = [0.0]
+    for a, b in zip(latlon[:-1], latlon[1:]):
+        cum.append(cum[-1] + _haversine_m(a[0], a[1], b[0], b[1]))
+    share = _crossroads_light_share(hw, crossroads_per_km, street_m=cum[-1])
+    if share <= 0.0:
+        return []
+    picked: list[int] = []
+    last_m = 0.0
+    for it in cross:
+        lon, lat = float(it["location"][0]), float(it["location"][1])
+        if zlib.crc32(f"{lat:.5f},{lon:.5f}".encode()) / 2**32 >= share:
+            continue
+        k = min(range(len(latlon)), key=lambda j: (latlon[j][0] - lat) ** 2 + (latlon[j][1] - lon) ** 2)
+        if _haversine_m(latlon[k][0], latlon[k][1], lat, lon) > 25.0:
+            continue
+        if cum[k] - last_m < _LIGHT_MIN_GAP_M or cum[-1] - cum[k] < _LIGHT_MIN_GAP_M:
+            continue  # too close to the light before it, or to the turn at the end of the street
+        picked.append(k)
+        last_m = cum[k]
+    return picked
+
+
 def _split_polyline_chunks(
     latlon: list[tuple[float, float]],
     max_chunk_m: float = 4000.0,
@@ -1099,7 +1229,24 @@ class OSRMRouteProvider(RouteProvider):
             near = next((j for d in range(1, len(raw_steps)) for j in (k - d, k + d) if 0 <= j < len(raw_steps) and measured[j]), None)
             if near is not None:
                 step_speeds[k] = step_speeds[near]
-        ferry_m = 0.0
+
+        # How built-up each stretch is: crossroads per km of route within 750 m either side. A freeway
+        # through a city has none of its own and thins the count out, as it should.
+        cross_pos: list[float] = []
+        step_start_m: list[float] = []
+        route_m = 0.0
+        for step in raw_steps:
+            step_start_m.append(route_m)
+            d_step = float(step.get("distance", 0.0))
+            n_cross = sum(1 for it in (step.get("intersections") or []) if len(it.get("bearings") or []) >= 4)
+            cross_pos.extend(route_m + d_step * (j + 0.5) / n_cross for j in range(n_cross))
+            route_m += d_step
+        cross_arr = np.asarray(cross_pos, dtype=float)
+
+        def _crossroads_per_km(pos_m: float) -> float:
+            lo, hi = max(0.0, pos_m - 750.0), min(route_m, pos_m + 750.0)
+            n_in = int(np.searchsorted(cross_arr, hi, side="right") - np.searchsorted(cross_arr, lo, side="left"))
+            return n_in / max(0.5, (hi - lo) / 1000.0)
 
         # Flatten OSRM steps into ~4 km max sub-segments with exact geometry, road class, and maneuvers
         sub_records: list[dict[str, Any]] = []
@@ -1124,7 +1271,6 @@ class OSRMRouteProvider(RouteProvider):
             avg_spd = step_speeds[s_idx]
             if str(step.get("mode") or "") == "ferry" or "ferry" in classes:
                 hw = "ferry"
-                ferry_m += step_dist
             else:
                 hw = _infer_osrm_highway_type(classes, ref, man_type, avg_spd, distance_m=step_dist)
             spd_limit = _infer_osrm_speed_limit_mps(hw, avg_spd)
@@ -1157,33 +1303,48 @@ class OSRMRouteProvider(RouteProvider):
             end_has_signal = (
                 next_step is not None
                 and not end_has_stop
-                and hw not in ("motorway", "motorway_link", "residential")
+                and hw not in ("motorway", "motorway_link", "residential", "ferry")
                 and (
                     str(next_man.get("type", "")) in ("turn", "end of road", "continue", "roundabout")
                     or abs(end_signed_turn) >= 35.0
                 )
             )
 
-            chunks = _split_polyline_chunks(latlon, max_chunk_m=4000.0)
-            for c_i, (c_pts, c_len) in enumerate(chunks):
-                is_last_chunk = c_i == len(chunks) - 1
-                sub_records.append(
-                    {
-                        "pts": c_pts,
-                        "length_m": c_len,
-                        "hw": hw,
-                        "spd": spd_limit,
-                        "name": name,
-                        "is_struct": is_struct,
-                        "is_bridge": is_bridge,
-                        "is_tunnel": is_tunnel,
-                        "has_signal": end_has_signal if is_last_chunk else False,
-                        "has_stop": end_has_stop if is_last_chunk else False,
-                        "signed_turn": end_signed_turn if is_last_chunk else 0.0,
-                    }
-                )
+            # The street is cut at each traffic light along it, then into pieces of 4 km at most
+            surface = hw not in ("motorway", "motorway_link", "trunk_link", "ferry")
+            step_density = _crossroads_per_km(step_start_m[s_idx] + 0.5 * step_dist) if surface else 0.0
+            cuts = [0, *_lights_along_step(step, latlon, hw, step_density), len(latlon) - 1]
+            done_m = 0.0
+            for part_i in range(len(cuts) - 1):
+                is_last_part = part_i == len(cuts) - 2
+                chunks = _split_polyline_chunks(latlon[cuts[part_i] : cuts[part_i + 1] + 1], max_chunk_m=4000.0)
+                for c_i, (c_pts, c_len) in enumerate(chunks):
+                    is_last_chunk = c_i == len(chunks) - 1
+                    at_step_end = is_last_part and is_last_chunk
+                    done_m += c_len
+                    sub_records.append(
+                        {
+                            "pts": c_pts,
+                            "length_m": c_len,
+                            "density": _crossroads_per_km(step_start_m[s_idx] + done_m - 0.5 * c_len) if surface else 0.0,
+                            "hw": hw,
+                            "spd": spd_limit,
+                            "name": name,
+                            "is_struct": is_struct,
+                            "is_bridge": is_bridge,
+                            "is_tunnel": is_tunnel,
+                            "has_signal": end_has_signal if at_step_end else (is_last_chunk and not is_last_part),
+                            "has_stop": end_has_stop if at_step_end else False,
+                            "signed_turn": end_signed_turn if at_step_end else 0.0,
+                        }
+                    )
 
         if not sub_records:
+            first = waypoints[0]
+            if all(_haversine_m(first.lat, first.lon, w.lat, w.lon) < 50.0 for w in waypoints[1:]):
+                # Two stops at one spot (a night beside a fast charger, and a charge there in the morning):
+                # the same answer as the street-map router gives, which callers take as "nothing to drive"
+                raise ValueError(f"All waypoints between {first.id!r} and {waypoints[-1].id!r} snapped to the same node.")
             raise RuntimeError(f"OSRM returned zero traversable segments between {waypoints[0].id} and {waypoints[-1].id}")
 
         node_coords: list[tuple[float, float]] = [sub_records[0]["pts"][0]]
@@ -1237,6 +1398,7 @@ class OSRMRouteProvider(RouteProvider):
                     routing_signal_penalty_s=round(sig_pen_s, 2),
                     routing_turn_penalty_s=round(turn_pen_s, 2),
                     road_name=str(rec["name"]),
+                    crossroads_per_km=round(float(rec.get("density", 0.0)), 2),
                     is_bridge=bool(rec.get("is_bridge", False)),
                     is_tunnel=bool(rec.get("is_tunnel", False)),
                     start_lat=pts[0][0],
@@ -1245,15 +1407,6 @@ class OSRMRouteProvider(RouteProvider):
                     end_lon=pts[-1][1],
                     geometry=pts,
                 )
-            )
-
-        if ferry_m > 0.0:
-            warnings.warn(
-                f"The route from {waypoints[0].name or waypoints[0].id!r} to {waypoints[-1].name or waypoints[-1].id!r} "
-                f"includes {ferry_m / 1000.0:.1f} km by ferry. The simulator has no ferry model: the crossing is driven "
-                "at the boat's speed and uses energy as if it were a road.",
-                UserWarning,
-                stacklevel=2,
             )
 
         return Route(

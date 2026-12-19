@@ -13,12 +13,14 @@ import math
 import re
 import time
 from pathlib import Path
-from typing import Literal
+from typing import Any, Callable, Literal
 
+import numpy as np
 import requests
 
 from drivecycle_gen.cachefile import read_json_cache, write_json_cache
 from drivecycle_gen.models import GeoPoint, Route, StationRecord
+from drivecycle_gen.station_lists import covers, station_list
 
 StationKind = Literal["any", "fuel", "ev_dc_fast", "ev_l2", "both"]
 
@@ -28,6 +30,9 @@ OVERPASS_URLS = (
     "https://overpass.private.coffee/api/interpreter",
     "https://maps.mail.ru/osm/tools/overpass/api/interpreter",
 )
+
+# Overpass servers turn away requests that do not say what program is asking
+CLIENT_HEADERS = {"User-Agent": "drive-cycle-simulator/0.1"}
 
 
 def _haversine_km(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
@@ -111,7 +116,7 @@ def _parse_plugs(tags: dict[str, str], is_fuel: bool) -> list[str]:
     joined = " ".join(_present_sockets(tags)) + " " + " ".join(counted.keys()).lower() + " " + " ".join(str(v) for v in counted.values()).lower()
     if "supercharger" in joined or "nacs" in joined or "tesla" in joined:
         plugs.append("NACS")
-    if "type1_combo" in joined or "ccs" in joined:
+    if "type1_combo" in joined or "type2_combo" in joined or "ccs" in joined:
         plugs.append("CCS1")
     if "chademo" in joined:
         plugs.append("CHAdeMO")
@@ -593,6 +598,7 @@ class StationFinder:
         self.timeout_s = timeout_s
         self._mem_cache: dict[str, list[StationRecord]] = {}
         self._outage_until = 0.0
+        self._photon_down_until = 0.0
 
     def _query_overpass(self, lat: float, lon: float, radius_m: int, kind: StationKind) -> list[StationRecord]:
         """Stations of `kind` within `radius_m` of any point in the 0.01-degree cell that holds `(lat, lon)`.
@@ -678,9 +684,12 @@ class StationFinder:
         for url in OVERPASS_URLS:
             check_active_cancelled()
             try:
-                resp = requests.post(url, data={"data": ql}, timeout=(4.0, self.timeout_s))
+                resp = requests.post(url, data={"data": ql}, headers=CLIENT_HEADERS, timeout=(4.0, self.timeout_s))
                 resp.raise_for_status()
-                return list(resp.json().get("elements", []))
+                payload = resp.json()
+                if payload.get("remark"):  # ran out of time or memory: the list is cut short
+                    continue
+                return list(payload.get("elements", []))
             except SimulationCancelled:
                 raise
             except Exception:
@@ -727,6 +736,18 @@ class StationFinder:
 
         return records
 
+    def _query_photon(self, lat: float, lon: float, radius_km: float, kind: StationKind) -> list[StationRecord]:
+        """Stations from the Photon place search, for when no Overpass server answers."""
+        from drivecycle_gen.corridor import ask_photon_near
+
+        key = f"ph_{lat:.3f}_{lon:.3f}_{kind}_{radius_km:g}"
+        if key not in self._mem_cache and time.monotonic() >= self._photon_down_until:
+            try:
+                self._mem_cache[key] = ask_photon_near(lat, lon, kind, radius_km)
+            except (requests.RequestException, ValueError, KeyError, TypeError):
+                self._photon_down_until = time.monotonic() + _OUTAGE_COOLDOWN_S
+        return self._mem_cache.get(key, [])
+
     def find_nearest(
         self,
         lat: float,
@@ -738,12 +759,23 @@ class StationFinder:
         radius_m = int(min(max(max_radius_km, 1.0), _MAX_SEARCH_RADIUS_KM) * 1000.0)
         candidates: list[StationRecord] = []
 
+        # In North America the lists in the package have every fuel station and fast charger: nothing to ask for
+        kinds = [k for k in (("fuel", "ev_dc_fast") if kind == "any" else (kind,)) if self.use_overpass and bool(covers(k, lat, lon))]
+        if kinds and (kind != "any" or len(kinds) == 2):
+            for k in kinds:
+                for rec in station_list(k).near(lat, lon, max_radius_km):  # type: ignore[arg-type]
+                    d_km = _haversine_km(lat, lon, rec.lat, rec.lon)
+                    candidates.append(rec.model_copy(update={"detour_km": round(d_km, 2)}))
+            return min(candidates, key=lambda r: r.detour_km - (min(1.5, r.power_kw / 250.0) if kind == "ev_dc_fast" else 0.0), default=None)
+
         # 1. Try live/cached Overpass OSM stations first
         ov = self._query_overpass(lat, lon, radius_m=radius_m, kind=kind)
         for rec in ov:
             d_km = _haversine_km(lat, lon, rec.lat, rec.lon)
             if d_km <= max_radius_km and _matches_kind(rec, kind):
                 candidates.append(rec.model_copy(update={"detour_km": round(d_km, 2)}))
+        if not ov and self.use_overpass and time.monotonic() < self._outage_until and kind in ("fuel", "ev_dc_fast"):
+            candidates += [r for r in self._query_photon(lat, lon, max_radius_km, kind) if r.detour_km <= max_radius_km and _matches_kind(r, kind)]
 
         # 2. Always include curated corridor stations within radius (ensures DC fast + combo quality & offline resilience)
         for rec in CURATED_STATIONS:
@@ -792,8 +824,12 @@ class StationFinder:
         stop_interval_km: float = 180.0,
         kind: StationKind = "ev_dc_fast",
         max_detour_km: float = 15.0,
+        corridor: Any = None,
+        usable: Callable[[StationRecord], bool] = lambda st: True,
     ) -> list[StationRecord]:
         """Evenly spaced charging/refueling stops along `route`.
+
+        With `corridor` (a `CorridorStations`), the stations right beside the route are looked up first.
 
         Real stations where one is known near the target point, otherwise a generic highway stop on the route
         itself: leaving the stop out would send the vehicle past it without charging or refueling.
@@ -814,13 +850,21 @@ class StationFinder:
             cum_km.append(acc)
             pts.append((seg.end_lat, seg.end_lon))
 
+        tr_lat, tr_lon = (np.array(v, dtype=float) for v in zip(*pts))
+        tr_cum = np.array(cum_km, dtype=float) * 1000.0
         stops: list[StationRecord] = []
         seen_ids: set[str] = set()
         for tk in target_kms:
             # Find segment endpoint closest to target km
             best_idx = min(range(len(cum_km)), key=lambda i: abs(cum_km[i] - tk))
             lat_t, lon_t = pts[best_idx]
-            st = self.find_nearest(lat_t, lon_t, kind=kind, max_radius_km=max_detour_km)
+            st = None
+            if corridor is not None and kind in ("ev_dc_fast", "fuel"):
+                found, _ = corridor.along(tr_lat, tr_lon, tr_cum, kind, (tk - 15.0) * 1000.0, (tk + 15.0) * 1000.0)
+                near = [c for c in found if usable(c.record) and c.record.id not in seen_ids]
+                best = min(near, key=lambda c: 3.0 * c.offset_km + 0.2 * abs(c.pos_m / 1000.0 - tk), default=None)
+                st = best.record if best is not None else None
+            st = st or self.find_nearest(lat_t, lon_t, kind=kind, max_radius_km=max_detour_km)
             if st is None and max_detour_km < 35.0:
                 st = self.find_nearest(lat_t, lon_t, kind=kind, max_radius_km=35.0)
             if st is None or st.id in seen_ids:
