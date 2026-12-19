@@ -34,6 +34,7 @@ _OPTIONAL_CHANNELS: tuple[tuple[str, str], ...] = (
     ("fuel_range_rem_mi", "fuel_range_rem_mi"),
     ("energy_pct", "energy_pct"),
     ("speed_limit_mps", "speed_limit"),
+    ("on_ferry", "on_ferry"),
 )
 
 
@@ -192,7 +193,7 @@ def stitch_continuous_cycle(
     min_gap_s = min(0.002, 0.25 * drive_dt) if drive_dt > 0.0 else 0.002
     names = (
         "t", "v", "a", "g", "elev", "amb", "plug", "chg", "ref", "wp", "aux", "batt",
-        "hw", "cw", "rng", "ev_rng", "fuel_rng", "en", "lat", "lon",
+        "hw", "cw", "rng", "ev_rng", "fuel_rng", "en", "lat", "lon", "ferry",
     )  # fmt: skip
     parts: dict[str, list[np.ndarray]] = {k: [] for k in names}
 
@@ -204,6 +205,7 @@ def stitch_continuous_cycle(
     has_split = any(c.ev_range_rem_mi is not None or c.fuel_range_rem_mi is not None for c in trip_cycles)
     has_pos = any(c.lat is not None and c.lon is not None for c in trip_cycles)
     has_cw = any(c.crosswind_mps is not None for c in trip_cycles)
+    has_ferry = any(c.on_ferry is not None for c in trip_cycles)
     veh = generated.manifest.ground_truth.get("vehicle") or {}
     veh_kwh = float(veh.get("usable_ev_kwh") or 0.0)
     ev_mi_per_kwh = (float(veh.get("ev_range_mi") or 0.0) / veh_kwh) if veh_kwh > 0.0 else 0.0
@@ -269,6 +271,7 @@ def stitch_continuous_cycle(
                 "batt": cyc.battery_temp_c if cyc.battery_temp_c is not None else cyc.ambient_temp_c,
                 "hw": _or(cyc.headwind_mps, 0.0),
                 "cw": _or(cyc.crosswind_mps, 0.0),
+                "ferry": _or(cyc.on_ferry, 0.0),
                 "rng": _or(cyc.est_range_mi, last_range),
                 "ev_rng": _or(cyc.ev_range_rem_mi, last_ev_rng),
                 "fuel_rng": _or(cyc.fuel_range_rem_mi, last_fuel_rng),
@@ -361,7 +364,7 @@ def stitch_continuous_cycle(
             _append_block(
                 {
                     "t": ev_offset_s + rel_t,
-                    "v": z, "a": z, "g": z, "wp": z, "aux": z, "hw": z, "cw": z,
+                    "v": z, "a": z, "g": z, "wp": z, "aux": z, "hw": z, "cw": z, "ferry": z,
                     "elev": np.full(n, soak_elev, dtype=float),
                     "amb": amb_b,
                     "plug": np.full(n, 1.0 if ev.plugged_in else 0.0, dtype=float),
@@ -406,6 +409,7 @@ def stitch_continuous_cycle(
         battery_temp_c=cat["batt"],
         headwind_mps=cat["hw"],
         crosswind_mps=cat["cw"] if has_cw else None,
+        on_ferry=cat["ferry"] if has_ferry else None,
         est_range_mi=cat["rng"],
         ev_range_rem_mi=cat["ev_rng"] if has_split else None,
         fuel_range_rem_mi=cat["fuel_rng"] if has_split else None,
@@ -529,14 +533,17 @@ def export_cycle_csv_bytes(
     sio.write(
         f"time_s,vel_mps,accel_mps2,{grade_col},elevation_m,ambient_temp_c,battery_temp_c,"
         "headwind_mps,wheel_power_kw,aux_power_kw,plugged_in,charger_kw,"
-        "refueling,est_range_mi,energy_pct,ev_range_rem_mi,fuel_range_rem_mi\n"
+        "refueling,est_range_mi,energy_pct,ev_range_rem_mi,fuel_range_rem_mi"
+        + (",on_ferry\n" if cycle.on_ferry is not None else "\n")
     )
+    # A last column on trips with a ferry crossing only: 1 while the car is carried, parked and switched off
+    ferry_cells = [f",{int(round(x))}" for x in cycle.on_ferry] if cycle.on_ferry is not None else [""] * n
     # Milliseconds on time_s: a trip that starts off a whole second keeps evenly spaced timestamps
     rows = [
         f"{cycle.time_s[i]:.3f},{cycle.vel_mps[i]:.4f},{cycle.accel_mps2[i]:.4f},"
         f"{grade_fmt.format(grade_vals[i])},{elev[i]:.2f},{cycle.ambient_temp_c[i]:.2f},{batt[i]:.2f},"
         f"{hw[i]:.3f},{wp[i]:.3f},{aux[i]:.3f},{int(round(plug[i]))},{chg[i]:.2f},"
-        f"{int(round(ref[i]))},{rng[i]:.2f},{en[i]:.2f},{ev_rng[i]:.2f},{fuel_rng[i]:.2f}\n"
+        f"{int(round(ref[i]))},{rng[i]:.2f},{en[i]:.2f},{ev_rng[i]:.2f},{fuel_rng[i]:.2f}{ferry_cells[i]}\n"
         for i in range(n)
     ]
     sio.writelines(rows)

@@ -30,3 +30,5 @@ outputs/
 *.npz
 *.mat
 *.parquet
+# The bundled station lists are source, not output
+!src/drivecycle_gen/data/*.npz

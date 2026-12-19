@@ -17,11 +17,14 @@ import numpy as np
 from drivecycle_gen.elevation import ElevationFallbackWarning, MetroDetroitTerrainProvider, OpenTopoDataProvider
 from drivecycle_gen.export import VALID_EXPORT_FORMATS, export_schedule
 from drivecycle_gen.kinematics import (
+    CRUISE_OVER_MPH_RANGE,
+    PASSING_BOOST_MPH_RANGE,
     SAMPLED_STYLE_NAMES,
     TRAFFIC_PROFILES,
     get_driving_style,
     sample_driver_style,
     synthesize_drive_cycle,
+    with_speed_settings,
 )
 from drivecycle_gen.map_view import write_map_viewer
 from drivecycle_gen.models import (
@@ -56,12 +59,26 @@ VEHICLE_TYPE_CHOICES = ["bev", "phev", "hybrid", "ice"]
 CADENCE_CHOICES = ["every_day", "every_other_day", "every_3_days", "workplace", "never"]
 
 
+def _add_speed_args(sp: argparse.ArgumentParser, fleet: bool = False) -> None:
+    lo_c, hi_c = CRUISE_OVER_MPH_RANGE
+    lo_p, hi_p = PASSING_BOOST_MPH_RANGE
+    if fleet:
+        cruise = f"No driver cruises more than this many mph over the limit on a freeway ({lo_c:g} to {hi_c:g}; default: each driver's own style)."
+        boost = f"No driver speeds up by more than this many mph to pass ({lo_p:g} to {hi_p:g}; 0 = no passing speed-ups)."
+    else:
+        cruise = f"Cruising speed over the posted limit on a freeway, in mph ({lo_c:g} to {hi_c:g}; default: from --style: calm 2.5, moderate 7.5, aggressive 13)."
+        boost = f"Extra speed of a brief freeway pass, in mph ({lo_p:g} to {hi_p:g}; 0 = none; default: from --style: 5, 8, 12.5)."
+    sp.add_argument("--cruise-over-mph", type=float, default=None, help=cruise)
+    sp.add_argument("--passing-boost-mph", type=float, default=None, help=boost)
+
+
 def _add_vehicle_args(sp: argparse.ArgumentParser, default_vtype: str | None = None) -> None:
     sp.add_argument("--segment", default=None, choices=SEGMENT_CHOICES, help="EPA vehicle segment (default: midsize_suv).")
     sp.add_argument("--vehicle-type", default=default_vtype, choices=VEHICLE_TYPE_CHOICES, help="Vehicle propulsion class (bev, phev, hybrid, ice).")
     sp.add_argument("--ev-range-mi", type=float, default=None, help="Target rated EV range in miles (BEV/PHEV).")
     sp.add_argument("--fuel-range-mi", type=float, default=None, help="Target rated fuel tank range in miles (ICE/Hybrid/PHEV).")
     sp.add_argument("--plug-in", default=None, choices=CADENCE_CHOICES, help="How often the driver plugs in at home, or at work when the persona has no home charger (every_day, every_other_day, every_3_days, workplace, never).")
+    sp.add_argument("--dc-plug", default=None, choices=["any", "ccs", "nacs"], help="Fast chargers an EV can use on road trips: any (own plug plus adapter, the default), or only those with a CCS or a NACS plug.")
     sp.add_argument("--regen-eff", type=float, default=None, help="Override braking regen capture efficiency (0.0-0.95).")
     sp.add_argument("--soak-dt", type=float, default=60.0, help="Coarse soak time step (s) for stitched continuous full_cycle export (default: 60.0).")
     sp.add_argument("--no-stitched", action="store_true", help="Skip exporting variable-step stitched full_cycle.npz/.mat.")
@@ -70,7 +87,7 @@ def _add_vehicle_args(sp: argparse.ArgumentParser, default_vtype: str | None = N
 def _vehicle_from_args(args: argparse.Namespace, always_build: bool = False) -> VehicleSpec | None:
     has_explicit = any(
         getattr(args, k, None) is not None
-        for k in ("segment", "vehicle_type", "ev_range_mi", "fuel_range_mi", "plug_in", "regen_eff")
+        for k in ("segment", "vehicle_type", "ev_range_mi", "fuel_range_mi", "plug_in", "regen_eff", "dc_plug")
     )
     if not has_explicit and not always_build:
         return None
@@ -81,6 +98,7 @@ def _vehicle_from_args(args: argparse.Namespace, always_build: bool = False) -> 
         fuel_range_mi=getattr(args, "fuel_range_mi", None),
         plug_in_cadence=getattr(args, "plug_in", None),
         regen_efficiency=getattr(args, "regen_eff", None),
+        dc_plug=getattr(args, "dc_plug", None) or "any",
     )
 
 
@@ -232,6 +250,13 @@ def _validate_common_args(args: argparse.Namespace) -> None:
     if hasattr(args, "load_factor"):
         if not math.isfinite(args.load_factor) or args.load_factor < 1.0 or args.load_factor > 3.6:
             raise ValueError(f"--load-factor must be a finite value in [1.0, 3.6], got {args.load_factor!r}.")
+    for flag, attr, (lo, hi) in (
+        ("--cruise-over-mph", "cruise_over_mph", CRUISE_OVER_MPH_RANGE),
+        ("--passing-boost-mph", "passing_boost_mph", PASSING_BOOST_MPH_RANGE),
+    ):
+        val = getattr(args, attr, None)
+        if val is not None and (not math.isfinite(val) or val < lo or val > hi):
+            raise ValueError(f"{flag} must be a finite value in [{lo:g}, {hi:g}] mph, got {val!r}.")
     if hasattr(args, "towing_share"):
         if not math.isfinite(args.towing_share) or args.towing_share < 0.0 or args.towing_share > 1.0:
             raise ValueError(f"--towing-share must be a finite value in [0.0, 1.0], got {args.towing_share!r}.")
@@ -562,6 +587,7 @@ def _build_parser() -> argparse.ArgumentParser:
     tr.add_argument("--datetime", dest="start_dt", default="2026-04-06T07:45", help="Departure ISO datetime (YYYY-MM-DDTHH:MM).")
     tr.add_argument("--region", default="metro_detroit_north", help="Region name.")
     tr.add_argument("--style", default="moderate", choices=STYLE_CHOICES, help="Driver style, or 'sample' (also 'mixed') for one drawn from the 25/55/20%% calm/moderate/aggressive mix.")
+    _add_speed_args(tr)
     tr.add_argument("--traffic", default=None, choices=sorted(TRAFFIC_PROFILES), help="Traffic override (default: auto from time of day).")
     tr.add_argument("--weather", default="climatology", choices=WEATHER_CHOICES, help="Ambient temperature source.")
     tr.add_argument("--condition", default="dry", choices=CONDITION_CHOICES, help="Road-surface weather/friction condition (dry, rain, heavy_rain, snow, ice, auto).")
@@ -590,11 +616,12 @@ def _build_parser() -> argparse.ArgumentParser:
     rt.add_argument("--no-hotel-charge", action="store_true", help="Disable overnight Level 2 hotel charging for BEV/PHEV.")
     rt.add_argument("--auto-stops-km", type=float, default=None, help="Automatically discover real-world charging/refueling stations every N km along the corridor.")
     rt.add_argument("--snap-stops", action="store_true", help="Snap intermediate waypoints to nearest real-world charging/refueling station.")
-    rt.add_argument("--no-overpass", action="store_true", help="Use offline curated station catalog instead of querying OSM Overpass.")
+    rt.add_argument("--no-overpass", action="store_true", help="Do not look up real stations along the route: use the small built-in list, and make up a stop where it has none.")
     rt.add_argument("--load-factor", type=float, default=1.0, help="Grade climbing load factor (1.0=unladen, 1.5-2.0=loaded/towing).")
     rt.add_argument("--datetime", dest="start_dt", default="2026-07-11T08:30", help="Departure ISO datetime (YYYY-MM-DDTHH:MM).")
     rt.add_argument("--region", default="great_lakes_corridor", help="Region name (default: great_lakes_corridor).")
     rt.add_argument("--style", default="moderate", choices=STYLE_CHOICES, help="Driver style or 'sample'.")
+    _add_speed_args(rt)
     rt.add_argument("--traffic", default=None, choices=["free_flow", "moderate", "rush_hour"], help="Optional traffic regime override (default: time-of-day).")
     rt.add_argument("--weather", default="climatology", choices=WEATHER_CHOICES, help="Ambient temperature source.")
     rt.add_argument("--condition", default="dry", choices=CONDITION_CHOICES, help="Road-surface weather/friction condition.")
@@ -617,6 +644,7 @@ def _build_parser() -> argparse.ArgumentParser:
     fl.add_argument("--condition", default="auto", choices=CONDITION_CHOICES, help="Road-surface weather condition (default: auto).")
     fl.add_argument("--clean", action="store_true", help="Delete driver folders left in --out by an earlier fleet run with more drivers.")
     fl.add_argument("--towing-share", type=float, default=0.0, help="Fraction of fleet drivers towing trailers (0.0-1.0).")
+    _add_speed_args(fl, fleet=True)
     fl.add_argument("--elevation", default="auto", choices=["auto", "analytic", "opentopodata"], help="Elevation source.")
     fl.add_argument("--dt", type=float, default=0.05, help="Output sample step in seconds.")
     fl.add_argument("--grade-unit", default="percent", choices=["percent", "fraction"], help="Grade unit.")
@@ -758,6 +786,8 @@ def _dispatch(args: argparse.Namespace) -> int:
                 route_provider=provider,
                 start_time=depart_dt,
                 style=args.style,
+                cruise_over_mph=args.cruise_over_mph,
+                passing_boost_mph=args.passing_boost_mph,
                 traffic=args.traffic,
                 weather=args.weather,
                 weather_condition=args.condition,
@@ -797,6 +827,7 @@ def _dispatch(args: argparse.Namespace) -> int:
             return 0
 
         style_obj = sample_driver_style(rng) if args.style in SAMPLED_STYLE_NAMES else get_driving_style(args.style)
+        style_obj = with_speed_settings(style_obj, args.cruise_over_mph, args.passing_boost_mph)
         temp_model = get_corridor_temperature_model(
             [(p.lat, p.lon) for p in all_geo_pts],
             mode=args.weather,
@@ -925,6 +956,8 @@ def _dispatch(args: argparse.Namespace) -> int:
             weather=args.weather,
             weather_condition=args.condition,
             towing_share=args.towing_share,
+            max_cruise_over_mph=args.cruise_over_mph,
+            max_passing_boost_mph=args.passing_boost_mph,
             vehicle=vspec,
             dt_s=args.dt,
             grade_unit=args.grade_unit,
@@ -988,6 +1021,8 @@ def _dispatch(args: argparse.Namespace) -> int:
             route_provider=provider,
             start_time=depart_dt,
             style=args.style,
+            cruise_over_mph=args.cruise_over_mph,
+            passing_boost_mph=args.passing_boost_mph,
             traffic=args.traffic,
             weather=args.weather,
             weather_condition=args.condition,

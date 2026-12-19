@@ -1117,6 +1117,14 @@
                   <label id="evRangeLbl">EV Range (mi)</label>
                   <input id="evRangeInput" type="number" min="20" max="600" step="10" placeholder="Auto (EPA)" />
                 </div>
+                <div id="dcPlugField" class="field" title="Which public fast chargers the car can use on the way">
+                  <label>Fast-Charge Plug</label>
+                  <select id="dcPlugSel">
+                    <option value="any" selected>Any (With Adapter)</option>
+                    <option value="ccs">CCS Only</option>
+                    <option value="nacs">NACS (Tesla) Only</option>
+                  </select>
+                </div>
                 <div id="cadenceField" class="field route-only">
                   <label>Plug-In Cadence</label>
                   <select id="cadenceSel">
@@ -1297,6 +1305,18 @@
                 </label>
                 <p class="acc-note">Leave Stop Interval blank for automatic range-driven stops (BEVs stop at a 20-50 mi buffer; PHEV, HEV, and ICE refuel every 200-300 mi). Set a distance only to force fixed-interval corridor stops.</p>
               </div>
+              <div class="acc-subhead"><span id="speedSetHead">Driver Speed</span></div>
+              <div class="grid2">
+                <div class="field">
+                  <label id="cruiseOverLbl" for="cruiseOverInput">Cruise Over Limit (mph)</label>
+                  <input id="cruiseOverInput" type="number" min="-10" max="25" step="0.5" value="" placeholder="Style (7.5)" />
+                </div>
+                <div class="field">
+                  <label id="passBoostLbl" for="passBoostInput">Passing Speed-Up (mph)</label>
+                  <input id="passBoostInput" type="number" min="0" max="20" step="0.5" value="" placeholder="Style (8)" />
+                </div>
+              </div>
+              <p id="speedSetNote" class="acc-note"></p>
               <div class="grid2">
                 <div class="field route-only">
                   <label>Random Seed</label>
@@ -1679,17 +1699,83 @@ function evRangeMiFromUi() { return distInputGet('evRangeInput', v => (isImp() ?
 function setEvRangeUi(mi) { distInputSet('evRangeInput', mi, v => (isImp() ? v : v * MI_TO_KM)); }
 function autoStopsKmFromUi() { return distInputGet('autoKmInput', v => (isImp() ? v * MI_TO_KM : v)) || 0; }
 function setAutoStopsUi(km) { distInputSet('autoKmInput', km, v => (isImp() ? v * KM_TO_MI : v)); }
+function syncEvRangeLimits() {
+  // A plug-in hybrid's is its electric range only; the simulator refuses more than 150 miles for one
+  const imp = isImp(), phev = $('vehTypeSel') && $('vehTypeSel').value === 'phev';
+  $('evRangeInput').min = imp ? (phev ? '10' : '20') : (phev ? '15' : '30');
+  $('evRangeInput').max = imp ? (phev ? '150' : '600') : (phev ? '240' : '970');
+}
 function syncDistanceInputUnits() {
   const imp = isImp();
   if ($('evRangeLbl')) $('evRangeLbl').textContent = `EV Range (${distUnit()})`;
   if ($('autoKmLbl')) $('autoKmLbl').textContent = `Stop Interval (${distUnit()})`;
-  $('evRangeInput').min = imp ? '20' : '30';
-  $('evRangeInput').max = imp ? '600' : '970';
+  syncEvRangeLimits();
   $('autoKmInput').max = imp ? '310' : '500';
+}
+// ---------- The driver's own cruising and passing speeds ----------
+// The simulator takes both in mph over the posted limit. Blank leaves them to the driver style; in a fleet,
+// where every driver has their own style, a value is an upper limit for all of them.
+const SPEED_SETTINGS = {
+  cruiseOverInput: { lo: -10, hi: 25, style: { calm: 2.5, moderate: 7.5, aggressive: 13 } },
+  passBoostInput: { lo: 0, hi: 20, style: { calm: 5, moderate: 8, aggressive: 12.5 } },
+};
+function speedDeltaShown(mph) { return String(Math.round((speedUnit() === 'mph' ? mph : mph * MI_TO_KM) * 10) / 10); }
+function speedSettingMph(id) {
+  const el = $(id);
+  const raw = el ? String(el.value || '').trim() : '';
+  if (!raw) return null;
+  if (el.dataset && el.dataset.shown === raw && el.dataset.canon) return Number(el.dataset.canon);
+  const v = parseFloat(raw);
+  if (!Number.isFinite(v)) return null;
+  const { lo, hi } = SPEED_SETTINGS[id];
+  return Math.min(hi, Math.max(lo, speedUnit() === 'mph' ? v : v * KM_TO_MI));
+}
+function setSpeedSettingUi(id, mph) {
+  const el = $(id);
+  if (!el) return;
+  const ok = mph !== null && mph !== undefined && mph !== '' && Number.isFinite(Number(mph));
+  el.value = ok ? speedDeltaShown(Number(mph)) : '';
+  if (el.dataset) { el.dataset.shown = el.value; el.dataset.canon = ok ? String(Number(mph)) : ''; }
+}
+// What was typed, brought inside the range the simulator accepts and shown as it will be used
+function normalizeSpeedSetting(id) { setSpeedSettingUi(id, speedSettingMph(id)); }
+function speedSettingsSummary() {
+  const c = speedSettingMph('cruiseOverInput'), p = speedSettingMph('passBoostInput');
+  const cap = activeMode === 'fleet' ? 'max ' : '';
+  return (c !== null ? ` · ${cap}cruise ${c >= 0 ? '+' : ''}${speedDeltaShown(c)} ${speedUnit()}` : '')
+    + (p !== null ? ` · ${cap}pass +${speedDeltaShown(p)}${c === null ? ' ' + speedUnit() : ''}` : '');
+}
+function speedCliFlags() {
+  const c = speedSettingMph('cruiseOverInput'), p = speedSettingMph('passBoostInput');
+  return (c !== null ? ` --cruise-over-mph ${cliNum(c)}` : '') + (p !== null ? ` --passing-boost-mph ${cliNum(p)}` : '');
+}
+function syncSpeedSettingInputs() {
+  if (!$('cruiseOverInput')) return;
+  const fleet = activeMode === 'fleet', unit = speedUnit();
+  const style = ($('styleSel') && $('styleSel').value) || 'moderate';
+  $('cruiseOverLbl').textContent = `${fleet ? 'Max ' : ''}Cruise Over Limit (${unit})`;
+  $('passBoostLbl').textContent = `${fleet ? 'Max ' : ''}Passing Speed-Up (${unit})`;
+  for (const [id, def] of Object.entries(SPEED_SETTINGS)) {
+    const own = def.style[style];
+    $(id).placeholder = fleet ? "Each driver's own" : (own === undefined ? 'Style (drawn)' : `Style (${speedDeltaShown(own)})`);
+    $(id).min = speedDeltaShown(def.lo);
+    $(id).max = speedDeltaShown(def.hi);
+  }
+  $('speedSetNote').textContent = fleet
+    ? 'Blank leaves every driver their own style. A value is a cap for the whole fleet: no driver cruises further over the freeway limit, or speeds up more to pass, than this. Slower drivers are not changed.'
+    : 'Blank uses the driver style. Cruise Over Limit is how far over the posted limit the driver cruises on a freeway (other roads in proportion; a negative value stays under the limit). Passing Speed-Up is the extra speed of a brief freeway pass; 0 turns passing off.';
+}
+// A change of speed unit keeps what the fields mean: 5 mph over becomes 8 km/h over
+function keepSpeedSettingsAcross(change) {
+  const c = speedSettingMph('cruiseOverInput'), p = speedSettingMph('passBoostInput');
+  change();
+  setSpeedSettingUi('cruiseOverInput', c);
+  setSpeedSettingUi('passBoostInput', p);
+  syncSpeedSettingInputs();
 }
 function setUnitSystem(sys) {
   const evMi = evRangeMiFromUi(), stopKm = autoStopsKmFromUi();  // read in the units they were typed in
-  unitSystem = sys;
+  keepSpeedSettingsAcross(() => { unitSystem = sys; });
   setEvRangeUi(evMi);
   setAutoStopsUi(stopKm);
   syncDistanceInputUnits();
@@ -1901,16 +1987,16 @@ function updateConfigSummaryCards() {
       const sm = $('stopModeSel') ? $('stopModeSel').options[$('stopModeSel').selectedIndex]?.textContent : 'Charge + Refuel';
       const akm = $('autoKmInput') ? autoStopsKmFromUi() : 0;
       const dw = parseFloat(($('dwellInput') && $('dwellInput').value) || '20');
-      $('cfgAdvVal').textContent = `${sm} · ${akm > 0 ? 'Every ' + fmtDist(akm, 0) : 'Auto (Range)'} · ${dw}m`;
+      $('cfgAdvVal').textContent = `${sm} · ${akm > 0 ? 'Every ' + fmtDist(akm, 0) : 'Auto (Range)'} · ${dw}m${speedSettingsSummary()}`;
     } else if (activeMode === 'fleet') {
       $('cfgAdvTitle').textContent = 'Advanced & CLI';
       const seed = ($('fleetSeedInput') && $('fleetSeedInput').value) || '83';
-      $('cfgAdvVal').textContent = `Seed ${seed} · CLI`;
+      $('cfgAdvVal').textContent = `Seed ${seed} · CLI${speedSettingsSummary()}`;
     } else {
       $('cfgAdvTitle').textContent = 'Advanced & CLI';
       const seed = ($('seedInput') && $('seedInput').value) || '83';
       const osmnx = $('highDetailOsmnx') && $('highDetailOsmnx').checked;
-      $('cfgAdvVal').textContent = `Seed ${seed} · ${osmnx ? 'Local OSMnx' : 'OSRM + DEM'}`;
+      $('cfgAdvVal').textContent = `Seed ${seed} · ${osmnx ? 'Local OSMnx' : 'OSRM + DEM'}${speedSettingsSummary()}`;
     }
   }
 }
@@ -1928,6 +2014,7 @@ function syncModeUI() {
   if (activeMode !== 'fleet' && $('accFleet')) $('accFleet').classList.remove('open');
   updateLoadLabel();
   updateFleetControlVisibility();
+  syncSpeedSettingInputs();
   updateConfigSummaryCards();
   updateFleetMapOverlay();
   refreshDraggableMarkers();
@@ -2803,7 +2890,8 @@ function buildMapGeoJSON(payload) {
   for (const st of (payload.stops || [])) {
     const col = st.stop_type === 'hotel' ? '#475569' : (st.plugged_in ? '#2563eb' : (st.refueled ? '#334155' : '#64748b'));
     const kwStr = st.plugged_in && st.charger_kw > 0 ? ` · ${Math.round(st.charger_kw)} kW` : '';
-    const html = `<strong>${escHtml(st.name)}</strong><br/>${escHtml(String(st.stop_type || '').replace(/_/g, ' '))}${kwStr}<br/>@ ${fmtDist(st.dist_km)} · Dwell ${st.duration_min.toFixed(0)} min`;
+    const html = `<strong>${escHtml(st.name)}</strong><br/>${escHtml(String(st.stop_type || '').replace(/_/g, ' '))}${kwStr}<br/>@ ${fmtDist(st.dist_km)} · Dwell ${st.duration_min.toFixed(0)} min`
+      + (st.made_up ? `<br/><em>${escHtml(stopSourceText(st, payload.station_search))}</em>` : '');
     stopFeatures.push({
       type: 'Feature',
       properties: { kind: 'stop', color: col, html },
@@ -3162,20 +3250,22 @@ function ensureProfileRangeFields(payload) {
 
 // Controls the Fleet tab shares with the route tabs. The fleet preset sets them, so their route values are
 // remembered on the way into Fleet and put back on the way out, where the route shown was made with them.
-const ROUTE_SHARED_CONTROL_IDS = ['vehSegSel', 'vehTypeSel', 'evRangeInput', 'condSel', 'weatherSel'];
+const ROUTE_SHARED_CONTROL_IDS = ['vehSegSel', 'vehTypeSel', 'evRangeInput', 'dcPlugSel', 'condSel', 'weatherSel', 'cruiseOverInput', 'passBoostInput'];
 let routeControlsSnapshot = null;
 
 function snapshotRouteControls() {
   routeControlsSnapshot = {};
-  // The EV range is kept in miles: the Units setting may change before the snapshot is put back
-  for (const id of ROUTE_SHARED_CONTROL_IDS) if ($(id)) routeControlsSnapshot[id] = id === 'evRangeInput' ? evRangeMiFromUi() : $(id).value;
+  // The EV range is kept in miles, the speed settings in mph: the Units setting may change before the snapshot is put back
+  for (const id of ROUTE_SHARED_CONTROL_IDS) {
+    if ($(id)) routeControlsSnapshot[id] = id === 'evRangeInput' ? evRangeMiFromUi() : (SPEED_SETTINGS[id] ? speedSettingMph(id) : $(id).value);
+  }
 }
 
 function restoreRouteControls() {
   if (!routeControlsSnapshot) return;
   for (const [id, value] of Object.entries(routeControlsSnapshot)) {
     if (!$(id)) continue;
-    if (id === 'evRangeInput') setEvRangeUi(value); else $(id).value = value;
+    if (id === 'evRangeInput') setEvRangeUi(value); else if (SPEED_SETTINGS[id]) setSpeedSettingUi(id, value); else $(id).value = value;
   }
   routeControlsSnapshot = null;
   syncDefaultAuxSlidersForPowertrain(false);
@@ -3199,6 +3289,8 @@ function loadFleetPreset() {
     vehicle_type: fv.vehicle_type,
     ev_range_mi: fv.ev_range_mi,
     towing_share: fm.towing_share,
+    cruise_over_mph: fm.max_cruise_over_mph,
+    passing_boost_mph: fm.max_passing_boost_mph,
     weather: fm.weather_requested,
     condition: fm.weather_condition,
     seed: fm.seed,
@@ -3214,9 +3306,12 @@ function loadFleetPreset() {
   if (pa.vehicle_segment) $('vehSegSel').value = pa.vehicle_segment;
   if (pa.vehicle_type) $('vehTypeSel').value = pa.vehicle_type;
   setEvRangeUi(pa.ev_range_mi || null);
+  $('dcPlugSel').value = pa.dc_plug || 'any';
   if (pa.condition) $('condSel').value = pa.condition;
   if (pa.weather) $('weatherSel').value = pa.weather;
   if ($('fleetTowRange')) $('fleetTowRange').value = String(Math.round(100 * Number(pa.towing_share || 0)));
+  setSpeedSettingUi('cruiseOverInput', pa.cruise_over_mph ?? null);
+  setSpeedSettingUi('passBoostInput', pa.passing_boost_mph ?? null);
   if ($('fleetSeedInput') && pa.seed !== undefined) $('fleetSeedInput').value = String(pa.seed);
   syncDefaultAuxSlidersForPowertrain(true);
   updateVehicleSettingsReadouts();
@@ -3306,12 +3401,15 @@ function loadPreset(pid) {
 
   if (pa.datetime) $('dtInput').value = pa.datetime;
   if (pa.style) $('styleSel').value = pa.style;
+  setSpeedSettingUi('cruiseOverInput', pa.cruise_over_mph ?? null);
+  setSpeedSettingUi('passBoostInput', pa.passing_boost_mph ?? null);
   if (pa.condition) $('condSel').value = pa.condition;
   if (pa.weather) $('weatherSel').value = pa.weather;
   $('trafficSel').value = pa.traffic || 'auto';
   if (pa.vehicle_segment) $('vehSegSel').value = pa.vehicle_segment;
   if (pa.vehicle_type) $('vehTypeSel').value = pa.vehicle_type;
   setEvRangeUi(pa.ev_range_mi || null);
+  $('dcPlugSel').value = pa.dc_plug || 'any';
   if (pa.plug_in_cadence) $('cadenceSel').value = pa.plug_in_cadence;
   syncDefaultAuxSlidersForPowertrain(true);
   const presetLf = Number(pa.load_factor || 1.0);
@@ -3460,15 +3558,17 @@ function buildCliCommand() {
   const evRngMi = evRangeMiFromUi();
   const evRng = evRngMi ? cliNum(evRngMi) : '';
   const cad = $('cadenceSel').value;
-  const vehFlags = ` --segment ${vSeg} --vehicle-type ${vType}` + (evRng ? ` --ev-range-mi ${evRng}` : '');
+  const vehFlags = ` --segment ${vSeg} --vehicle-type ${vType}` + (evRng ? ` --ev-range-mi ${evRng}` : '')
+    + ($('dcPlugSel').value !== 'any' ? ` --dc-plug ${$('dcPlugSel').value}` : '');
   const stopSpec = customStops.length
     ? ' --stops "' + customStops.map(s => `${ptSpecToken(s)}:${Math.round(s.dwell_min ?? 10)}m:${s.mode || 'auto'}`).join(';') + '"'
     : '';
   const maxHrs = ($('maxDriveHrsInput') && $('maxDriveHrsInput').value.trim()) ? ` --max-drive-hours ${$('maxDriveHrsInput').value.trim()}` : '';
+  const speedFlags = speedCliFlags();
 
   if (activeMode === 'fleet') {
     const fltSeed = ($('fleetSeedInput') && $('fleetSeedInput').value) || seed;
-    return `drivecycle-gen fleet --region ${region} --drivers ${$('fleetDrivers').value} --days ${$('fleetDays').value} --start-date ${$('fleetStartDate').value}${vehFlags} --plug-in ${cad} --weather ${weather} --condition ${cond} --seed ${fltSeed}`;
+    return `drivecycle-gen fleet --region ${region} --drivers ${$('fleetDrivers').value} --days ${$('fleetDays').value} --start-date ${$('fleetStartDate').value}${vehFlags} --plug-in ${cad}${speedFlags} --weather ${weather} --condition ${cond} --seed ${fltSeed}`;
   }
   if (activeMode === 'road-trip') {
     const sm = $('stopModeSel').value;
@@ -3479,11 +3579,11 @@ function buildCliCommand() {
       + maxHrs
       + vehFlags
       + (sm === 'refuel' ? ' --no-plug --refuel-stops' : (sm === 'both' ? ' --refuel-stops' : (sm === 'park' ? ' --no-plug' : '')))
-      + ` --stop-min ${$('dwellInput').value} --datetime ${dt} --style ${style}`
+      + ` --stop-min ${$('dwellInput').value} --datetime ${dt} --style ${style}${speedFlags}`
       + (traffic !== 'auto' ? ` --traffic ${traffic}` : '')
       + ` --weather ${weather} --condition ${cond} --load-factor ${load} --seed ${seed}`;
   }
-  return `drivecycle-gen trip --region ${region} --from ${orig} --to ${dest}${stopSpec} --datetime ${dt} --style ${style}${vehFlags} --weather ${weather} --condition ${cond} --load-factor ${load}`
+  return `drivecycle-gen trip --region ${region} --from ${orig} --to ${dest}${stopSpec} --datetime ${dt} --style ${style}${speedFlags}${vehFlags} --weather ${weather} --condition ${cond} --load-factor ${load}`
     + (traffic !== 'auto' ? ` --traffic ${traffic}` : '') + ` --seed ${seed}`;
 }
 
@@ -3513,6 +3613,8 @@ function updateVehicleSettingsReadouts() {
   const seg = $('vehSegSel') ? $('vehSegSel').options[$('vehSegSel').selectedIndex]?.textContent.split('(')[0].trim() : 'Midsize SUV';
   const vt = ($('vehTypeSel') ? $('vehTypeSel').value : 'bev').toUpperCase();
   if ($('vehSettingsSummary')) $('vehSettingsSummary').textContent = `${seg} · ${vt}`;
+  if ($('dcPlugField')) $('dcPlugField').classList.toggle('hidden', vt !== 'BEV');
+  syncEvRangeLimits();
   updateLoadLabel();
   const rlPct = Math.max(0, parseInt(($('coldRlRange') && $('coldRlRange').value) || '10', 10));
   if ($('coldRlVal')) {
@@ -3740,6 +3842,8 @@ async function runSimulation() {
         high_detail_osmnx: hiDetail,
         datetime: $('dtInput').value,
         style: $('styleSel').value,
+        cruise_over_mph: speedSettingMph('cruiseOverInput'),
+        passing_boost_mph: speedSettingMph('passBoostInput'),
         traffic: $('trafficSel').value,
         weather: $('weatherSel').value,
         condition: $('condSel').value,
@@ -3749,6 +3853,7 @@ async function runSimulation() {
         vehicle_segment: $('vehSegSel').value,
         vehicle_type: $('vehTypeSel').value,
         ev_range_mi: evRangeMiFromUi(),
+        dc_plug: $('dcPlugSel').value,
         plug_in_cadence: $('cadenceSel').value,
         ...therm,
         seed: parseInt($('seedInput').value || '83', 10),
@@ -3762,6 +3867,8 @@ async function runSimulation() {
         high_detail_osmnx: hiDetail,
         datetime: $('dtInput').value,
         style: $('styleSel').value,
+        cruise_over_mph: speedSettingMph('cruiseOverInput'),
+        passing_boost_mph: speedSettingMph('passBoostInput'),
         traffic: $('trafficSel').value,
         weather: $('weatherSel').value,
         condition: $('condSel').value,
@@ -3771,6 +3878,7 @@ async function runSimulation() {
         vehicle_segment: $('vehSegSel').value,
         vehicle_type: $('vehTypeSel').value,
         ev_range_mi: evRangeMiFromUi(),
+        dc_plug: $('dcPlugSel').value,
         plug_in_cadence: $('cadenceSel').value,
         ...therm,
         stop_mode: $('stopModeSel').value,
@@ -3798,9 +3906,12 @@ async function runSimulation() {
         weather: $('weatherSel').value,
         condition: $('condSel').value,
         towing_share: parseFloat(($('fleetTowRange') && $('fleetTowRange').value) || '0') / 100.0,
+        cruise_over_mph: speedSettingMph('cruiseOverInput'),
+        passing_boost_mph: speedSettingMph('passBoostInput'),
         vehicle_segment: $('vehSegSel').value,
         vehicle_type: $('vehTypeSel').value,
         ev_range_mi: evRangeMiFromUi(),
+        dc_plug: $('dcPlugSel').value,
         plug_in_cadence: $('cadenceSel').value,
         ...therm,
         archetype_mix: getNormalizedMix(archMixRaw, FLEET_ARCH_DEFS),
@@ -3885,6 +3996,8 @@ async function runSimulation() {
 
 // ---------- Notices ----------
 // Each returns plain sentences; an empty list hides the box.
+const MAP_FALLBACK_NOTICE = 'The street map of this area could not be downloaded, so the roads come from the online routing service instead. Distances and speed limits can differ a little from a run with the map; run it again later to use the map.';
+
 function routeNotices(payload) {
   const out = [];
   const empty = (payload.ran_empty || [])[0];
@@ -3896,8 +4009,43 @@ function routeNotices(payload) {
       + `It was still ${fmtDist(left)} from ${legs.length > 1 ? 'its next stop' : dest}. `
       + 'All figures below cover only the distance driven; the grey line on the map was not driven.');
   }
+  const search = payload.station_search || {};
+  if (empty && search.no_charger_in_reach) {
+    out.push('No public fast charger that fits this car is known within its reach on that part of the route. '
+      + 'A car with more range, a higher starting charge or another route may make it.');
+  }
+  const planned = (payload.stops || []).filter(st => st.plugged_in || st.refueled);
+  const madeUp = planned.filter(st => st.made_up).length;
+  if (madeUp) {
+    const why = search.live ? 'the station search did not answer for part of the route' : 'this run did not look up real stations';
+    out.push(`${madeUp} of the ${planned.length} charging and fuel stops ${madeUp === 1 ? 'is' : 'are'} made up, because ${why}. `
+      + `${madeUp === 1 ? 'It marks' : 'They mark'} where the car has to stop; there may be no station there.`);
+  }
+  const sum = payload.summary || {};
+  if (sum.ferry_km > 0) out.push(ferryNotice(sum.ferry_km, sum.ferry_min));
   if (payload.elevation_substitute) out.push(elevationNotice(payload.elevation_substitute));
+  if (payload.map_fallback) out.push(MAP_FALLBACK_NOTICE);
   return out;
+}
+
+function fmtHrMin(min) {
+  const m = Math.round(Number(min) || 0);
+  return m >= 60 ? `${Math.floor(m / 60)} h ${String(m % 60).padStart(2, '0')} min` : `${m} min`;
+}
+
+function ferryNotice(km, min) {
+  return `${fmtDist(km)} of this trip is by ferry (${fmtHrMin(min)} on board). The car is carried there, parked and switched off: `
+    + 'it uses no fuel or charge, and the crossing is left out of the driving time, the average speed and the consumption figures.';
+}
+
+const STOP_SOURCES = {
+  afdc: 'US/Canada charger list', osm_list: 'OpenStreetMap', overpass: 'OpenStreetMap', photon: 'OpenStreetMap', curated: 'built-in list',
+};
+
+function stopSourceText(st, search) {
+  if (st.made_up) return !(st.plugged_in || st.refueled) ? 'Place not looked up' : 'Made up: no real station looked up here';
+  const asOf = ((search || {}).list_dates || {})[st.source];
+  return STOP_SOURCES[st.source] ? `Source: ${STOP_SOURCES[st.source]}${asOf ? `, ${asOf}` : ''}` : '';
 }
 
 function elevationNotice(kind) {
@@ -3919,6 +4067,7 @@ function fleetNotices(data) {
       + 'Each of those trips ends where the car stopped, and the driver\'s next trip still starts from the planned place.');
   }
   if (fl.elevation_fallback_used) out.push(elevationNotice('flat'));
+  if (data.map_fallback) out.push(MAP_FALLBACK_NOTICE);
   const fm = data.fleet_map || {};
   if (fm.n_invented_places > 0) {
     const why = String(fm.poi_source || '').includes('synthetic')
@@ -3968,6 +4117,7 @@ function renderRoutePayload(payload, fitMap = false) {
   const stopStr = s.stop_min > 0
     ? (s.stop_min >= 120 ? `+ ${(s.stop_min / 60).toFixed(1)} hr stop` : `+ ${s.stop_min.toFixed(1)} min stop`)
     : 'Non-stop';
+  const ferryStr = s.ferry_min > 0 ? ` · ${fmtHrMin(s.ferry_min)} ferry` : '';
 
   const hwMps = Number(s.mean_headwind_mps || 0);
   const hwKph = Math.abs(hwMps) * 3.6;
@@ -3978,7 +4128,7 @@ function renderRoutePayload(payload, fitMap = false) {
   const empty = (payload.ran_empty || [])[0];
   renderKPIs([
     ['Distance', fmtDist(s.distance_km), empty ? `Ran out of ${empty.energy}` : `${payload.legs.length} leg(s)`],
-    ['Drive / Stop Time', driveHrs, stopStr],
+    ['Drive / Stop Time', driveHrs, stopStr + ferryStr],
     ['Avg / Max Speed', fmtSpd(s.mean_speed_kph), `Peak ${fmtSpd(s.max_speed_kph)}`],
     payload.elevation_substitute
       ? ['Elevation & Grade', 'No data', payload.elevation_substitute === 'flat' ? 'Flat ground used' : 'Approximate terrain used']
@@ -4004,7 +4154,8 @@ function renderRoutePayload(payload, fitMap = false) {
       card.innerHTML = `
         <div class="st-title"><span style="color:var(--accent);font-weight:600;margin-right:4px;">${tag}</span>${escHtml(st.name)}</div>
         <div class="st-meta">${escHtml(String(st.stop_type || '').replace(/_/g, ' '))}${kw}${plugs}</div>
-        <div class="st-meta">@ ${fmtDist(st.dist_km)} · Dwell ${st.duration_min.toFixed(0)} min · Source: ${escHtml(st.source)}${st.detour_km ? ` (${fmtDist(st.detour_km)} off-corridor)` : ''}</div>
+        <div class="st-meta">@ ${fmtDist(st.dist_km)} · Dwell ${st.duration_min.toFixed(0)} min${st.detour_km ? ` · ${fmtDist(st.detour_km)} detour` : ''}</div>
+        <div class="st-meta"${st.made_up ? ' style="color:var(--bad)"' : ''}>${escHtml(stopSourceText(st, payload.station_search))}</div>
       `;
       card.addEventListener('click', () => {
         if (mapGl && mapGlReady && !mapUseFallback) {
@@ -6186,21 +6337,25 @@ if ($('condSel')) $('condSel').addEventListener('change', () => {
   updateConfigSummaryCards();
 });
 if ($('auxHotRange')) $('auxHotRange').addEventListener('input', () => { auxHotCustom = true; updateVehicleSettingsReadouts(); noteInputChangedWhileRunning(); });
-if ($('vehTypeSel')) $('vehTypeSel').addEventListener('change', () => {
+function vehicleTypeChanged() {
   const vt = $('vehTypeSel').value;
+  // A range typed for one kind of car means something else for another: the 280 miles of an EV, left in
+  // the box, gave the plug-in hybrid chosen next a 96 kWh battery. Back to the car's own range.
+  setEvRangeUi(null);
   if ($('stopModeSel')) {
     if (vt !== 'bev' && $('stopModeSel').value === 'charge') $('stopModeSel').value = 'refuel';
     else if (vt === 'bev' && $('stopModeSel').value === 'refuel') $('stopModeSel').value = 'charge';
   }
   syncDefaultAuxSlidersForPowertrain(false);
   updateVehicleSettingsReadouts();
-});
+}
+if ($('vehTypeSel')) $('vehTypeSel').addEventListener('change', vehicleTypeChanged);
 
 // ---------- Standard Event Bindings ----------
 document.querySelectorAll('.tab').forEach(btn => btn.addEventListener('click', () => switchMode(btn.dataset.mode)));
 $('regionSel').addEventListener('change', () => { setCliText(buildCliCommand()); noteInputChangedWhileRunning(); });
 $('loadRange').addEventListener('input', () => { updateLoadLabel(); updateConfigSummaryCards(); setCliText(buildCliCommand()); noteInputChangedWhileRunning(); });
-['dtInput', 'styleSel', 'trafficSel', 'condSel', 'weatherSel', 'stopModeSel', 'autoKmInput', 'dwellInput', 'maxDriveHrsInput', 'vehSegSel', 'vehTypeSel', 'trailerTypeSel', 'evRangeInput', 'cadenceSel', 'coldIdleCheck', 'coldIdleMaxInput', 'coldRlRange', 'auxColdRange', 'auxHotRange', 'fleetDrivers', 'fleetDays', 'fleetStartDate', 'seedInput', 'fleetSeedInput', 'snapCheck', 'highDetailOsmnx']
+['dtInput', 'styleSel', 'cruiseOverInput', 'passBoostInput', 'trafficSel', 'condSel', 'weatherSel', 'stopModeSel', 'autoKmInput', 'dwellInput', 'maxDriveHrsInput', 'vehSegSel', 'vehTypeSel', 'trailerTypeSel', 'evRangeInput', 'dcPlugSel', 'cadenceSel', 'coldIdleCheck', 'coldIdleMaxInput', 'coldRlRange', 'auxColdRange', 'auxHotRange', 'fleetDrivers', 'fleetDays', 'fleetStartDate', 'seedInput', 'fleetSeedInput', 'snapCheck', 'highDetailOsmnx']
   .forEach(id => {
     const el = $(id);
     if (!el) return;
@@ -6218,7 +6373,13 @@ $('cancelBtn').addEventListener('click', () => cancelActiveSimulation('Simulatio
 
 $('unitSysSel').addEventListener('change', () => setUnitSystem($('unitSysSel').value));
 syncDistanceInputUnits();
-$('speedUnitSel').addEventListener('change', () => { speedUnitOverride = $('speedUnitSel').value; rerenderActiveForUnits(); });
+$('speedUnitSel').addEventListener('change', () => {
+  keepSpeedSettingsAcross(() => { speedUnitOverride = $('speedUnitSel').value; });
+  updateConfigSummaryCards();
+  rerenderActiveForUnits();
+});
+['cruiseOverInput', 'passBoostInput'].forEach(id => $(id).addEventListener('change', () => { normalizeSpeedSetting(id); updateConfigSummaryCards(); }));
+$('styleSel').addEventListener('change', syncSpeedSettingInputs);
 
 $('xDistBtn').addEventListener('click', () => {
   xAxisMode = 'dist';

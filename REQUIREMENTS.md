@@ -14,6 +14,7 @@ Each trip outputs aligned, fixed-step time-series arrays (default `0.05 s` / `20
 | `ambient_temp` / `battery_temp_c` | `degC` | Ambient air temperature and lumped battery pack thermal state |
 | `headwind_mps` / `crosswind_mps` | `m/s` | Route-projected aerodynamic headwind and crosswind components |
 | `plugged_in` / `charger_kw` / `refueling` | `0/1` / `kW` / `0/1` | Charging and refueling state across trips and soaks |
+| `on_ferry` | `0/1` | Only on trips with a ferry crossing: 1 while the car is carried, parked and switched off |
 | `wheel_power_kw` / `aux_power_kw` | `kW` | EPA MY2026 road-load wheel power and dynamic HVAC/accessory load |
 | `ev_range_rem_mi` / `fuel_range_rem_mi` / `energy_pct` | `mi` / `mi` / `%` | Energy-equivalent remaining range and state of charge |
 

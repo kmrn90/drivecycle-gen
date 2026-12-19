@@ -34,10 +34,11 @@ const NAMES = [
   // the low-severity web findings (W26-W31)
   'KM_TO_MI', 'MI_TO_KM', 'isImp', 'distUnit', 'convDistKm', 'fmtDist', 'fmtSignedPct', 'drawChartHeader',
   // typed places and result notices
-  'escHtml', 'resolveTypedPlace', 'resolveTypedPlaces', 'resolveSharedWorkplacePt', 'routeNotices', 'elevationNotice', 'driversRanEmpty',
+  'escHtml', 'resolveTypedPlace', 'resolveTypedPlaces', 'resolveSharedWorkplacePt', 'routeNotices', 'fmtHrMin', 'ferryNotice', 'STOP_SOURCES', 'stopSourceText', 'elevationNotice', 'driversRanEmpty',
   'fleetNotices', 'renderNotices', '_haversineKm', 'dropScenarioStops', 'keepScenarioStop', 'pinMoved',
   'distInputGet', 'distInputSet', 'evRangeMiFromUi', 'setEvRangeUi', 'autoStopsKmFromUi', 'setAutoStopsUi',
-  'syncDistanceInputUnits', 'setUnitSystem', 'cliNum', 'handleGlobalEscape', 'mapHoverBound', 'bindLayerHoverOnce',
+  'SPEED_SETTINGS', 'speedDeltaShown', 'keepSpeedSettingsAcross', 'speedSettingMph', 'setSpeedSettingUi', 'normalizeSpeedSetting', 'speedSettingsSummary', 'syncSpeedSettingInputs', 'speedCliFlags',
+  'syncDistanceInputUnits', 'syncEvRangeLimits', 'vehicleTypeChanged', 'MAP_FALLBACK_NOTICE', 'setUnitSystem', 'cliNum', 'handleGlobalEscape', 'mapHoverBound', 'bindLayerHoverOnce',
 ];
 const parts = NAMES.map((name) => {
   const src = extract(name);
@@ -52,7 +53,7 @@ var activePresetId = null, activeMode = 'trip', preferredRegion = null, activeSi
 var originPt = null, destPt = null, customStops = [], pinsDirty = false, ptIdx = 0, hoverIdx = null;
 var selectedFleetDriverId = null, mapGl = null, mapGlReady = false, mapUseFallback = true;
 var zoomMinF = 0.0, zoomMaxF = 1.0, routeControlsSnapshot = null;
-var unitSystem = 'imperial', pickingTarget = null, mapPopup = { remove() {} }, __cancels = [];
+var unitSystem = 'imperial', speedUnitOverride = 'auto', pickingTarget = null, mapPopup = { remove() {} }, __cancels = [];
 var __toggled = {}, __calls = [], __downloads = [], __fetchStatus = 404, __controls = {};
 function __option(value, textContent) { return { value, textContent, disabled: false }; }
 __controls.fleetExportFmtSel = {
@@ -221,6 +222,41 @@ const scenario = `
   setEvRangeUi(280); setUnitSystem('metric'); setUnitSystem('imperial'); setUnitSystem('metric'); setUnitSystem('imperial');
   out.unit_inputs = { imp, met, typed, again, round_trip: { shown: $('evRangeInput').value, miles: evRangeMiFromUi() } };
 
+  // The driver's own cruising and passing speeds: blank is the style's, the simulator gets mph in any unit
+  const speedFields = () => ({
+    cruise: $('cruiseOverInput').value, pass: $('passBoostInput').value,
+    cruise_mph: speedSettingMph('cruiseOverInput'), pass_mph: speedSettingMph('passBoostInput'),
+    labels: [$('cruiseOverLbl').textContent, $('passBoostLbl').textContent],
+    hints: [$('cruiseOverInput').placeholder, $('passBoostInput').placeholder],
+    summary: speedSettingsSummary(),
+  });
+  activeMode = 'trip'; $('styleSel').value = 'aggressive';
+  setSpeedSettingUi('cruiseOverInput', null); setSpeedSettingUi('passBoostInput', null); syncSpeedSettingInputs();
+  const blank = { ...speedFields(), cli: speedCliFlags() };
+  $('cruiseOverInput').value = '5'; $('passBoostInput').value = '0';       // typed in mph
+  normalizeSpeedSetting('cruiseOverInput'); normalizeSpeedSetting('passBoostInput');
+  const set_mph = { ...speedFields(), cli: speedCliFlags() };
+  setUnitSystem('metric');
+  const in_kph = speedFields();
+  $('cruiseOverInput').value = '100'; $('passBoostInput').value = '-3';    // out of range, typed in km/h
+  normalizeSpeedSetting('cruiseOverInput'); normalizeSpeedSetting('passBoostInput');
+  const clamped = speedFields();
+  setSpeedSettingUi('cruiseOverInput', 5); setSpeedSettingUi('passBoostInput', 6);
+  setUnitSystem('imperial'); setUnitSystem('metric'); setUnitSystem('imperial');
+  const back = speedFields();
+  // a visit to the Fleet tab, whose preset clears them, does not lose the route's own
+  snapshotRouteControls();
+  setSpeedSettingUi('cruiseOverInput', null); setSpeedSettingUi('passBoostInput', null);
+  const in_fleet_tab = [speedSettingMph('cruiseOverInput'), speedSettingMph('passBoostInput')];
+  restoreRouteControls();
+  const after_fleet_tab = [speedSettingMph('cruiseOverInput'), speedSettingMph('passBoostInput')];
+  activeMode = 'fleet'; syncSpeedSettingInputs();
+  const fleet = { ...speedFields(), cli: speedCliFlags(), note: $('speedSetNote').textContent };
+  $('styleSel').value = 'sample'; activeMode = 'road-trip'; syncSpeedSettingInputs();
+  const drawn = { hints: [$('cruiseOverInput').placeholder, $('passBoostInput').placeholder], cli: speedCliFlags() };
+  setSpeedSettingUi('cruiseOverInput', null); setSpeedSettingUi('passBoostInput', null); $('styleSel').value = 'moderate';
+  out.speed_settings = { blank, set_mph, in_kph, clamped, back, in_fleet_tab, after_fleet_tab, fleet, drawn };
+
   // W31: Esc in a text box does not cancel the running simulation; elsewhere it does
   activeSimJob = { id: 'job1' }; pickingTarget = null; __cancels.length = 0;
   handleGlobalEscape({ key: 'Escape', target: { tagName: 'INPUT' } });
@@ -281,6 +317,19 @@ const scenario = `
   renderNotices(routeNotices(trip));
   const shown_box = { html: $('noticeBox').innerHTML, hidden: __toggled.noticeBox };
   renderNotices(routeNotices({ legs: [{}], ran_empty: [], elevation_substitute: null }));
+  const real = { plugged_in: true, stop_type: 'charge', source: 'afdc', made_up: false };
+  const invented = { plugged_in: true, stop_type: 'charge', source: 'anchor', made_up: true };
+  const motel = { plugged_in: false, refueled: false, stop_type: 'hotel', source: 'anchor', made_up: true };
+  const withSearch = (station_search, stops, ran_empty = []) => routeNotices({ legs: [{}], destination_name: 'B', stops, ran_empty, station_search });
+  out.station_notices = {
+    all_real: withSearch({ live: true, complete: true }, [real, motel]),
+    outage: withSearch({ live: true, complete: false }, [real, invented, invented]),
+    one: withSearch({ live: true }, [invented, real]),
+    off: withSearch({ live: false }, [invented]),
+    gap: withSearch({ live: true, complete: true, no_charger_in_reach: true }, [real], trip.ran_empty),
+    labels: [real, invented, motel, { plugged_in: true, source: 'photon' }, { source: 'anchor' }].map(st => stopSourceText(st)),
+    dated: stopSourceText(real, { list_dates: { afdc: '2026-12-17' } }),
+  };
   out.notices = {
     trip: routeNotices(trip), shown_box, clean_hidden: __toggled.noticeBox, old_payload: routeNotices({ legs: [{}] }),
     fleet: fleetNotices({
@@ -289,7 +338,17 @@ const scenario = `
     }),
     fleet_some: fleetNotices({ fleet: { n_drivers: 1, drivers: [{}] }, fleet_map: { poi_source: 'osm_photon', n_invented_places: 3, n_places: 25 } }),
     fleet_clean: fleetNotices({ fleet: demoBundle.sample_fleet.fleet, fleet_map: demoBundle.sample_fleet.fleet_map }),
+    no_map: routeNotices({ legs: [{}], map_fallback: true }),
+    ferry: routeNotices({ legs: [{}], summary: { ferry_km: 177.4, ferry_min: 425 } }),
+    fleet_no_map: fleetNotices({ fleet: { n_drivers: 1, drivers: [{}] }, map_fallback: true }),
   };
+
+  // The range typed for an EV does not stay behind for the plug-in hybrid chosen after it
+  unitSystem = 'imperial'; $('vehTypeSel').value = 'bev'; setEvRangeUi(280); syncEvRangeLimits();
+  const as_ev = { shown: $('evRangeInput').value, max: $('evRangeInput').max };
+  $('vehTypeSel').value = 'phev'; vehicleTypeChanged(); syncEvRangeLimits();
+  out.type_change = { as_ev, shown: $('evRangeInput').value, miles: evRangeMiFromUi(), max: $('evRangeInput').max };
+  $('vehTypeSel').value = 'bev'; syncEvRangeLimits();
   return JSON.stringify(out);
 })()
 `;

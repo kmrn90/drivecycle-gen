@@ -9,7 +9,9 @@ repeat queries. Zero API keys required.
 from __future__ import annotations
 
 import hashlib
+import math
 import re
+import unicodedata
 from pathlib import Path
 from typing import Any
 
@@ -22,6 +24,47 @@ _USER_AGENT = "drivecycle-gen/0.1 (+https://github.com/kmrn90/drivecycle-gen)"
 _COORD_RE = re.compile(r"^\s*(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)\s*$")
 
 
+_US_NAMES = ("United States", "United States of America", "USA")
+# What a result is: a town to drive to, or a whole county, state or country that only shares its name
+_AREA_KINDS = {"county": "county", "state": "state", "province": "province", "country": "country"}
+_AREA_KINDS.update({k: "region" for k in ("region", "state_district")})
+_PLACE_KINDS = {"city", "town", "village", "hamlet", "municipality", "borough", "suburb", "locality"}
+
+
+def _fold(text: str) -> str:
+    """A name without case, accents or the words that set a county or city council apart from the town."""
+    plain = "".join(ch for ch in unicodedata.normalize("NFKD", text.lower()) if not unicodedata.combining(ch))
+    plain = re.sub(r"\b(county|parish|province|city of|town of|village of|ciudad de)\b", " ", plain)
+    return " ".join(plain.split())
+
+
+def _same_place_name(a: str, b: str) -> bool:
+    fa, fb = _fold(a), _fold(b)
+    return bool(fa) and fa == fb
+
+
+def _labels(primary: str, street_part: str, city: str, state: str, country: str, kind: str) -> tuple[str, str]:
+    """The full and the short label of a result: "Duluth, Minnesota", "Mendoza, Mendoza, Argentina".
+
+    A part that only repeats the name is left out ("Niagara Falls, City of Niagara Falls"), and the country is
+    named outside the United States, so that the Guadalajara in Spain and the one in Mexico can be told apart.
+    """
+    parts: list[str] = [primary]
+    for part in (street_part, city, state):
+        if part and not any(_same_place_name(part, p) for p in parts):
+            parts.append(part)
+    abroad = bool(country) and country not in _US_NAMES
+    if abroad and not any(_same_place_name(country, p) for p in parts):
+        parts.append(country)
+    short = [primary]
+    is_poi = kind not in _AREA_KINDS and kind not in _PLACE_KINDS
+    for part in ((city, state, country) if is_poi else (state, country if abroad else "")):
+        if part and not _same_place_name(part, primary):
+            short.append(part)
+            break
+    return ", ".join(parts), ", ".join(short)
+
+
 def _format_photon_feature(feat: dict[str, Any]) -> dict[str, Any] | None:
     geom = feat.get("geometry") or {}
     coords = geom.get("coordinates") or []
@@ -32,36 +75,24 @@ def _format_photon_feature(feat: dict[str, Any]) -> dict[str, Any] | None:
     name = str(props.get("name") or "").strip()
     street = str(props.get("street") or "").strip()
     housenumber = str(props.get("housenumber") or "").strip()
-    city = str(props.get("city") or props.get("town") or props.get("village") or props.get("county") or "").strip()
+    # The county is not the town: used as one, it turned Duluth, Minnesota into "Duluth, Saint Louis"
+    city = str(props.get("city") or props.get("town") or props.get("village") or "").strip()
     state = str(props.get("state") or "").strip()
     country = str(props.get("country") or "").strip()
+    kind = str(props.get("type") or props.get("osm_value") or "").strip().lower()
 
     street_part = f"{housenumber} {street}".strip() if street else ""
     primary = name or street_part or city or f"{lat:.4f}, {lon:.4f}"
-    parts: list[str] = [primary]
-    if street_part and street_part.lower() != primary.lower():
-        parts.append(street_part)
-    if city and city.lower() != primary.lower():
-        parts.append(city)
-    if state and state.lower() != primary.lower():
-        parts.append(state)
-    if country and country not in ("United States", "United States of America", "USA") and country.lower() != primary.lower():
-        parts.append(country)
-
-    label = ", ".join(p for p in parts if p)
-    short_parts = [primary]
-    if city and city.lower() != primary.lower():
-        short_parts.append(city)
-    elif state and state.lower() != primary.lower():
-        short_parts.append(state)
+    label, short_name = _labels(primary, street_part if street_part != primary else "", city, state, country, kind)
     return {
         "label": label,
-        "short_name": ", ".join(short_parts),
+        "short_name": short_name,
         "lat": round(lat, 5),
         "lon": round(lon, 5),
         "city": city,
         "state": state,
         "country": country,
+        "kind": kind,
         "source": "photon",
     }
 
@@ -80,25 +111,66 @@ def _format_nominatim_item(item: dict[str, Any]) -> dict[str, Any] | None:
     city = str(addr.get("city") or addr.get("town") or addr.get("village") or addr.get("municipality") or "").strip()
     state = str(addr.get("state") or "").strip()
     country = str(addr.get("country") or "").strip()
+    kind = str(item.get("addresstype") or item.get("type") or "").strip().lower()
 
     street_part = f"{hnum} {road}".strip() if road else ""
     primary = name or street_part or city or (display.split(",")[0].strip() if display else f"{lat:.4f}, {lon:.4f}")
-    short_parts = [primary]
-    if city and city.lower() != primary.lower():
-        short_parts.append(city)
-    elif state and state.lower() != primary.lower():
-        short_parts.append(state)
-    compact_label = ", ".join(p for p in [primary, city if city.lower() != primary.lower() else "", state] if p) or display
+    label, short_name = _labels(primary, "", city, state, country, kind)
     return {
-        "label": compact_label,
-        "short_name": ", ".join(short_parts),
+        "label": label or display,
+        "short_name": short_name,
         "lat": round(lat, 5),
         "lon": round(lon, 5),
         "city": city,
         "state": state,
         "country": country,
+        "kind": kind,
         "source": "nominatim",
     }
+
+
+def _km_between(a: dict[str, Any], b: dict[str, Any]) -> float:
+    la1, lo1, la2, lo2 = (math.radians(float(x)) for x in (a["lat"], a["lon"], b["lat"], b["lon"]))
+    h = math.sin((la2 - la1) / 2.0) ** 2 + math.cos(la1) * math.cos(la2) * math.sin((lo2 - lo1) / 2.0) ** 2
+    return 2.0 * 6371.0 * math.asin(min(1.0, math.sqrt(h)))
+
+
+def _towns_before_their_regions(results: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Put a town ahead of the county, state or province of the same name, say which is which, drop repeats.
+
+    The search services rank an area above the town it is named after: "Monterey, CA" gave the middle of
+    Monterey County, 62 km from Monterey, and "Mendoza, Argentina" the middle of the province, 190 km away.
+    Someone planning a drive means the town. The area stays in the list, just after it, marked as what it is.
+    """
+    def name_of(r: dict[str, Any]) -> str:
+        return str(r.get("label") or "").split(",")[0]
+
+    order: list[tuple[float, int]] = []
+    out = [dict(r) for r in results]
+    for i, r in enumerate(out):
+        key = float(i)
+        area = _AREA_KINDS.get(str(r.get("kind") or ""))
+        if area:
+            towns = [
+                j
+                for j, t in enumerate(out)
+                if str(t.get("kind") or "") in _PLACE_KINDS and _same_place_name(name_of(t), name_of(r)) and _km_between(r, t) <= 400.0
+            ]
+            if towns:
+                key = max(key, towns[0] + 0.5)
+                first, _, rest = str(r["label"]).partition(",")
+                if area not in _fold(first).split() and f"({area})" not in first and area not in first.lower():
+                    r["label"] = f"{first} ({area}){',' if rest else ''}{rest}"
+                    s_first, _, s_rest = str(r.get("short_name") or first).partition(",")
+                    r["short_name"] = f"{s_first} ({area}){',' if s_rest else ''}{s_rest}"
+        order.append((key, i))
+    ranked = [out[i] for _, i in sorted(order)]
+    kept: list[dict[str, Any]] = []
+    for r in ranked:
+        if any(k["label"] == r["label"] and _km_between(k, r) <= 30.0 for k in kept):
+            continue  # the same town twice: its centre point and its boundary
+        kept.append(r)
+    return kept
 
 
 def _match_builtin_anchors(query: str, limit: int = 3) -> list[dict[str, Any]]:
@@ -124,6 +196,7 @@ def _match_builtin_anchors(query: str, limit: int = 3) -> list[dict[str, Any]]:
                         "state": "",
                         "country": "USA",
                         "anchor_id": a.id,
+                        "kind": "anchor",
                         "source": "anchor",
                     }
                 )
@@ -162,6 +235,7 @@ def geocode_search(
                     "city": "",
                     "state": "",
                     "country": "",
+                    "kind": "coords",
                     "source": "coords",
                 }
             ]
@@ -169,7 +243,8 @@ def geocode_search(
     cdir = Path(cache_dir) / "geocoder"
     cdir.mkdir(parents=True, exist_ok=True)
     b_key = f"{bias_lat:.1f},{bias_lon:.1f}" if (bias_lat is not None and bias_lon is not None) else "none"
-    cache_hash = hashlib.sha256(f"{q.lower()}|{limit}|{b_key}".encode()).hexdigest()[:16]
+    # "v2": answers stored before towns were put ahead of their counties are not read back
+    cache_hash = hashlib.sha256(f"v2|{q.lower()}|{limit}|{b_key}".encode()).hexdigest()[:16]
     cache_file = cdir / f"search_{cache_hash}.json"
     cached = read_json_cache(cache_file)
     if isinstance(cached, list) and cached:
@@ -207,7 +282,7 @@ def geocode_search(
         try:
             resp = requests.get(
                 "https://nominatim.openstreetmap.org/search",
-                params={"q": q, "format": "jsonv2", "addressdetails": 1, "limit": limit},
+                params={"q": q, "format": "jsonv2", "addressdetails": 1, "limit": limit, "accept-language": "en"},
                 headers={"User-Agent": _USER_AGENT},
                 timeout=timeout_s,
             )
@@ -223,6 +298,8 @@ def geocode_search(
                         results.append(item)
         except Exception:
             pass
+
+    results = _towns_before_their_regions(results)
 
     # Merge built-in anchor matches if network returned few results (or offline)
     if len(results) < limit:
@@ -279,7 +356,7 @@ def reverse_geocode(
         try:
             resp = requests.get(
                 "https://nominatim.openstreetmap.org/reverse",
-                params={"lat": lat_r, "lon": lon_r, "format": "jsonv2", "addressdetails": 1},
+                params={"lat": lat_r, "lon": lon_r, "format": "jsonv2", "addressdetails": 1, "accept-language": "en"},
                 headers={"User-Agent": _USER_AGENT},
                 timeout=timeout_s,
             )
@@ -298,6 +375,7 @@ def reverse_geocode(
             "city": "",
             "state": "",
             "country": "",
+            "kind": "coords",
             "source": "coords",
         }
     else:

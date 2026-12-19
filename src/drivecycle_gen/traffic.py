@@ -127,6 +127,16 @@ def time_of_day_weights(dt: datetime, traffic: TrafficProfile | None = None) -> 
     return 0.0, 0.0, sun_mid
 
 
+# City-centre congestion: from this many crossroads per km of route the streets count as a centre grid, fully
+# so 4 more per km on (a Manhattan avenue has 12 per km, a street across it 4 to 5, a suburban arterial 1 to 2). At the height of the rush such a grid adds CORE_PEAK_CONGESTION to the road's own, and
+# through the working day CORE_MIDDAY_CONGESTION times the midday weight (which tops out near 0.56). Set so
+# that a drive down Manhattan averages about 10 mph in the rush, 13 at midday and 20 at night (25 before, at
+# any hour; taxis there average 7-9 by day), while a centre with half the crossroads slows only a little.
+CORE_FROM_CROSSROADS_PER_KM = 3.0
+CORE_PEAK_CONGESTION = 0.70
+CORE_MIDDAY_CONGESTION = 0.90
+
+
 def road_class_congestion_baseline(
     highway_type: str,
     am_w: float,
@@ -205,8 +215,12 @@ def compute_route_congestion(
     region_name: str = "",
     eta_s_grid: np.ndarray | None = None,
     weather_boost_grid: np.ndarray | None = None,
+    core_grid: np.ndarray | None = None,
 ) -> np.ndarray:
     """Compute local congestion severity c(s) in [0, 1] along the spatial grid.
+
+    `core_grid` is how built-up each point is, in crossroads per km (`RouteSegment.crossroads_per_km`). In a
+    city-centre grid the streets fill up between the lights at busy hours, whatever class of road they are.
 
     `weather` is the road surface for the whole route. When the surface changes along the way, pass
     `weather_boost_grid` instead: each grid point's `WeatherCondition.congestion_boost`.
@@ -294,6 +308,16 @@ def compute_route_congestion(
                 hw_base_cache[(hw_k, wb_k)] = b
             cong[k] = b * day_factor
         peak_intensity = max(am_w, pm_w, 0.45 * mid_w, surge_w, 0.75 * weather_boost)
+
+    if core_grid is not None and len(core_grid) == n:
+        core = np.clip((np.asarray(core_grid, dtype=float) - CORE_FROM_CROSSROADS_PER_KM) / 4.0, 0.0, 1.0)
+        if bool(np.any(core > 0.0)):
+            if use_dynamic_eta:
+                peak_k = np.interp(np.arange(n), sample_idx, np.maximum(am_s, pm_s))
+                mid_k = np.interp(np.arange(n), sample_idx, mid_s)
+            else:
+                peak_k, mid_k = max(am_w, pm_w), mid_w
+            cong = cong + core * np.maximum(CORE_PEAK_CONGESTION * peak_k, CORE_MIDDAY_CONGESTION * mid_k) * day_factor
 
     if bottlenecks:
         bn_vals = np.zeros(len(sample_idx), dtype=float)
