@@ -545,6 +545,8 @@ def serialize_schedule_for_ui(
                     "stop_type": sk.stop_type,
                     "duration_min": round(sk.duration_s / 60.0, 1),
                     "charger_kw": sk.charger_kw,
+                    # Power the car really drew from a fast charger, over the time it charged
+                    **({"charge_avg_kw": sgt["charge_avg_kw"]} if sgt.get("charge_avg_kw") else {}),
                     "plugged_in": sk.plugged_in,
                     "refueled": sk.refueled,
                     "lat": round(s_lat, 5),
@@ -593,16 +595,34 @@ def serialize_schedule_for_ui(
                 is_plug = 1 if sk.plugged_in else 0
                 c_kw = round(float(sk.charger_kw), 1) if sk.plugged_in else 0.0
                 is_ref = 1 if sk.refueled else 0
-                for t_pt, r_pt, ev_pt, fl_pt, en_pt, bt_pt in (
-                    (cum_time_s, rng_all[-1], ev_rng_all[-1], fl_rng_all[-1], en_pct_all[-1], batt_all[-1]),
-                    (cum_time_s + sk.duration_s, end_rng, end_ev_r, end_fl_r, end_en, end_bt),
-                ):
+                before = (rng_all[-1], ev_rng_all[-1], fl_rng_all[-1], en_pct_all[-1], batt_all[-1])
+                after = (end_rng, end_ev_r, end_fl_r, end_en, end_bt)
+                # Share of the way from `before` to `after`, by the time since the stop began, and the power
+                soak_pts = [(0.0, 0.0, 0.0, c_kw), (sk.duration_s, 1.0, 1.0, c_kw)]
+                profile = sgt.get("charge_profile")
+                if is_plug and profile:
+                    # A fast charge follows the car's charging curve, and ends before the stop does
+                    pcts = profile["battery_pct"]
+                    gain = max(pcts[-1] - pcts[0], 1e-6)
+                    soak_pts = [
+                        (t, t / sk.duration_s, (pct - pcts[0]) / gain, round(kw, 1))
+                        for t, pct, kw in zip(profile["time_s"], pcts, profile["power_kw"])
+                    ]
+                    if sk.duration_s - soak_pts[-1][0] > 2.0:
+                        soak_pts += [(soak_pts[-1][0] + 1.0, soak_pts[-1][1], 1.0, 0.0), (sk.duration_s, 1.0, 1.0, 0.0)]
+                for t_rel, time_share, charge_share, kw_pt in soak_pts:
+                    t_pt = cum_time_s + t_rel
+                    r_pt, ev_pt, fl_pt, en_pt = (
+                        round(b + charge_share * (a - b), 1) if 0.0 < charge_share < 1.0 else (a if charge_share else b)
+                        for b, a in zip(before[:4], after[:4])
+                    )
+                    bt_pt = round(before[4] + time_share * (after[4] - before[4]), 1)
                     dist_all.append(stop_km)
                     time_all.append(round(t_pt, 1))
                     spd_all.append(0.0)
                     elev_all.append(elev_all[-1])
                     grade_all.append(0.0)
-                    temp_all.append(round(float(sk.ambient_temp_start_c if t_pt == cum_time_s else sk.ambient_temp_end_c), 1))
+                    temp_all.append(round(float(sk.ambient_temp_start_c + time_share * (sk.ambient_temp_end_c - sk.ambient_temp_start_c)), 1))
                     lat_all.append(round(s_lat, 5))
                     lon_all.append(round(s_lon, 5))
                     sl_all.append(0.0)
@@ -615,7 +635,7 @@ def serialize_schedule_for_ui(
                     fl_rng_all.append(fl_pt)
                     en_pct_all.append(en_pt)
                     plug_all.append(is_plug)
-                    chg_kw_all.append(c_kw)
+                    chg_kw_all.append(kw_pt)
                     refuel_all.append(is_ref)
             cum_time_s += sk.duration_s
 

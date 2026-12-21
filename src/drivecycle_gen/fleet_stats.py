@@ -191,7 +191,8 @@ def compute_fleet_analytics(
                         chg_active = min(dur, 4.0 * 3600.0) if ev.charger_kw > 0.0 else 0.0
                     else:
                         chg_active = max(0.0, float(raw_ca))
-                    chg_kw = float(ev.charger_kw)
+                    # A fast charge draws less than the charger's rating: the car's own curve decides
+                    chg_kw = float(ev.ground_truth.get("charge_avg_kw") or ev.charger_kw)  # type: ignore[arg-type]
 
                     # Distribute plug-in and active charging seconds across 30-min bins
                     rem = dur

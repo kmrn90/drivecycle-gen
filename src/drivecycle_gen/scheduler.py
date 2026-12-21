@@ -17,6 +17,14 @@ from typing import Any, Callable, Literal
 
 import numpy as np
 
+from drivecycle_gen.charging import (
+    AC_EFFICIENCY,
+    AC_MAX_KW,
+    DC_EFFICIENCY,
+    charge_seconds,
+    dc_session,
+    session_profile,
+)
 from drivecycle_gen.kinematics import (
     SAMPLED_STYLE_NAMES,
     get_driving_style,
@@ -63,6 +71,7 @@ from drivecycle_gen.vehicle import (
     cold_regen_power_scale,
     estimate_cycle_energy,
     hvac_aux_power_kw,
+    pack_cooling_per_s,
     propulsion_efficiency_vs_speed,
     soak_battery_pack_temp_c,
 )
@@ -205,8 +214,15 @@ def _apply_charge_soak(
     plugged: bool,
     charger_kw: float,
     target_soc: float = 1.0,
-) -> tuple[float, dict[str, float]]:
-    """Compute post-soak EV fraction and exact charging telemetry for stitched exports."""
+    pack_temp_c: float | None = None,
+    ambient_c: float | None = None,
+) -> tuple[float, dict[str, Any]]:
+    """Compute post-soak EV fraction and exact charging telemetry for stitched exports.
+
+    AC charging runs at a steady rate. A fast charge follows the car's charging curve from the battery
+    temperature it is plugged in with (`charging.dc_session`; warm when not given), and its statistics carry
+    that curve as `charge_profile`.
+    """
     start_en = _combined_energy_pct(vehicle, cur_ev_frac, cur_fuel_frac)
     start_rng = _nominal_remaining_range_mi(vehicle, cur_ev_frac, cur_fuel_frac)
     if not plugged or charger_kw <= 0.0 or vehicle.usable_ev_kwh <= 0.0 or cur_ev_frac >= target_soc:
@@ -221,14 +237,28 @@ def _apply_charge_soak(
 
     if vehicle.vehicle_type == "phev":
         charger_kw = min(charger_kw, _PHEV_MAX_CHARGE_KW)
-    eff_chg = 0.90 if charger_kw <= 22.0 else 0.78  # DC fast effective avg power accounts for taper
-    if charger_kw > 22.0:
-        charger_kw = min(charger_kw, vehicle.dc_charge_limit_kw)
-    needed_kwh = max(0.0, (target_soc - cur_ev_frac) * vehicle.usable_ev_kwh)
-    max_deliver_kwh = charger_kw * eff_chg * (soak_dur_s / 3600.0)
-    delivered_kwh = min(needed_kwh, max_deliver_kwh)
-    active_s = min(soak_dur_s, (delivered_kwh / max(charger_kw * eff_chg, 0.1)) * 3600.0)
-    new_ev_frac = float(np.clip(cur_ev_frac + delivered_kwh / vehicle.usable_ev_kwh, 0.0, 1.0))
+    dc_stats: dict[str, Any] = {}
+    if charger_kw > AC_MAX_KW:
+        session = dc_session(vehicle, cur_ev_frac, charger_kw, target_soc, pack_temp_c, ambient_c)
+        active_s = min(soak_dur_s, session.time_s[-1])
+        new_ev_frac = float(np.clip(session.frac_at(active_s), 0.0, 1.0))
+        delivered_kwh = (new_ev_frac - cur_ev_frac) * vehicle.usable_ev_kwh
+        if active_s > 1.0:
+            t_pts, kw_pts, frac_pts = session_profile(session, active_s)
+            dc_stats = {
+                "charge_avg_kw": round(delivered_kwh / DC_EFFICIENCY / (active_s / 3600.0), 1),
+                "charge_peak_kw": round(max(kw_pts), 1),
+                "charge_profile": {
+                    "time_s": [round(t, 1) for t in t_pts],
+                    "power_kw": [round(kw, 2) for kw in kw_pts],
+                    "battery_pct": [round(100.0 * f, 2) for f in frac_pts],
+                },
+            }
+    else:
+        needed_kwh = max(0.0, (target_soc - cur_ev_frac) * vehicle.usable_ev_kwh)
+        delivered_kwh = min(needed_kwh, charger_kw * AC_EFFICIENCY * (soak_dur_s / 3600.0))
+        active_s = min(soak_dur_s, (delivered_kwh / max(charger_kw * AC_EFFICIENCY, 0.1)) * 3600.0)
+        new_ev_frac = float(np.clip(cur_ev_frac + delivered_kwh / vehicle.usable_ev_kwh, 0.0, 1.0))
     end_en = _combined_energy_pct(vehicle, new_ev_frac, cur_fuel_frac)
     end_rng = _nominal_remaining_range_mi(vehicle, new_ev_frac, cur_fuel_frac)
     return new_ev_frac, {
@@ -238,6 +268,7 @@ def _apply_charge_soak(
         "energy_pct_end": round(end_en, 2),
         "range_mi_start": round(start_rng, 1),
         "range_mi_end": round(end_rng, 1),
+        **dc_stats,
     }
 
 
@@ -247,7 +278,7 @@ def _routine_charge_target(vehicle: VehicleSpec, charger_kw: float) -> float:
     On AC (home, workplace) that is the vehicle's daily charge limit, `daily_charge_target_frac`; the
     field used to be ignored and every session ran to 100%. A DC fast session ends at 85%.
     """
-    if charger_kw > 22.0:
+    if charger_kw > AC_MAX_KW:
         return 0.85
     return float(np.clip(vehicle.daily_charge_target_frac, 0.2, 1.0))
 
@@ -626,11 +657,15 @@ def generate_schedule(
         station: StationRecord | None,
         charger_kw: float,
         target_soc: float,
-        dwell_s: float,
+        max_dwell_s: float,
         details: dict[str, object],
     ) -> None:
         """Charge at a public fast charger now, and record the stop."""
         nonlocal cur_ev_frac, cur_pack_temp_c, last_soak_plugged_in, cur_time, event_idx
+        amb_s = temp_model.temperature_at(cur_time, elevation_m=last_elev_m, lat=lat, lon=lon)
+        pack_before = cur_pack_temp_c if cur_pack_temp_c is not None else amb_s
+        charge_s = charge_seconds(vspec, cur_ev_frac, charger_kw, target_soc, pack_before, amb_s)
+        dwell_s = float(np.clip(charge_s + _PLUG_IN_AND_PAY_S, 600.0, max_dwell_s))
         soak_end = cur_time + timedelta(seconds=dwell_s)
         cur_ev_frac, stats = _apply_charge_soak(
             vehicle=vspec,
@@ -640,6 +675,8 @@ def generate_schedule(
             plugged=True,
             charger_kw=charger_kw,
             target_soc=target_soc,
+            pack_temp_c=pack_before,
+            ambient_c=amb_s,
         )
         gt: dict[str, object] = {**details, "elevation_m": round(last_elev_m, 1), **stats}
         if station is not None:
@@ -655,9 +692,7 @@ def generate_schedule(
                     "station_detour_km": station.detour_km,
                 }
             )
-        amb_s = temp_model.temperature_at(cur_time, elevation_m=last_elev_m, lat=lat, lon=lon)
         amb_e = temp_model.temperature_at(soak_end, elevation_m=last_elev_m, lat=lat, lon=lon)
-        pack_before = cur_pack_temp_c if cur_pack_temp_c is not None else amb_s
         cur_pack_temp_c = soak_battery_pack_temp_c(
             pack_before,
             0.5 * (amb_s + amb_e),
@@ -752,6 +787,8 @@ def generate_schedule(
                     plugged=plugged,
                     charger_kw=charger_kw,
                     target_soc=target_soc,
+                    pack_temp_c=cur_pack_temp_c,
+                    ambient_c=temp_model.temperature_at(cur_time, elevation_m=last_elev_m, lat=loc.lat, lon=loc.lon),
                 )
                 if plugged and cur_loc_id == cadence_loc_id:
                     last_cadence_plug_date = cur_time
@@ -941,7 +978,7 @@ def generate_schedule(
                         station=st_dc,
                         charger_kw=part_kw,
                         target_soc=_stop_target_soc(part_kw),
-                        dwell_s=_dc_charge_dwell_s(vspec, cur_ev_frac, part_kw),
+                        max_dwell_s=_USUAL_CHARGE_STAY_S,
                         details={
                             "location_id": part_to.id,
                             "location_name": part_to.name,
@@ -1052,15 +1089,13 @@ def generate_schedule(
                     else None
                 )
                 dc_kw = snapped_dc.power_kw if (snapped_dc is not None and snapped_dc.power_kw >= 50.0) else 150.0
-                target_soc = 0.80
-                needed_kwh = max(0.0, (target_soc - cur_ev_frac) * vspec.usable_ev_kwh)
                 _public_dc_charge(
                     lat=dest_loc.lat,
                     lon=dest_loc.lon,
                     station=snapped_dc,
                     charger_kw=dc_kw,
-                    target_soc=target_soc,
-                    dwell_s=float(np.clip((needed_kwh / max(min(dc_kw, vspec.dc_charge_limit_kw) * 0.78, 25.0)) * 3600.0 + 180.0, 600.0, 3000.0)),
+                    target_soc=0.80,
+                    max_dwell_s=3000.0,
                     details={
                         "location_id": cur_loc_id,
                         "location_type": "dc_fast_station",
@@ -1109,6 +1144,8 @@ def generate_schedule(
             plugged=plugged,
             charger_kw=charger_kw,
             target_soc=_routine_charge_target(vspec, charger_kw),
+            pack_temp_c=cur_pack_temp_c,
+            ambient_c=temp_model.temperature_at(cur_time, elevation_m=last_elev_m, lat=loc.lat, lon=loc.lon),
         )
         amb_fin_s, amb_fin_e, amb_fin_soak, amb_fin_profile = _soak_ambient(
             temp_model, cur_time, soak_dur_s, last_elev_m, loc.lat, loc.lon, vspec.vehicle_type
@@ -1225,25 +1262,38 @@ def _stop_base_charger_kw(stop_spec: WaypointStop, snapped: StationRecord | None
     return float(default_kw)
 
 
+_PLUG_IN_AND_PAY_S = 180.0  # at the charger before and after charging itself
+_USUAL_CHARGE_STAY_S = 3600.0
 _MAX_CHARGE_STAY_S = 4.0 * 3600.0
 _WIDE_SEARCH_KM = 40.0  # how far off the route a driver with no charger beside it looks for one
 
 
-def _dc_charge_dwell_s(vehicle: VehicleSpec, ev_frac: float, charger_kw: float, until_frac: float | None = None) -> float:
-    """Dwell at a range-driven charge stop: time to reach 85% at tapered power, bounded to 10-60 minutes.
+def _dc_charge_dwell_s(
+    vehicle: VehicleSpec,
+    ev_frac: float,
+    charger_kw: float,
+    until_frac: float | None = None,
+    pack_temp_c: float | None = None,
+    ambient_c: float | None = None,
+) -> float:
+    """Dwell at a range-driven charge stop: time to reach 85% on the car's charging curve, 10 to 60 minutes.
 
     `until_frac` is the share of the battery the plan needs on leaving because the next charger is far. Where
     the hour does not give that (a 24 kW charger adds some 19 kWh in it), the driver waits until it is there,
     four hours at most, and never past the level a session ends at (`_stop_target_soc`).
     """
-    needed_kwh = max(0.0, (0.85 - ev_frac) * vehicle.usable_ev_kwh)
-    kw = min(charger_kw, vehicle.dc_charge_limit_kw)
-    usual_s = float(np.clip((needed_kwh / max(kw * 0.78, 30.0)) * 3600.0 + 180.0, 600.0, 3600.0))
+
+    def seconds_to(level: float) -> float:
+        if charger_kw <= AC_MAX_KW:
+            return charge_seconds(vehicle, ev_frac, charger_kw, level)
+        # The session as `_apply_charge_soak` runs it, up to where it would end
+        return dc_session(vehicle, ev_frac, charger_kw, _stop_target_soc(charger_kw), pack_temp_c, ambient_c).seconds_to(level)
+
+    usual_s = float(np.clip(seconds_to(0.85) + _PLUG_IN_AND_PAY_S, 600.0, _USUAL_CHARGE_STAY_S))
     if until_frac is None:
         return usual_s
-    wait_kwh = max(0.0, (min(until_frac, _stop_target_soc(charger_kw)) - ev_frac) * vehicle.usable_ev_kwh)
-    delivered_kw = (charger_kw * 0.90) if charger_kw <= 22.0 else (kw * 0.78)  # as `_apply_charge_soak` delivers it
-    return float(np.clip(wait_kwh / max(delivered_kw, 0.1) * 3600.0 + 180.0, usual_s, _MAX_CHARGE_STAY_S))
+    wait_s = seconds_to(min(until_frac, _stop_target_soc(charger_kw)))
+    return float(np.clip(wait_s + _PLUG_IN_AND_PAY_S, usual_s, _MAX_CHARGE_STAY_S))
 
 
 def _stop_target_soc(charger_kw: float) -> float:
@@ -1424,6 +1474,11 @@ def _plan_vehicle_road_trip_stops(
     itself, and the ids of hotel stops where the plan counts on a fill-up.
     """
     base_route = route_provider.route_through(leg_points, region, rng=rng)
+    # The forecast drives past where the battery would be empty, and a battery that gives no more power gets no
+    # warmer. With one that never runs empty (nor so full that it takes no regen), it stays as warm as it will
+    # be in a car that charges on the way.
+    is_bev = vehicle.vehicle_type == "bev" and vehicle.usable_ev_kwh > 0.0
+    preview_vehicle = vehicle.model_copy(update={"usable_ev_kwh": 1000.0 * vehicle.usable_ev_kwh}) if is_bev else vehicle
     preview_rng = np.random.default_rng(int(rng.integers(0, 2**31 - 1)))
     preview = synthesize_drive_cycle(
         route=base_route,
@@ -1439,8 +1494,8 @@ def _plan_vehicle_road_trip_stops(
         trailer_weight_lbs=trailer_weight_lbs,
         trailer_type=trailer_type,
         weather_condition=weather_condition,
-        vehicle=vehicle,
-        init_ev_frac=init_ev_frac,
+        vehicle=preview_vehicle,
+        init_ev_frac=0.5 if is_bev else init_ev_frac,
         init_fuel_frac=1.0,
         stop_on_empty=False,
         init_pack_temp_c=init_pack_temp_c,
@@ -1732,15 +1787,35 @@ def _plan_vehicle_road_trip_stops(
         chargers_complete = False
         chargers_loaded = False
 
-        def _depart_kwh(kw: float, arrive_kwh: float, until: float | None = None) -> tuple[float, float]:
+        # The forecast drives without stopping, but a charge warms the battery: how much warmer (or colder) it was
+        # than the forecast on leaving the last stop, and how the difference fades on the road
+        cooling = np.cumsum(pack_cooling_per_s(preview.vel_mps, "bev") * dt_arr)
+        pack_extra_c, pack_extra_from = 0.0, 0
+
+        def _pack_c(j: int) -> float:
+            fade = math.exp(-max(0.0, float(cooling[j] - cooling[pack_extra_from])))
+            return float(pack_t_arr[j]) + pack_extra_c * fade
+
+        def _leave_pack_c(j: int, stay_s: float, charger_kw: float) -> None:
+            """Take note of the battery's temperature after a stop at preview sample `j`."""
+            nonlocal pack_extra_c, pack_extra_from
+            after_c = soak_battery_pack_temp_c(
+                _pack_c(j), float(preview.ambient_temp_c[j]), stay_s / 60.0, "bev", plugged_in=charger_kw > 0.0, charger_kw=charger_kw
+            )
+            pack_extra_c, pack_extra_from = after_c - float(pack_t_arr[j]), j
+
+        def _depart_kwh(
+            kw: float, arrive_kwh: float, until: float | None = None, pack_c: float | None = None, ambient_c: float | None = None
+        ) -> tuple[float, float]:
             """Energy on leaving a fast charger, and the minutes spent there."""
             frac = float(np.clip(arrive_kwh / usable, 0.0, 1.0))
-            dwell_s = _dc_charge_dwell_s(vehicle, frac, kw, until)
-            after, _ = _apply_charge_soak(
-                vehicle=vehicle, cur_ev_frac=frac, cur_fuel_frac=0.0, soak_dur_s=dwell_s,
-                plugged=True, charger_kw=kw, target_soc=_stop_target_soc(kw),
-            )
-            return after * usable, dwell_s / 60.0
+            dwell_s = _dc_charge_dwell_s(vehicle, frac, kw, until, pack_c, ambient_c)
+            top = _stop_target_soc(kw)
+            if frac >= top:
+                return frac * usable, dwell_s / 60.0
+            if kw <= AC_MAX_KW:
+                return min(top * usable, frac * usable + kw * AC_EFFICIENCY * dwell_s / 3600.0), dwell_s / 60.0
+            return dc_session(vehicle, frac, kw, top, pack_c, ambient_c).frac_at(dwell_s) * usable, dwell_s / 60.0
 
         def _far_from(pos_m: float, here_kwh: float, spend_kwh: float, first: int = 0) -> float:
             """How far along the route (m) the trip gets with `spend_kwh` to use from here, charging at the known
@@ -1762,7 +1837,9 @@ def _plan_vehicle_road_trip_stops(
             for k in range(len(chargers) - 1, -1, -1):
                 # Arriving with 15%, staying as long as it takes, and keeping 10% at the next one, as the
                 # forecast is not exact
-                spend = _depart_kwh(chargers[k].record.power_kw, 0.15 * usable, 1.0)[0] - 0.10 * usable
+                j = _preview_idx(chargers[k].pos_m)
+                pack_c, ambient_c = (5.0 * round(float(arr[j]) / 5.0) for arr in (pack_t_arr, preview.ambient_temp_c))
+                spend = _depart_kwh(chargers[k].record.power_kw, 0.15 * usable, 1.0, pack_c, ambient_c)[0] - 0.10 * usable
                 ch_far[k] = _far_from(float(ch_pos[k]), float(ch_kwh[k]), spend, k + 1)
 
         def _need_to_go_on(pos_m: float, top: float, side_kwh: float = 0.0) -> float:
@@ -1791,7 +1868,8 @@ def _plan_vehicle_road_trip_stops(
             """How full the battery has to get at this charger for the trip to go on (`_need_to_go_on`), or None
             when the usual stay (an hour at most) gives that, or when not all the chargers ahead are known."""
             top = _stop_target_soc(kw) * usable
-            usual = _depart_kwh(kw, arrive_kwh)[0]
+            j = _preview_idx(pos_m)
+            usual = _depart_kwh(kw, arrive_kwh, None, _pack_c(j), float(preview.ambient_temp_c[j]))[0]
             if usual >= top - 1e-6 or not chargers_complete:
                 return None
             need = _need_to_go_on(pos_m, top, side_kwh)
@@ -1819,7 +1897,7 @@ def _plan_vehicle_road_trip_stops(
             cands: list[RouteStation] = []
             cost: list[float] = []
             far: list[float] = []
-            best_min_per_kwh = 60.0 / (vehicle.dc_charge_limit_kw * 0.78)
+            best_min_per_kwh = charge_seconds(vehicle, 0.10, 1000.0, 0.80) / 60.0 / (0.70 * usable)
             for c in pool:
                 if c.pos_m < last_stop_pos_m + 1000.0 or c.record.id in used_station_ids:
                     continue
@@ -1840,7 +1918,9 @@ def _plan_vehicle_road_trip_stops(
                     minutes, gets_to = 0.5 * abs(past_km), math.inf
                 else:
                     kw = c.record.power_kw
-                    depart, dwell_min = _depart_kwh(kw, arrive, _stay_until(c.pos_m, kw, arrive, side_kwh))
+                    depart, dwell_min = _depart_kwh(
+                        kw, arrive, _stay_until(c.pos_m, kw, arrive, side_kwh), _pack_c(j), float(preview.ambient_temp_c[j])
+                    )
                     if depart - arrive - 2.0 * side_kwh < 0.10 * usable:
                         # Back on the route with hardly more than without the stop: the charger just left, or one
                         # so far off the route that the way there and back uses what it gives. (A truck with a
@@ -1955,11 +2035,12 @@ def _plan_vehicle_road_trip_stops(
                     stop_route_m.append(pos_m)
                     if hotel_charge:
                         # Realistic 8.5-hr hotel L2 charge addition (rather than assuming infinite instant 100%)
-                        rem_kwh = min(vehicle.usable_ev_kwh, rem_kwh + (first_stop.charger_kw or 7.2) * 0.90 * 8.5)
+                        rem_kwh = min(vehicle.usable_ev_kwh, rem_kwh + (first_stop.charger_kw or 7.2) * AC_EFFICIENCY * 8.5)
                         last_charge_mi = mi_here
                     else:
                         # No overnight charging: the pack leaves as it arrived
                         last_charge_mi = None
+                    _leave_pack_c(i, 8.5 * 3600.0, (first_stop.charger_kw or 7.2) if hotel_charge else 0.0)
                     cur_day_drive_s = 0.0
                     # Without a hotel charger a low pack cannot reach the next charger in the morning, so the
                     # driver fast-charges at the hotel stop before setting off (hotel first, then the charge).
@@ -1980,23 +2061,14 @@ def _plan_vehicle_road_trip_stops(
                     # 10-60 minute dwell (longer where the next charger is far and this one slow), and the 85%
                     # DC target (a slow charger adds far less than 85% in the hour).
                     dc_kw = _stop_base_charger_kw(dc_stop, station_by_wp_id.get(dc_stop.point.id), default_stop_charger_kw)
-                    arrive_frac = float(np.clip(rem_kwh / vehicle.usable_ev_kwh, 0.0, 1.0))
                     until = _stay_until(pos_m, dc_kw, rem_kwh, side_kwh) if corridor is not None else None
                     if until is not None:
                         until = min(1.0, math.ceil(until * 1000.0) / 1000.0)
                         dc_stop = dc_stop.model_copy(update={"charge_until": until})
                     mid_stops.append(dc_stop)
                     stop_route_m.append(pos_m)
-                    depart_frac, _ = _apply_charge_soak(
-                        vehicle=vehicle,
-                        cur_ev_frac=arrive_frac,
-                        cur_fuel_frac=0.0,
-                        soak_dur_s=_dc_charge_dwell_s(vehicle, arrive_frac, dc_kw, until),
-                        plugged=True,
-                        charger_kw=dc_kw,
-                        target_soc=_stop_target_soc(dc_kw),
-                    )
-                    rem_kwh = vehicle.usable_ev_kwh * depart_frac
+                    rem_kwh, dwell_min = _depart_kwh(dc_kw, rem_kwh, until, _pack_c(i), float(preview.ambient_temp_c[i]))
+                    _leave_pack_c(i, 60.0 * dwell_min, dc_kw)
                     last_charge_mi = mi_here
                 rem_kwh -= side_kwh
                 last_stop_mi = mi_here
@@ -2684,6 +2756,8 @@ def generate_road_trip(
             dest_pt = stop_spec.point
             snapped = station_by_wp_id.get(dest_pt.id)
             eff_mode = stop_spec.mode
+            amb_now_rt = temp_model.temperature_at(cur_time, elevation_m=last_elev_m, lat=dest_pt.lat, lon=dest_pt.lon)
+            pack_t_before_rt = cur_pack_temp_c_rt if cur_pack_temp_c_rt is not None else amb_now_rt
 
             # A stop reached after the daily driving cap becomes the overnight stop, unless the user spelled
             # it out: a manual stop given a mode or a dwell is kept as asked (a 10-minute 'park' stays a
@@ -2770,7 +2844,7 @@ def generate_road_trip(
                 elif (explicit_vehicle or eff_mode == "refuel") and refueled_here and not plugged:
                     dwell_s = float(rng.uniform(360.0, 600.0))
                 elif (explicit_vehicle or eff_mode == "charge") and plugged and vspec.usable_ev_kwh > 0.0:
-                    dwell_s = _dc_charge_dwell_s(vspec, cur_ev_frac, charger_kw, stop_spec.charge_until)
+                    dwell_s = _dc_charge_dwell_s(vspec, cur_ev_frac, charger_kw, stop_spec.charge_until, pack_t_before_rt, amb_now_rt)
                 else:
                     dwell_s = max(300.0, float(rng.normal(stop_dwell_min, min(4.0, stop_dwell_min * 0.15))) * 60.0)
 
@@ -2787,7 +2861,7 @@ def generate_road_trip(
             soak_end = cur_time + timedelta(seconds=dwell_s)
             start_en = _combined_energy_pct(vspec, cur_ev_frac, cur_fuel_frac)
             start_rng = _nominal_remaining_range_mi(vspec, cur_ev_frac, cur_fuel_frac)
-            chg_stats: dict[str, float] = {
+            chg_stats: dict[str, Any] = {
                 "charge_active_s": 0.0,
                 "energy_added_kwh": 0.0,
                 "energy_pct_start": round(start_en, 2),
@@ -2804,6 +2878,8 @@ def generate_road_trip(
                     plugged=True,
                     charger_kw=charger_kw,
                     target_soc=target_soc,
+                    pack_temp_c=pack_t_before_rt,
+                    ambient_c=amb_now_rt,
                 )
             if refueled_here and vspec.usable_fuel_gal > 0.0:
                 cur_fuel_frac = 1.0
@@ -2838,7 +2914,6 @@ def generate_road_trip(
                 temp_model, cur_time, dwell_s, last_elev_m, dest_pt.lat, dest_pt.lon, vspec.vehicle_type
             )
             stop_gt.update(amb_profile_rt)
-            pack_t_before_rt = cur_pack_temp_c_rt if cur_pack_temp_c_rt is not None else amb_s_rt
             cur_pack_temp_c_rt = soak_battery_pack_temp_c(
                 pack_t_before_rt,
                 amb_soak_rt,

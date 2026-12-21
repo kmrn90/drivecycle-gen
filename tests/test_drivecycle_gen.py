@@ -6614,6 +6614,7 @@ def test_page_looks_up_typed_places_and_shows_notices() -> None:
         "Source: US/Canada charger list", "Made up: no real station looked up here", "Place not looked up", "Source: OpenStreetMap", "",
     ]
     assert st["dated"] == "Source: US/Canada charger list, 2026-12-17"
+    assert st["power"] == [" · 350 kW charger, 132 kW on average", " · 7 kW", ""]
 
 
 def test_long_stretch_after_a_ramp_is_not_a_ramp(tmp_path: Path) -> None:
@@ -7288,6 +7289,106 @@ def test_fast_charging_is_limited_by_the_car_as_well_as_the_charger() -> None:
     assert _apply_charge_soak(charger_kw=350.0, **soak) == _apply_charge_soak(charger_kw=150.0, **soak)
     assert small.model_copy(update={"max_dc_charge_kw": 120.0}).dc_charge_limit_kw == 120.0
     assert build_vehicle_spec("light_duty_truck", "bev").dc_charge_limit_kw == 250.0
+
+
+def test_fast_charging_follows_the_battery_level_and_temperature() -> None:
+    """Power used to be flat at 78% of the car's limit from empty to 85%, in any weather."""
+    import pytest
+
+    from drivecycle_gen.charging import DC_EFFICIENCY, charge_seconds, dc_level_share, dc_session, dc_temperature_share
+    from drivecycle_gen.scheduler import _apply_charge_soak, _dc_charge_dwell_s
+    from drivecycle_gen.vehicle import build_vehicle_spec
+
+    car = build_vehicle_spec("midsize_suv", "bev", ev_range_mi=280)
+    minutes = lambda a, b, kw=1000.0, pack=None, amb=None: charge_seconds(car, a, kw, b, pack, amb) / 60.0  # noqa: E731
+
+    # The curve: full power while fairly empty, less than half at 80%, a trickle at the end
+    shares = [dc_level_share(x) for x in (0.2, 0.5, 0.8, 0.9, 1.0)]
+    assert shares == sorted(shares, reverse=True) and shares[0] > 0.95 and shares[2] < 0.5 and shares[4] < 0.05
+    # Five measured EVs took 16 to 54 minutes from 10 to 80%, three of them 33 to 36; the last 20% takes longer still
+    assert 25.0 < minutes(0.1, 0.8) < 36.0
+    assert minutes(0.8, 1.0) > minutes(0.1, 0.8)
+
+    # A cold battery is slow to begin with and warms as it charges; a hot one is no faster than a warm one
+    assert dc_temperature_share(-10.0) < 0.2 and dc_temperature_share(20.0) == dc_temperature_share(40.0) == 1.0
+    assert minutes(0.1, 0.3, pack=-7.0, amb=-7.0) > 2.0 * minutes(0.1, 0.3)
+    assert 1.15 < minutes(0.1, 0.8, pack=-7.0, amb=-7.0) / minutes(0.1, 0.8) < 1.8
+    cold = dc_session(car, 0.1, 350.0, 0.85, -7.0, -7.0)
+    assert max(cold.power_kw) > 3.0 * cold.power_kw[0]
+
+    # A 50 kW charger is the limit until the car's own curve falls below it: some 45 kW, steady
+    slow = dc_session(car, 0.1, 50.0, 0.85)
+    assert slow.power_kw[0] == slow.power_at(slow.seconds_to(0.7)) == pytest.approx(45.0)
+
+    # What a stop delivers is what its length was worked out from, and its curve adds up to that energy
+    for pack, kw in ((25.0, 150.0), (-5.0, 350.0)):
+        stay_s = _dc_charge_dwell_s(car, 0.2, kw, None, pack, 0.0)
+        left, stats = _apply_charge_soak(car, 0.2, 0.0, stay_s, True, kw, 0.85, pack, 0.0)
+        assert left == pytest.approx(0.85) and stats["charge_active_s"] == pytest.approx(stay_s - 180.0, abs=0.1)
+        curve = stats["charge_profile"]
+        assert (curve["battery_pct"][0], curve["battery_pct"][-1]) == (20.0, 85.0)
+        drawn_kwh = float(np.trapezoid(curve["power_kw"], curve["time_s"])) / 3600.0
+        assert drawn_kwh * DC_EFFICIENCY == pytest.approx(stats["energy_added_kwh"], rel=0.01)
+        assert stats["charge_avg_kw"] < stats["charge_peak_kw"] <= car.dc_charge_limit_kw
+    # An AC charge is as it was: steady, with no curve
+    _, stats = _apply_charge_soak(car, 0.2, 0.0, 3600.0, True, 7.2)
+    assert stats["energy_added_kwh"] == pytest.approx(7.2 * 0.9, abs=0.01) and "charge_profile" not in stats
+
+
+def test_charging_curve_reaches_the_plan_the_results_and_the_export(tmp_path: Path, monkeypatch) -> None:
+    """A morning charge with a frozen battery takes longer than one on the road, and every output shows the curve."""
+    import pytest
+
+    import drivecycle_gen.scheduler as scheduler_mod
+    from drivecycle_gen.charging import DC_EFFICIENCY
+    from drivecycle_gen.corridor import CorridorStations, place_on_route
+    from drivecycle_gen.export import stitch_continuous_cycle
+    from drivecycle_gen.regions import US_CROSS_COUNTRY
+    from drivecycle_gen.vehicle import build_vehicle_spec
+    from drivecycle_gen.web import serialize_schedule_for_ui
+
+    chargers = [_charger(f"C{km}", float(km)) for km in range(60, 1100, 60)]
+
+    class Known(CorridorStations):
+        def along(self, lat, lon, cum_m, kind, lo_m=0.0, hi_m=float("inf"), radius_km=None):
+            found = place_on_route(chargers if kind == "ev_dc_fast" else [], lat, lon, cum_m, radius_km or 8.0)
+            return [f for f in found if lo_m <= f.pos_m <= hi_m], True
+
+    monkeypatch.setattr(scheduler_mod, "CorridorStations", Known)
+    monkeypatch.setattr(scheduler_mod.StationFinder, "find_nearest", lambda self, *a, **k: None)
+    sched = generate_road_trip(
+        waypoints=[_corridor_pt(0, "A"), _corridor_pt(20, "B")], region=US_CROSS_COUNTRY,
+        route_provider=_straight_corridor_provider(tmp_path, 20), start_time=datetime(2026, 1, 15, 11), weather="climatology",
+        vehicle=build_vehicle_spec("midsize_suv", "bev", ev_range_mi=280), max_daily_drive_hours=5.0, hotel_charge=False,
+        dt_s=1.0, seed=0, cache_dir=str(tmp_path / "cache"),
+    )
+    assert sched.manifest.ground_truth["completed"]
+    _, soaks = _road_trip_events(sched)
+    fast = [s for s in soaks if s.plugged_in and s.charger_kw > 22.0]
+    assert len(fast) >= 3 and all(s.ground_truth["energy_pct_end"] <= 85.0 for s in fast)
+
+    # The night outdoors freezes the battery; on the road it had warmed up by the time of the stop
+    coldest = min(fast, key=lambda s: s.ground_truth["pack_temp_start_c"])
+    warm = max(fast, key=lambda s: s.ground_truth["pack_temp_start_c"])
+    assert coldest.ground_truth["pack_temp_start_c"] < 12.0 < 18.0 < warm.ground_truth["pack_temp_start_c"]
+    rate = lambda s: s.ground_truth["energy_added_kwh"] / s.ground_truth["charge_active_s"]  # noqa: E731
+    assert rate(coldest) < 0.95 * rate(warm)
+
+    # The app's stop cards have the average power, and its chart the falling power and the matching battery level
+    ui = serialize_schedule_for_ui(sched, title="Winter trip")
+    assert [st["charge_avg_kw"] for st in ui["stops"] if st["plugged_in"]] == [s.ground_truth["charge_avg_kw"] for s in fast]
+    prof = ui["prof"]
+    assert len({len(prof[k]) for k in ("time_s", "charger_kw", "energy_pct", "plugged_in", "battery_temp_c")}) == 1
+    assert np.all(np.diff(prof["time_s"]) >= 0.0)
+    kw = np.asarray(prof["charger_kw"])
+    assert np.max(kw) == pytest.approx(max(s.ground_truth["charge_peak_kw"] for s in fast), abs=0.1)
+    claimed_kwh = sum(s.ground_truth["energy_added_kwh"] for s in fast)
+    assert float(np.trapezoid(kw, prof["time_s"])) / 3600.0 * DC_EFFICIENCY == pytest.approx(claimed_kwh, rel=0.01)
+
+    # So does the exported cycle
+    stitched = stitch_continuous_cycle(sched, soak_dt_s=60.0)
+    exported_kwh = float(np.trapezoid(stitched.charger_kw, stitched.time_s)) / 3600.0 * DC_EFFICIENCY
+    assert exported_kwh == pytest.approx(claimed_kwh, rel=0.01)
 
 
 def test_a_ferry_carries_the_car_and_a_replan_uses_the_road_as_it_is(tmp_path: Path, monkeypatch) -> None:

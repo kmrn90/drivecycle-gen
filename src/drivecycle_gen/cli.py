@@ -1077,6 +1077,7 @@ def _dispatch(args: argparse.Namespace) -> int:
             print(
                 f"  stop | {s.stop_type} | {st_label} | {s.duration_s/60:.1f} min"
                 + (f" | {s.charger_kw:.0f} kW" if s.plugged_in else "")
+                + (f" charger, {sgt['charge_avg_kw']:.0f} kW average" if sgt.get("charge_avg_kw") else "")
                 + (f" | source={sgt['station_source']}" if "station_source" in sgt else "")
             )
         _warn_stopped_on_empty(generated.manifest.events)
