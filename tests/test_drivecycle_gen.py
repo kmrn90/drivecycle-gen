@@ -5940,6 +5940,9 @@ def test_regression_low_severity_web_findings(tmp_path: Path) -> None:
     assert 'requires-python = ">=3.12"' in (root / "pyproject.toml").read_text()
     assert "uses: ./.github/workflows/ci.yml" in pages and "needs: test" in pages
     assert "enablement: true\n" not in pages.replace('("enablement: true")', "")
+    # Publishing is a job of its own: repeating it must not upload the site a second time
+    publish = pages.split("\n  deploy:\n")[1]
+    assert "needs: upload" in publish and "actions/deploy-pages@" in publish and "upload-pages-artifact" not in publish
 
     # W26-W28, W31 in the page itself
     ui = (root / "docs" / "index.html").read_text()

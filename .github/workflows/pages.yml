@@ -19,14 +19,14 @@ jobs:
   test:
     uses: ./.github/workflows/ci.yml
 
-  deploy:
+  # Uploading and publishing are two jobs so that a failed publish can be repeated on its own ("Re-run failed
+  # jobs"). In one job a retry uploaded the site a second time, and publishing refuses to choose between two.
+  # The upload is kept for a day; after that, start a new run instead ("Run workflow").
+  upload:
     needs: test
     # GitHub Pages on Free plans requires a public repository; skip gracefully on private pushes
     # (or deploy when manually triggered with GitHub Pro).
     if: ${{ !github.event.repository.private || github.event_name == 'workflow_dispatch' }}
-    environment:
-      name: github-pages
-      url: ${{ steps.deployment.outputs.page_url }}
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
@@ -43,6 +43,14 @@ jobs:
         uses: actions/upload-pages-artifact@v3
         with:
           path: "docs"
+
+  deploy:
+    needs: upload
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    runs-on: ubuntu-latest
+    steps:
       - name: Deploy to GitHub Pages
         id: deployment
         uses: actions/deploy-pages@v4
