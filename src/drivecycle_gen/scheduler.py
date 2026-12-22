@@ -1381,19 +1381,24 @@ def _overnight_kw(st: StationRecord | None, vehicle: VehicleSpec) -> float:
 
 
 def _can_charge_at(vehicle: VehicleSpec, st: StationRecord) -> bool:
-    """Whether the car's plug, or an adapter it carries, fits this fast charger. Unknown plugs are taken to fit."""
-    usable = {"ccs": {"CCS1"}, "nacs": {"NACS"}}.get(vehicle.dc_plug, {"CCS1", "NACS"})
+    """Whether the car's plug, or an adapter it carries, fits this fast charger. Unknown plugs are taken to fit.
+
+    Teslas sold in Europe have a CCS2 socket, so there a Tesla can use every CCS2 charger as well as Tesla's own.
+    Another car can use a Tesla site only where it is open to all, which is when its plugs include CCS2.
+    """
+    usable = {"ccs": {"CCS1", "CCS2"}, "nacs": {"NACS", "Tesla", "CCS2"}}.get(vehicle.dc_plug, {"CCS1", "NACS", "CCS2", "Tesla"})
     return not st.plugs or bool(usable & set(st.plugs))
 
 
 def _fits_level2(vehicle: VehicleSpec, st: StationRecord) -> bool:
     """Whether the car can use this Level 2 charger. Unknown plugs are taken to fit.
 
-    Every car can use a J1772 plug: a Tesla comes with the adapter for it. Tesla's own Level 2 plug needs an
-    adapter that other cars do not come with, so a plug-in hybrid cannot use it, nor an EV said to charge on CCS.
+    Every car can use a J1772 plug: a Tesla comes with the adapter for it. In Europe every car has a Type 2 socket.
+    Tesla's own Level 2 plug needs an adapter that other cars do not come with, so a plug-in hybrid cannot use it,
+    nor an EV said to charge on CCS. A European Tesla wall connector that is not known to serve other cars counts alike.
     """
     tesla_plug = vehicle.vehicle_type == "bev" and vehicle.dc_plug != "ccs"
-    return not st.plugs or "J1772" in st.plugs or (tesla_plug and "NACS" in st.plugs)
+    return not st.plugs or bool({"J1772", "Type 2"} & set(st.plugs)) or (tesla_plug and bool({"NACS", "Tesla"} & set(st.plugs)))
 
 
 def _km_to_first_charger(
@@ -2968,6 +2973,7 @@ def generate_road_trip(
                 "list_dates": list_dates() if corridor is not None else {},
                 "complete": corridor is not None and not corridor.incomplete,
                 "no_charger_in_reach": corridor is not None and corridor.gaps > 0 and stranded is not None,
+                "partial_list": corridor is not None and corridor.partial_list,
             },
             "route_provider": route_provider.provider_name,
             "weather": temp_model.effective_source,
