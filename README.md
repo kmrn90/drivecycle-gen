@@ -101,6 +101,5 @@ To update the station lists, run `python scripts/build_station_lists.py`, then r
 The code is under the [MIT License](LICENSE). The data is not:
 
 - The bundled station lists keep the licenses of their sources: © OpenStreetMap contributors (ODbL 1.0); U.S. Department of Energy (DOE)/NLR/ALLIANCE; Bundesnetzagentur.de (CC BY 4.0); Base nationale des IRVE, transport.data.gouv.fr (Licence Ouverte 2.0); and the Swiss Federal Office of Energy. [Details](src/drivecycle_gen/data/README.md)
-- **The Swiss charger lists may not be used commercially** without permission from the Swiss Federal Office of Energy. For commercial use, delete `fast_chargers_ch.npz` and `level2_chargers_ch.npz` from `src/drivecycle_gen/data/`. Everything else works without them.
 - Maps, routes, and place search use [OpenStreetMap](https://www.openstreetmap.org/copyright) data (ODbL 1.0) through [OSRM](https://project-osrm.org/), [OpenFreeMap](https://openfreemap.org/), [Photon](https://photon.komoot.io/), and [Nominatim](https://nominatim.org/), and are shown with [MapLibre](https://maplibre.org/).
 - Elevation comes from USGS 3DEP and SRTM through OpenTopoData, and vehicle data from the U.S. EPA. Weather comes from [NASA POWER](https://power.larc.nasa.gov/) and NOAA, or optionally [Open-Meteo](https://open-meteo.com/) (CC BY 4.0).
