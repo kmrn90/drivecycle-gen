@@ -6,6 +6,8 @@ Combines:
 2. A virtual lead-vehicle traffic-stream generator producing realistic stop-and-go
    accordion waves in heavy bottlenecks, followed by the ego vehicle via the
    Intelligent Driver Model (IDM).
+
+How busy an expressway is by city and hour, and its crashes and roadworks, come from `expressways.py`.
 """
 
 from __future__ import annotations
@@ -16,6 +18,7 @@ from datetime import datetime
 
 import numpy as np
 
+from drivecycle_gen.expressways import congestion_from_delay
 from drivecycle_gen.models import BottleneckZone, DrivingStyle, TrafficProfile, WeatherCondition
 
 
@@ -216,11 +219,15 @@ def compute_route_congestion(
     eta_s_grid: np.ndarray | None = None,
     weather_boost_grid: np.ndarray | None = None,
     core_grid: np.ndarray | None = None,
+    expressway_delay_grid: np.ndarray | None = None,
 ) -> np.ndarray:
     """Compute local congestion severity c(s) in [0, 1] along the spatial grid.
 
     `core_grid` is how built-up each point is, in crossroads per km (`RouteSegment.crossroads_per_km`). In a
     city-centre grid the streets fill up between the lights at busy hours, whatever class of road they are.
+
+    `expressway_delay_grid` is the regular delay on expressways by place and hour (`expressways.py`). With it, and
+    no forced `traffic`, expressways get neither the same rush-hour level everywhere nor the stray slowdowns below.
 
     `weather` is the road surface for the whole route. When the surface changes along the way, pass
     `weather_boost_grid` instead: each grid point's `WeatherCondition.congestion_boost`.
@@ -309,6 +316,18 @@ def compute_route_congestion(
             cong[k] = b * day_factor
         peak_intensity = max(am_w, pm_w, 0.45 * mid_w, surge_w, 0.75 * weather_boost)
 
+    on_expressway = None
+    if expressway_delay_grid is not None and len(expressway_delay_grid) == n:
+        on_expressway = np.array([h in _MOTORWAY_CONG_CLASSES for h in hw_grid])
+        if traffic is None:
+            # Only the seasonal and weather parts of the road's own level stay; place and hour come from the delay
+            if use_dynamic_eta:
+                hourly = np.interp(np.arange(n), sample_idx, 0.03 * mid_s + 0.09 * np.maximum(am_s, pm_s))
+            else:
+                hourly = np.full(n, 0.03 * mid_w + 0.09 * max(am_w, pm_w))
+            cong = np.where(on_expressway, np.maximum(0.0, cong - hourly * day_factor), cong)
+        cong = cong + np.where(on_expressway, congestion_from_delay(np.asarray(expressway_delay_grid) * day_factor), 0.0)
+
     if core_grid is not None and len(core_grid) == n:
         core = np.clip((np.asarray(core_grid, dtype=float) - CORE_FROM_CROSSROADS_PER_KM) / 4.0, 0.0, 1.0)
         if bool(np.any(core > 0.0)):
@@ -365,6 +384,8 @@ def compute_route_congestion(
             ev_rad = float(rng.uniform(300.0, 900.0))
             ev_sev = float(rng.uniform(0.35, 0.80)) * peak_intensity
             bump = ev_sev * np.exp(-0.5 * ((s_grid - ev_center) / ev_rad) ** 2)
+            if on_expressway is not None and traffic is None:
+                bump = np.where(on_expressway, 0.0, bump)  # there, crashes and roadworks slow traffic instead
             cong = np.maximum(cong, bump)
 
     return np.clip(cong, 0.0, 1.0)

@@ -966,12 +966,47 @@ class OSMnxRouteProvider(RouteProvider):
         return route
 
 
+def _is_expressway_step(step: dict[str, Any], avg_speed_mps: float) -> bool:
+    """Whether nothing but ramps meets the road of an OSRM step: an expressway, whatever its number.
+
+    The public routing service gives no road classes, so only an "I-nn" was known for an expressway, and US 101 in
+    Los Angeles, Toronto's 401 and every motorway in Europe passed for ordinary roads. But it lists each junction
+    with the bearings of its roads, and ramps leave and join at a shallow angle. On 80 fast roads looked at, the
+    expressways had nearly nothing but ramps, and the ordinary highways mostly side roads at a right angle.
+
+    Service and emergency accesses meet a motorway at a right angle too: up to a third of the junctions on stretches of
+    the M25, against 0.8 and more on ordinary highways. City rings (Paris A 86, Madrid M-30) are driven at 15 to 20 m/s,
+    where the rule is stricter, as many streets are as fast. A stretch between two interchanges may have no ramp at all:
+    it counts when it was reached by merging or at a fork.
+    """
+    ramps = crossings = 0
+    for inter in (step.get("intersections") or [])[1:]:
+        bearings, way_in, way_out = inter.get("bearings") or [], inter.get("in"), inter.get("out")
+        if way_in is None or way_out is None or len(bearings) < 3:
+            continue
+        for k, b in enumerate(bearings):
+            if k not in (way_in, way_out):
+                angle = abs((float(b) - float(bearings[way_out]) + 180.0) % 360.0 - 180.0)
+                if 50.0 < angle < 130.0:
+                    crossings += 1
+                else:
+                    ramps += 1
+    km = float(step.get("distance") or 0.0) / 1000.0
+    if avg_speed_mps < 19.5:
+        return avg_speed_mps >= 15.0 and ramps >= 3 and crossings <= min(0.1 * ramps, 0.1 * km)
+    if crossings > min(0.5 * ramps, 0.2 * km):
+        return False
+    by_ramp = str((step.get("maneuver") or {}).get("type", "")) in ("merge", "fork") and bool(step.get("ref"))
+    return ramps >= 2 or (by_ramp and km >= 1.0)
+
+
 def _infer_osrm_highway_type(
     classes: set[str],
     ref: str,
     maneuver_type: str,
     avg_speed_mps: float,
     distance_m: float | None = None,
+    expressway: bool = False,
 ) -> str:
     """Infer OSM-equivalent road class from OSRM step classes, route ref, and free-flow speed.
 
@@ -986,7 +1021,7 @@ def _infer_osrm_highway_type(
     )
     if maneuver_type == "fork" and not ref_u.strip():
         is_ramp = avg_speed_mps < 24.6 and (distance_m is None or distance_m < 5000.0)
-    if "motorway" in classes or re.search(r"\bI[-\s]?\d+", ref_u):
+    if "motorway" in classes or re.search(r"\bI[-\s]?\d+", ref_u) or expressway:
         return "motorway_link" if is_ramp else "motorway"
     # A US route is a trunk road where it is driven like one. Through a town centre at 25-40 mph it is a
     # primary street: classing every "US nn" as trunk gave Main Street a 50 mph limit.
@@ -1002,8 +1037,12 @@ def _infer_osrm_highway_type(
     return "residential"
 
 
-def _infer_osrm_speed_limit_mps(hw: str, avg_speed_mps: float) -> float:
-    """Map OSRM observed free-flow step speed into a realistic posted speed limit (m/s)."""
+def _infer_osrm_speed_limit_mps(hw: str, avg_speed_mps: float, expressway: bool = False) -> float:
+    """Map OSRM observed free-flow step speed into a realistic posted speed limit (m/s).
+
+    `expressway` marks one recognised by its ramps. OSRM drives at 80% of the posted limit: 84 km/h on the 65 mph of
+    US 101, 80 on the 100 km/h of the Dutch A1, 72 on the 90 of the Milan ring.
+    """
     bounds: dict[str, tuple[float, float]] = {
         "motorway": (29.058, 35.763),       # 65 - 80 mph (OSRM durations run ~5-10% below posted limits)
         "motorway_link": (17.882, 24.587),  # 40 - 55 mph
@@ -1020,6 +1059,8 @@ def _infer_osrm_speed_limit_mps(hw: str, avg_speed_mps: float) -> float:
     lo, hi = bounds.get(hw, (11.176, 24.587))
     if avg_speed_mps <= 1.0:
         return DEFAULT_SPEED_MPH.get(hw, 35.0) * MPH_TO_MPS
+    if expressway and hw == "motorway":
+        return round(float(np.clip(avg_speed_mps / 0.8 / MPH_TO_MPS, 45.0, 80.0)) / 5.0) * 5.0 * MPH_TO_MPS
     # Account for OSRM's slightly conservative link speeds on interstates and round to nearest 5 mph
     adj_mps = avg_speed_mps * (1.12 if hw == "motorway" else 1.05)
     mph = float(np.clip(adj_mps, lo, hi)) / MPH_TO_MPS
@@ -1269,11 +1310,14 @@ class OSRMRouteProvider(RouteProvider):
             ref = str(step.get("ref") or "")
             name = str(step.get("name") or ref or "")
             avg_spd = step_speeds[s_idx]
+            expressway = False
             if str(step.get("mode") or "") == "ferry" or "ferry" in classes:
                 hw = "ferry"
             else:
-                hw = _infer_osrm_highway_type(classes, ref, man_type, avg_spd, distance_m=step_dist)
-            spd_limit = _infer_osrm_speed_limit_mps(hw, avg_spd)
+                # An Interstate is known by its number and keeps its own rule for the limit
+                expressway = not re.search(r"\bI[-\s]?\d+", ref.upper()) and _is_expressway_step(step, avg_spd)
+                hw = _infer_osrm_highway_type(classes, ref, man_type, avg_spd, distance_m=step_dist, expressway=expressway)
+            spd_limit = _infer_osrm_speed_limit_mps(hw, avg_spd, expressway)
             name_tunnel, name_bridge = _structure_from_road_name(name)
             is_tunnel = ("tunnel" in classes) or name_tunnel
             is_bridge = ("bridge" in classes) or name_bridge

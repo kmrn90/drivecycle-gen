@@ -18,6 +18,16 @@ from typing import Literal
 
 import numpy as np
 
+from drivecycle_gen.expressways import (
+    DISRUPTION_LEVELS,
+    EXPRESSWAY_CLASSES,
+    LIGHT_DELAY,
+    Disruptions,
+    expressway_traffic,
+    nearest_city,
+    plan_disruptions,
+    side_rng,
+)
 from drivecycle_gen.models import (
     BottleneckZone,
     DriveCycle,
@@ -440,12 +450,17 @@ def synthesize_drive_cycle(
     init_pack_temp_c: float | None = None,
     prior_plugged_in: bool = False,
     stop_on_empty: bool = True,
+    disruptions: str = "typical",
 ) -> DriveCycle:
     """Convert a spatial map Route into a physically consistent time-series DriveCycle.
 
     Uses directional spatial bottlenecks (`traffic.py`), tire-road weather friction and
     visibility moderation (`weather.py`), and virtual lead-vehicle IDM car-following.
+
+    `disruptions` is "typical" for crashes, breakdowns and roadworks on expressways at typical rates, or "none".
     """
+    if disruptions not in DISRUPTION_LEVELS:
+        raise ValueError(f"disruptions must be one of {', '.join(DISRUPTION_LEVELS)}, got {disruptions!r}")
     if not math.isfinite(dt_out_s) or dt_out_s <= 0.0:
         raise ValueError(f"dt_out_s must be finite and > 0, got {dt_out_s!r}")
     if rng is None:
@@ -627,6 +642,8 @@ def synthesize_drive_cycle(
         seg_dt = start_time + timedelta(seconds=eta_cursor_s + 0.5 * seg.length_m / max(v_ff, 2.0))
         seg_traffic_obj = forced_traffic if forced_traffic is not None else traffic_for_time_of_day(seg_dt)
         tfac = seg_traffic_obj.highway_speed_factor if is_hwy else seg_traffic_obj.arterial_speed_factor
+        if forced_traffic is None and seg.highway_type in EXPRESSWAY_CLASSES:
+            tfac = 1.0  # expressways slow down by place and hour, see `expressway_traffic` below
 
         # Local ambient temperature at estimated segment arrival time + altitude air-density loss
         seg_elev_m = 0.5 * (seg.start_elevation_m + seg.end_elevation_m)
@@ -724,6 +741,18 @@ def synthesize_drive_cycle(
         # Label the trip by the traffic regime it spent the most time in, not the one at departure
         traffic_obj = TRAFFIC_PROFILES[max(regime_time_s, key=lambda name: regime_time_s[name])]
 
+    # Expressways: regular congestion by place and hour. A light one is a slower flow everyone goes along with;
+    # a heavier one works through the car in front (`cong_grid`)
+    road = expressway_traffic(
+        s_grid, lat_grid, lon_grid, hw_grid, start_time, eta_s_grid,
+        traffic=forced_traffic,
+        traffic_weights=time_of_day_weights(start_time, traffic=forced_traffic) if forced_traffic is not None else None,
+    )
+    expressway_delay_grid = None
+    if road is not None:
+        expressway_delay_grid = np.interp(s_grid, road.at, road.delay) * np.array([h in EXPRESSWAY_CLASSES for h in hw_grid])
+        v_cap /= 1.0 + np.minimum(expressway_delay_grid, LIGHT_DELAY)
+
     # 2. Compute ETA-aware directional bottleneck congestion field c(s) in [0, 1] along the route
     cong_grid = compute_route_congestion(
         s_grid=s_grid,
@@ -739,7 +768,18 @@ def synthesize_drive_cycle(
         eta_s_grid=eta_s_grid,
         weather_boost_grid=np.array([c.congestion_boost for c in conds], dtype=float)[cond_idx_grid] if weather_varies else None,
         core_grid=core_grid if bool(np.any(core_grid > 0.0)) else None,
+        expressway_delay_grid=expressway_delay_grid,
     )
+
+    # Crashes, breakdowns and roadworks
+    met = Disruptions()
+    if road is not None and disruptions != "none" and (forced_traffic is None or forced_traffic.name != "free_flow"):
+        met = plan_disruptions(road, s_grid, lat_grid, lon_grid, v_limit_grid, start_time, eta_s_grid, side_rng(rng))
+    if met.items:
+        regular_v = np.minimum(v_cap, np.where(cong_grid >= 0.24, v_limit_grid * np.maximum(0.08, 1.0 - 1.08 * cong_grid**1.45), np.inf))
+        cong_grid = np.maximum(cong_grid, met.congestion)
+        v_cap = v_cap * met.limit / np.maximum(v_limit_grid, 0.1)
+        v_limit_grid = met.limit
 
     # 3. Apply freeway passing bursts (where traffic is open) and junction corners/stops
     stops: list[tuple[float, float]] = []
@@ -1207,6 +1247,32 @@ def synthesize_drive_cycle(
     v_arr = np.asarray(v_list, dtype=float)
     s_arr = np.asarray(s_list, dtype=float)
 
+    disruptions_met = []
+    if met.items:
+        # Time lost on each 5 m against regular traffic there. The longest queue has first claim on a stretch, and
+        # keeps 400 m more in which to get back up to speed.
+        lost_s = np.diff(np.searchsorted(s_arr, s_grid) * dt_sim) - ds / np.maximum(regular_v[:-1], 1.0)
+        lost_s[s_grid[1:] > s_arr[-1]] = 0.0  # not driven
+        free = np.ones(len(lost_s), dtype=bool)
+        for d in sorted(met.items, key=lambda d: -d.wait_s):
+            g0, g1 = np.searchsorted(s_grid, (d.from_m, d.to_m + 400.0))
+            if d.from_m >= s_arr[-1]:
+                continue
+            mine = free[g0:g1].copy()
+            free[g0:g1] = False
+            disruptions_met.append(
+                {
+                    "kind": d.kind,
+                    "at_km": round(d.from_m / 1000.0, 1),
+                    "length_km": round((d.to_m - d.from_m) / 1000.0, 1),
+                    "lat": round(d.lat, 4),
+                    "lon": round(d.lon, 4),
+                    "near": nearest_city(d.lat, d.lon),
+                    "delay_min": round(max(0.0, float(lost_s[g0:g1][mine[: len(lost_s[g0:g1])]].sum())) / 60.0, 1),
+                }
+            )
+        disruptions_met.sort(key=lambda d: d["at_km"])
+
     grade_arr = np.interp(s_arr, s_grid, grade_grid)
     elev_arr = np.interp(s_arr, s_grid, elev_grid)
     lat_arr = np.interp(s_arr, s_grid, lat_grid)
@@ -1333,6 +1399,7 @@ def synthesize_drive_cycle(
             "traffic_profiles_en_route": list(regime_time_s) if forced_traffic is None else [traffic_obj.name],
             "congestion_mean": round(float(np.mean(cong_grid)), 3),
             "congestion_max": round(float(np.max(cong_grid)), 3),
+            "disruptions": disruptions_met,
             "idm_active_share": round(idm_steps / max(len(t_arr), 1), 3),
             "signal_stops": signal_stops,
             "signal_delay_s": round(signal_delay_s, 1),
