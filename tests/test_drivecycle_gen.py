@@ -6646,8 +6646,138 @@ def test_long_stretch_after_a_ramp_is_not_a_ramp(tmp_path: Path) -> None:
         route = prov._build_route_from_osrm(pts, US_CROSS_COUNTRY, {"routes": [{"legs": [{"steps": steps}]}]})
         return {(sg.highway_type, round(sg.speed_limit_mps * 2.23694)) for sg in route.segments}
 
-    assert limits(z, 250_000, 9_150) == {("motorway", 70)}
+    assert limits(z, 250_000, 9_150) == {("motorway", 75)}
     assert {hw for hw, _ in limits(b, 840, 45)} == {"motorway_link"}
+
+
+def _leg_with_speeds(steps: list[dict], speeds_mps: list[float]) -> dict:
+    """A route leg the way OSRM gives it with `annotations=speed`: lengths over times that are rounded to 0.1 s."""
+    given = []
+    for (a, b), v in zip([p for s in steps for p in zip(s["geometry"]["coordinates"], s["geometry"]["coordinates"][1:]) if s["distance"]], speeds_mps):
+        d = 111_195.0 * float(np.hypot((b[0] - a[0]) * np.cos(np.radians(a[1])), b[1] - a[1]))
+        given.append(round(d / max(round(d / v, 1), 0.1), 1))
+    return {"steps": steps, "annotation": {"speed": given}}
+
+
+def test_speed_limits_of_an_online_route_are_the_posted_ones(tmp_path: Path) -> None:
+    """Interstates never got less than 65 mph, even where 45 is posted (I-278), and streets got 5 to 10 mph too little."""
+    import pytest
+
+    from drivecycle_gen import OSRMRouteProvider, US_CROSS_COUNTRY
+
+    prov = OSRMRouteProvider(cache_dir=tmp_path / "cache")
+
+    def limits(lat, lon, zones, unit, ref="I 80", typ="depart", classes=(), with_speeds=True):
+        """Drive east through zones of (km, posted limit), in points 25 to 55 m apart; returns [(class, limit, km)]."""
+        posted = [v * unit for km, v in zones for _ in range(int(km * 25))]
+        apart = np.concatenate([np.random.default_rng(3).permutation(np.linspace(25.0, 55.0, int(km * 25))) for km, _ in zones])
+        lons = lon + np.concatenate(([0.0], np.cumsum(apart))) / (111_195.0 * np.cos(np.radians(lat)))
+        end = float(lons[-1])
+        line = [[float(x), lat] for x in lons]
+        step = _osrm_step(typ, line, float(apart.sum()), float(sum(apart / (0.8 * np.array(posted)))), 90, 90, classes=classes, ref=ref, name=ref)
+        leg = _leg_with_speeds([step, _osrm_arrive(lat, end, 90)], [0.8 * v for v in posted])
+        if not with_speeds:
+            leg["annotation"]["speed"].pop()  # does not fit the points of the route
+        pts = [GeoPoint(id="a", name="a", lat=lat, lon=lon), GeoPoint(id="z", name="z", lat=lat, lon=end)]
+        out: list[tuple[str, float, float]] = []
+        for sg in prov._build_route_from_osrm(pts, US_CROSS_COUNTRY, {"routes": [{"legs": [leg]}]}).segments:
+            v = round(sg.speed_limit_mps / unit, 1)
+            if out and out[-1][:2] == (sg.highway_type, v):
+                out[-1] = (sg.highway_type, v, out[-1][2] + sg.length_m / 1000.0)
+            else:
+                out.append((sg.highway_type, v, sg.length_m / 1000.0))
+        return [(hw, v, round(km, 1)) for hw, v, km in out]
+
+    mph, kph = 0.44704, 1 / 3.6
+    # Each zone gets its own limit, where it is posted
+    assert limits(41.0, -100.0, [(20, 75), (6, 45), (3, 60), (10, 80)], mph) == [
+        ("motorway", 75, 20), ("motorway", 45, 6), ("motorway", 60, 3), ("motorway", 80, 10)]
+    # One odd piece of 80 m is no zone of its own
+    assert limits(41.0, -100.0, [(5, 55), (0.08, 70), (5, 55)], mph) == [("motorway", 55, 10.1)]
+    # A street, and a business loop: it has an Interstate's number and was given a freeway's 65 mph
+    assert limits(42.5, -83.0, [(3, 45)], mph, ref="") == [("secondary", 45, 3)]
+    assert limits(39.6, -106.0, [(3, 35), (2, 45)], mph, ref="I 70 BUS; US 40") == [("primary", 35, 3), ("primary", 45, 2)]
+    # Back roads without a limit on the map are driven at 40 km/h, which reads as 50 km/h: not in Texas
+    assert limits(30.5, -99.8, [(6, 50)], kph, ref="") == [("tertiary", pytest.approx(48.3), 6)]
+    # Signs in km/h, on both sides of a border and wherever they are
+    motorway = {"ref": "A 6", "classes": ("motorway",)}
+    assert limits(43.7, -79.4, [(5, 110), (5, 100)], kph, ref="ON 401", classes=("motorway",)) == [("motorway", 110, 5), ("motorway", 100, 5)]
+    assert limits(47.5, 3.5, [(5, 130), (5, 110)], kph, **motorway) == [("motorway", 130, 5), ("motorway", 110, 5)]
+    assert limits(51.7, -1.0, [(8, 70)], mph, ref="M40", classes=("motorway",)) == [("motorway", 70, 8)]
+    # 140 km/h is the limit in Poland, but stands for "no limit" in Germany, where 130 is advised
+    assert limits(52.3, 17.0, [(8, 140)], kph, **motorway) == [("motorway", 140, 8)]
+    assert limits(52.3, 11.0, [(8, 140)], kph, **motorway) == [("motorway", 130, 8)]
+    # Without a speed for each piece, one limit for the whole road comes from its average speed
+    assert limits(41.0, -100.0, [(20, 55)], mph, with_speeds=False) == [("motorway", 55, 20)]
+    # A ramp's signs only advise a speed, so it keeps the usual limit; one that is mostly the freeway is no ramp
+    assert limits(52.35, 5.1, [(1, 50), (7, 100)], kph, ref="A 1", typ="on ramp", classes=("motorway",)) == [("motorway", 50, 1), ("motorway", 100, 7)]
+    assert limits(41.0, -100.0, [(0.6, 35)], mph, typ="off ramp") == [("motorway_link", 40, 0.6)]
+
+
+def test_routes_kept_without_speeds_are_asked_for_again_once(tmp_path: Path, monkeypatch) -> None:
+    """The limits need the service's speed on each piece of road, which routes kept by earlier versions lack."""
+    import json
+
+    import requests
+
+    import drivecycle_gen.routing as routing_mod
+    from drivecycle_gen import OSRMRouteProvider
+
+    a, b = GeoPoint(id="a", name="Start", lat=42.0, lon=-83.0), GeoPoint(id="b", name="End", lat=42.1, lon=-83.1)
+    answers: list = []
+    asked: list[dict] = []
+
+    def fake_get(url, params=None, timeout=None, **_):
+        asked.append(params)
+        if isinstance(answers[0], Exception):
+            raise answers.pop(0)
+        return answers.pop(0)
+
+    monkeypatch.setattr(routing_mod.requests, "get", fake_get)
+    monkeypatch.setattr(routing_mod, "sleep_or_cancel", lambda s: None)
+    osrm = OSRMRouteProvider(cache_dir=tmp_path / "cache")
+    old = {"code": "Ok", "routes": [{"legs": [{"steps": []}]}]}
+    answers[:] = [_FakeHttp(200, dict(old))]
+    osrm._fetch_osrm_json([a, b])
+    (cache_file,) = osrm.cache_dir.glob("osrm_*.json")
+    cache_file.write_text(json.dumps(old))  # as an earlier version kept it
+
+    # Offline, or with the service in trouble, the kept route still serves
+    for trouble in (requests.ConnectionError("offline"), _FakeHttp(400, {"code": "NoRoute"})):
+        answers[:] = [trouble]
+        assert osrm._fetch_osrm_json([a, b]) == old and json_loads_file(cache_file) == old
+    asked.clear()
+    new = {"code": "Ok", "routes": [{"legs": [{"steps": [], "annotation": {"speed": [20.0]}}]}]}
+    answers[:] = [_FakeHttp(200, new)]
+    assert osrm._fetch_osrm_json([a, b])["routes"] == new["routes"] and asked[0]["annotations"] == "speed"
+    assert osrm._fetch_osrm_json([a, b])["routes"] == new["routes"] and len(asked) == 1
+    # A server that never gives them is not asked every time
+    cache_file.write_text(json.dumps(old))
+    answers[:] = [_FakeHttp(200, dict(old))]
+    assert osrm._fetch_osrm_json([a, b])["routes"] == osrm._fetch_osrm_json([a, b])["routes"] == old["routes"] and len(asked) == 2
+
+
+def test_drivers_exceed_a_high_limit_by_less(tmp_path: Path) -> None:
+    """On US freeways cars average 73.4 mph where 70 is posted and 78 where 80 is, not 7.5 over at any limit."""
+    import pytest
+
+    from drivecycle_gen.kinematics import _segment_freeflow_speed_mps, get_driving_style, with_speed_settings
+
+    mph = 0.44704
+    mix = {"calm": 0.25, "moderate": 0.55, "aggressive": 0.20}
+
+    def average(limit, hw="motorway"):
+        return sum(share * _segment_freeflow_speed_mps(hw, limit * mph, get_driving_style(n)) / mph for n, share in mix.items())
+
+    for limit, measured in ((70, 73.4), (80, 78.0)):
+        assert average(limit) == pytest.approx(measured, abs=2.0), limit
+    assert average(55) == pytest.approx(55 + average(65) - 65)  # below 65 mph the margin stays the same
+    assert average(65, "trunk") - average(55, "trunk") == pytest.approx(5.0)
+    # A speed the user sets holds at any limit
+    own = with_speed_settings(get_driving_style("aggressive"), 5.0)
+    assert [round(_segment_freeflow_speed_mps("motorway", v * mph, own) / mph, 1) for v in (55, 80)] == [60.0, 85.0]
+    capped = with_speed_settings(get_driving_style("aggressive"), 5.0, as_cap=True)
+    assert _segment_freeflow_speed_mps("motorway", 80 * mph, capped) / mph == pytest.approx(77.5, abs=0.01)
 
 
 def test_driver_stops_sooner_when_the_next_stop_is_out_of_reach(tmp_path: Path, monkeypatch) -> None:
@@ -7457,7 +7587,7 @@ def test_driver_drives_on_to_the_hotel_they_planned(tmp_path: Path, monkeypatch)
             waypoints=[_corridor_pt(0, "A", 5.0), motel, _corridor_pt(260, "B", 5.0)], region=US_CROSS_COUNTRY,
             route_provider=_straight_corridor_provider(tmp_path / mode, 260, 5.0), start_time=datetime(2026, 7, 11, 8), weather="climatology",
             vehicle=build_vehicle_spec("midsize_suv", "bev", ev_range_mi=180.0), use_overpass=True, dt_s=1.0, seed=0,
-            cache_dir=str(tmp_path / "cache"), max_daily_drive_hours=5.6,
+            cache_dir=str(tmp_path / "cache"), max_daily_drive_hours=5.45,
         )
         _, soaks = _road_trip_events(sched)
         assert sched.manifest.ground_truth["completed"]
@@ -8044,14 +8174,15 @@ def test_the_user_can_set_how_fast_the_driver_cruises_and_passes(tmp_path: Path,
         with pytest.raises(ValueError, match="_mph must be between"):
             with_speed_settings(moderate, **bad)
 
-    # On the road: 100 km of open freeway at night
+    # On the road: 100 km of open freeway at night, with a limit of 65 mph
     a, z = (42.60, -83.20), (41.70, -83.20)
-    payload = {"routes": [{"legs": [{"steps": [_osrm_step("depart", _osrm_line(*a, *z, n=400), 100_000, 3195, 0, 180), _osrm_arrive(*z, 180)]}]}]}
+    payload = {"routes": [{"legs": [{"steps": [_osrm_step("depart", _osrm_line(*a, *z, n=400), 100_000, 4302, 0, 180), _osrm_arrive(*z, 180)]}]}]}
     route = OSRMRouteProvider(cache_dir=tmp_path / "osrm")._build_route_from_osrm(
         [GeoPoint(id="a", name="a", lat=a[0], lon=a[1]), GeoPoint(id="z", name="z", lat=z[0], lon=z[1])],
         US_CROSS_COUNTRY, payload, rng=np.random.default_rng(1),
     )
     limit_mph = mph(route.segments[0].speed_limit_mps)
+    assert round(limit_mph) == 65
 
     def drive(style) -> tuple[float, float]:
         cyc = synthesize_drive_cycle(

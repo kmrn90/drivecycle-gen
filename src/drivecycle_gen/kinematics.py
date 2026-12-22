@@ -14,7 +14,7 @@ from __future__ import annotations
 
 import math
 from datetime import datetime, timedelta
-from typing import Literal
+from typing import Any, Literal
 
 import numpy as np
 
@@ -184,7 +184,7 @@ def with_speed_settings(
 ) -> DrivingStyle:
     """`style` with the user's own speeds in place of the ones that come with it.
 
-    `cruise_over_mph` is the cruising speed over the posted limit on a freeway (below it, when negative).
+    `cruise_over_mph` is the cruising speed over the posted limit on a freeway (below it, when negative), whatever the limit.
     The margins on arterials and on local streets keep their proportion to it: a moderate driver set to 5
     over on the freeway instead of 7.5 drives 4.3 over on an arterial instead of 6.5. `passing_boost_mph`
     is the extra speed of a brief freeway pass; 0 means the driver never speeds up to pass.
@@ -192,12 +192,14 @@ def with_speed_settings(
     With `as_cap` the values are upper limits: a driver who is slower than them anyway is left alone. This
     is how a fleet, whose drivers each have their own style, uses them.
     """
-    update: dict[str, float] = {}
+    update: dict[str, Any] = {}
     if cruise_over_mph is not None:
         lo, hi = CRUISE_OVER_MPH_RANGE
         if not math.isfinite(cruise_over_mph) or not lo <= cruise_over_mph <= hi:
             raise ValueError(f"cruise_over_mph must be between {lo:g} and {hi:g}, got {cruise_over_mph!r}")
         want = float(cruise_over_mph) * MPH_TO_MPS
+        if not as_cap:
+            update["same_offset_at_any_limit"] = True
         if not as_cap or style.freeway_offset_mps > want:
             base = style if style.freeway_offset_mps > 0.05 else DRIVING_STYLES["moderate"]
             scale = want / base.freeway_offset_mps
@@ -405,13 +407,21 @@ def _sample_dwell_lognormal(
     return float(np.clip(rng.lognormal(mu, sigma), lo_s, hi_s))
 
 
+# Above these limits drivers go only half as much faster as the limit rises. Cars were measured at 73.4 mph on average on
+# 82 Midwestern freeway sites where 70 is posted (Michigan DOT, OR 13-009, tables 37-39) and at 78 mph where 80 is (Utah, IIHS
+# 2016). On Michigan's ordinary roads raised from 55 to 65 mph, the share of cars over the limit fell from 91% to 41%.
+_FULL_OFFSET_FREEWAY_MPS = 65.0 * MPH_TO_MPS
+_FULL_OFFSET_ARTERIAL_MPS = 55.0 * MPH_TO_MPS
+
+
 def _segment_freeflow_speed_mps(highway_type: str, speed_limit_mps: float, style: DrivingStyle) -> float:
-    """Compute free-flow target speed using road-class additive speed offsets (tapered on very low speed limits)."""
+    """Free-flow target speed: the limit plus the style's offset for the road class, less of it at very low and high limits."""
     low_scale = min(1.0, max(0.0, speed_limit_mps / 8.0))
+    held_back = 0.0 if style.same_offset_at_any_limit else 0.5
     if highway_type in FREEWAY_CLASSES:
-        return speed_limit_mps + style.freeway_offset_mps * low_scale
+        return speed_limit_mps + style.freeway_offset_mps * low_scale - held_back * max(0.0, speed_limit_mps - _FULL_OFFSET_FREEWAY_MPS)
     if highway_type in ARTERIAL_CLASSES:
-        return speed_limit_mps + style.arterial_offset_mps * low_scale
+        return speed_limit_mps + style.arterial_offset_mps * low_scale - held_back * max(0.0, speed_limit_mps - _FULL_OFFSET_ARTERIAL_MPS)
     return speed_limit_mps + style.local_offset_mps * low_scale
 
 

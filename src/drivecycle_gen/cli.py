@@ -67,7 +67,7 @@ def _add_speed_args(sp: argparse.ArgumentParser, fleet: bool = False) -> None:
         cruise = f"No driver cruises more than this many mph over the limit on a freeway ({lo_c:g} to {hi_c:g}; default: each driver's own style)."
         boost = f"No driver speeds up by more than this many mph to pass ({lo_p:g} to {hi_p:g}; 0 = no passing speed-ups)."
     else:
-        cruise = f"Cruising speed over the posted limit on a freeway, in mph ({lo_c:g} to {hi_c:g}; default: from --style: calm 2.5, moderate 7.5, aggressive 13)."
+        cruise = f"Cruising speed over the posted limit on a freeway, in mph ({lo_c:g} to {hi_c:g}; default: from --style: calm 2.5, moderate 7.5, aggressive 13, and less where the limit is above 65)."
         boost = f"Extra speed of a brief freeway pass, in mph ({lo_p:g} to {hi_p:g}; 0 = none; default: from --style: 5, 8, 12.5)."
     sp.add_argument("--cruise-over-mph", type=float, default=None, help=cruise)
     sp.add_argument("--passing-boost-mph", type=float, default=None, help=boost)

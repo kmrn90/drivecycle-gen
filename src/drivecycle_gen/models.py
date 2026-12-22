@@ -152,6 +152,8 @@ class DrivingStyle(BaseModel):
     freeway_offset_mps: float = 3.2   # ~+7 mph over 70 mph limit
     arterial_offset_mps: float = 2.7  # ~+6 mph over 45 mph limit
     local_offset_mps: float = 1.6     # ~+3.5 mph over 25-30 mph limit
+    # The user's own cruising speed over the limit holds at any limit; a style's shrinks where the limit is high
+    same_offset_at_any_limit: bool = False
     max_accel_mps2: float = 3.2
     nominal_accel_mps2: float = 2.2
     max_decel_mps2: float = 3.6

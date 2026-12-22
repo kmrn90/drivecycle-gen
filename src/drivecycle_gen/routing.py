@@ -13,6 +13,7 @@ import time
 import warnings
 import zlib
 from abc import ABC, abstractmethod
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -31,6 +32,7 @@ from drivecycle_gen.elevation import (
 from drivecycle_gen.cachefile import read_json_cache, write_json_cache
 from drivecycle_gen.models import GeoPoint, RegionSpec, Route, RouteSegment, RoutingCostConfig
 from drivecycle_gen.progress import check_active_cancelled, sleep_or_cancel
+from drivecycle_gen.station_lists import covers, in_countries, in_europe
 from drivecycle_gen.weather import climate_reference_elevation_m
 
 _OSMNX_LOCK = threading.Lock()
@@ -1021,7 +1023,7 @@ def _infer_osrm_highway_type(
     )
     if maneuver_type == "fork" and not ref_u.strip():
         is_ramp = avg_speed_mps < 24.6 and (distance_m is None or distance_m < 5000.0)
-    if "motorway" in classes or re.search(r"\bI[-\s]?\d+", ref_u) or expressway:
+    if "motorway" in classes or _is_interstate(ref_u) or expressway:
         return "motorway_link" if is_ramp else "motorway"
     # A US route is a trunk road where it is driven like one. Through a town centre at 25-40 mph it is a
     # primary street: classing every "US nn" as trunk gave Main Street a 50 mph limit.
@@ -1037,35 +1039,125 @@ def _infer_osrm_highway_type(
     return "residential"
 
 
-def _infer_osrm_speed_limit_mps(hw: str, avg_speed_mps: float, expressway: bool = False) -> float:
-    """Map OSRM observed free-flow step speed into a realistic posted speed limit (m/s).
+_INTERSTATE_RE = re.compile(r"I[-\s]?H?[-\s]?\d")
+_BUSINESS_RE = re.compile(r"\b(?:BUS|BUSINESS|BL|BS|BR|LOOP|SPUR)\b")
 
-    `expressway` marks one recognised by its ramps. OSRM drives at 80% of the posted limit: 84 km/h on the 65 mph of
-    US 101, 80 on the 100 km/h of the Dutch A1, 72 on the 90 of the Milan ring.
+
+def _is_interstate(ref: str) -> bool:
+    """Whether a road number is an Interstate's. A business loop ("I 70 BUS") carries one too, but is a city street."""
+    return any(_INTERSTATE_RE.match(r.strip()) and not _BUSINESS_RE.search(r) for r in (ref or "").upper().split(";"))
+
+
+# The routing service drives each road at 80% of its posted limit, or of a usual speed for its class where the map has
+# no limit. So its speed on each short piece of road gives the limit: on 30 test routes around the Great Lakes and in
+# Colorado it matched the street map's limit on 99% of 1,470 freeway miles, and on 80 to 100% of the other roads.
+_OSRM_SPEED_SHARE = 0.8
+# Changing the limit costs as much as being 5 mph off for 100 m: rounding noise on pieces a few metres long is ignored
+_LIMIT_CHANGE_COST = 5.0 * MPH_TO_MPS * 100.0
+_LIMIT_MIN_RUN_M = 150.0
+
+
+def _limit_choices(in_mph: bool, freeway: bool, lat: float, lon: float) -> np.ndarray:
+    """The limits (m/s) a sign can show here."""
+    if in_mph:
+        # An unmarked residential street is driven at 25 km/h by the service: that is a 25 mph street in the US
+        lowest = 40 if freeway else 20 if bool(in_europe(np.asarray([lat]), np.asarray([lon]))[0]) else 25
+        return np.arange(lowest, 86, 5) * MPH_TO_MPS
+    highest = 140
+    if in_countries(["germany"], np.asarray([lat]), np.asarray([lon]))[0]:
+        highest = 130  # 140 stands for "no limit" there; 130 is the speed advised
+    return np.arange(50 if freeway else 30, highest + 1, 10) * KPH_TO_MPS
+
+
+def _posted_limits(dist_m: np.ndarray, speed_mps: np.ndarray, choices: np.ndarray) -> np.ndarray:
+    """The posted limit (m/s) on each short piece of one road, given the routing service's speed on it.
+
+    The speeds of very short pieces are off by up to 10%, as the service rounds times to 0.1 s. So this looks for the
+    sequence of limits that fits best while changing seldom.
     """
-    bounds: dict[str, tuple[float, float]] = {
-        "motorway": (29.058, 35.763),       # 65 - 80 mph (OSRM durations run ~5-10% below posted limits)
-        "motorway_link": (17.882, 24.587),  # 40 - 55 mph
-        "trunk": (22.352, 29.058),          # 50 - 65 mph
-        "trunk_link": (15.646, 22.352),     # 35 - 50 mph
-        "primary": (15.646, 24.587),        # 35 - 55 mph
-        "secondary": (13.411, 20.117),      # 30 - 45 mph
-        "tertiary": (11.176, 17.882),       # 25 - 40 mph
-        "residential": (11.176, 15.646),    # 25 - 35 mph
-    }
+    misfit = np.abs(speed_mps[:, None] / _OSRM_SPEED_SHARE - choices[None, :]) * dist_m[:, None]
+    n, k = misfit.shape
+    came_from = np.zeros((n, k), dtype=np.int16)
+    cost = misfit[0].copy()
+    stay = np.arange(k)
+    for i in range(1, n):
+        best = int(cost.argmin())
+        change = cost[best] + _LIMIT_CHANGE_COST
+        switch = cost > change
+        came_from[i] = np.where(switch, best, stay)
+        cost = np.where(switch, change, cost) + misfit[i]
+    pick = np.empty(n, dtype=int)
+    pick[-1] = int(cost.argmin())
+    for i in range(n - 1, 0, -1):
+        pick[i - 1] = came_from[i, pick[i]]
+    # A stretch too short for a sign of its own takes the limit of the neighbour closest to it
+    while True:
+        starts = np.concatenate(([0], np.flatnonzero(np.diff(pick)) + 1))
+        if len(starts) == 1:
+            break
+        lengths = np.add.reduceat(dist_m, starts)
+        j = int(lengths.argmin())
+        if lengths[j] >= _LIMIT_MIN_RUN_M:
+            break
+        ends = np.append(starts[1:], n)
+        near = [pick[starts[m]] for m in (j - 1, j + 1) if 0 <= m < len(starts)]
+        pick[starts[j] : ends[j]] = min(near, key=lambda p: abs(int(p) - int(pick[starts[j]])))
+    return choices[pick]
+
+
+def _mph_signs(dist_m: np.ndarray, speed_mps: np.ndarray, lat: np.ndarray, lon: np.ndarray) -> Callable[[float, float], bool]:
+    """Tells whether the signs between two positions (m) on a route are in mph rather than km/h.
+
+    Away from the borders of the US and Great Britain the place tells. Near them, and outside North America and Europe,
+    the limits themselves show it, within 10 km either side: 65 mph is no round number in km/h, nor 100 km/h in mph.
+    """
+    # Over stretches of 400 m, as the speed on a single short piece is too rough for this
+    pos = np.concatenate(([0.0], np.cumsum(dist_m)))
+    stretch = (0.5 * (pos[:-1] + pos[1:]) // 400.0).astype(int)
+    known = speed_mps > 0.0
+    length = np.bincount(stretch, weights=np.where(known, dist_m, 0.0))
+    time_s = np.bincount(stretch, weights=np.where(known, dist_m / np.maximum(speed_mps, 0.1), 0.0))
+    limit = length / np.maximum(time_s, 1e-9) / _OSRM_SPEED_SHARE
+
+    def off(step_mps: float) -> np.ndarray:
+        return np.abs(limit - np.round(limit / step_mps) * step_mps)
+
+    votes = np.where(length >= 200.0, (off(10.0 * KPH_TO_MPS) - off(5.0 * MPH_TO_MPS)) * length, 0.0)
+    total = np.concatenate(([0.0], np.cumsum(votes)))
+    europe = in_europe(lat, lon)
+    british_isles = (lat > 49.8) & (lat < 61.0) & (lon > -10.7) & (lon < 1.8)
+    britain = british_isles & (lat > 50.2) & (lon > -5.9) & (lon < 1.4)
+    north_america = covers("ev_l2", lat, lon) & ~europe  # without Mexico
+    vancouver_island = (lat > 48.25) & (lon < -123.0)
+    us = north_america & ((lat < 41.6) | ((lon < -84.9) & (lat < 46.4)) | ((lon < -95.2) & (lat < 49.0) & ~vancouver_island))
+    canada = north_america & (lat > 49.0) & (lon > -130.0)
+    sure = 1e12
+    lean = np.select([britain | us, (europe & ~british_isles) | canada, north_america], [sure, -sure, 100.0], -100.0)
+
+    def in_mph(start_m: float, end_m: float) -> bool:
+        a, b = np.clip([(start_m - 10_000.0) // 400.0, (end_m + 10_000.0) // 400.0 + 1.0], 0, len(votes)).astype(int)
+        here = int(np.clip(np.searchsorted(pos, start_m, side="right") - 1, 0, len(lean) - 1))
+        return bool(total[b] - total[a] + lean[here] > 0.0)
+
+    return in_mph
+
+
+def _infer_osrm_speed_limit_mps(hw: str, avg_speed_mps: float) -> float:
+    """One posted limit (m/s) for a whole step, from the routing service's average speed on it.
+
+    For ramps, and for a server that does not give its speed on each piece of road (see `_posted_limits`).
+    """
     if hw == "ferry":
         # Not a road: the "limit" is the boat's own speed, so the crossing takes the time OSRM gives it
         return float(np.clip(avg_speed_mps, 2.0, 15.0))
-    lo, hi = bounds.get(hw, (11.176, 24.587))
     if avg_speed_mps <= 1.0:
         return DEFAULT_SPEED_MPH.get(hw, 35.0) * MPH_TO_MPS
-    if expressway and hw == "motorway":
-        return round(float(np.clip(avg_speed_mps / 0.8 / MPH_TO_MPS, 45.0, 80.0)) / 5.0) * 5.0 * MPH_TO_MPS
-    # Account for OSRM's slightly conservative link speeds on interstates and round to nearest 5 mph
-    adj_mps = avg_speed_mps * (1.12 if hw == "motorway" else 1.05)
-    mph = float(np.clip(adj_mps, lo, hi)) / MPH_TO_MPS
-    rounded_mph = max(15.0, round(mph / 5.0) * 5.0)
-    return rounded_mph * MPH_TO_MPS
+    avg_mph = avg_speed_mps / MPH_TO_MPS
+    if hw in ("motorway_link", "trunk_link"):
+        lo, hi = (40.0, 55.0) if hw == "motorway_link" else (35.0, 50.0)
+        return round(float(np.clip(1.05 * avg_mph, lo, hi)) / 5.0) * 5.0 * MPH_TO_MPS
+    lo, hi = (45.0, 80.0) if hw == "motorway" else (25.0, 70.0)
+    return round(float(np.clip(avg_mph / _OSRM_SPEED_SHARE, lo, hi)) / 5.0) * 5.0 * MPH_TO_MPS
 
 
 # Traffic lights along a street on an online route. The routing service names a street once, from one turn to
@@ -1122,6 +1214,47 @@ def _lights_along_step(
         picked.append(k)
         last_m = cum[k]
     return picked
+
+
+def _has_piece_speeds(payload: dict[str, Any]) -> bool:
+    legs = (payload.get("routes") or [{}])[0].get("legs") or []
+    return bool(legs) and all((leg.get("annotation") or {}).get("speed") for leg in legs)
+
+
+def _step_piece_speeds(leg: dict[str, Any]) -> list[np.ndarray | None]:
+    """For each step of a leg, the routing service's speed (m/s) between each two of its points; None where not given."""
+    steps = leg.get("steps") or []
+    speeds = np.asarray((leg.get("annotation") or {}).get("speed") or [], dtype=float)
+    pieces = [
+        0 if (s.get("maneuver") or {}).get("type") == "arrive" else max(len((s.get("geometry") or {}).get("coordinates") or []) - 1, 0)
+        for s in steps
+    ]
+    if not len(speeds) or sum(pieces) != len(speeds):
+        return [None] * len(steps)
+    ends = np.cumsum(pieces)
+    return [speeds[e - n : e] if n and (speeds[e - n : e] > 0.0).all() else None for e, n in zip(ends, pieces)]
+
+
+def _piece_lengths_m(lonlat: np.ndarray) -> np.ndarray:
+    lon, lat = np.radians(lonlat[:, 0]), np.radians(lonlat[:, 1])
+    dx = np.diff(lon) * np.cos(0.5 * (lat[:-1] + lat[1:]))
+    return np.maximum(6_371_000.0 * np.hypot(dx, np.diff(lat)), 0.01)
+
+
+def _with_limit_changes(lights: list[int], limits: np.ndarray | None, piece_m: np.ndarray | None) -> list[int]:
+    """Where to cut a street: at its lights and where the limit changes, moved to a light within 60 m of the change."""
+    if limits is None or piece_m is None:
+        return lights
+    pos = np.concatenate(([0.0], np.cumsum(piece_m)))
+    changes = [int(k) + 1 for k in np.flatnonzero(np.diff(limits))]
+    apart = [k for k in changes if all(abs(pos[k] - pos[light]) > 60.0 for light in lights)]
+    return sorted({*lights, *apart})
+
+
+def _main_limit(limits: np.ndarray, piece_m: np.ndarray, start: int, end: int) -> float:
+    """The limit that holds for most of the way between two points."""
+    values, at = np.unique(limits[start:end], return_inverse=True)
+    return float(values[np.bincount(at, weights=piece_m[start:end]).argmax()])
 
 
 def _split_polyline_chunks(
@@ -1186,15 +1319,31 @@ class OSRMRouteProvider(RouteProvider):
         key = hashlib.sha256(f"{self.base_url}|{coord_str}".encode()).hexdigest()[:20]
         cache_file = self.cache_dir / f"osrm_{key}.json"
         cached = read_json_cache(cache_file)
-        if isinstance(cached, dict) and cached.get("routes"):
-            return cached
+        kept = cached if isinstance(cached, dict) and cached.get("routes") else None
+        if kept is not None and (kept.get("asked_for_speeds") or _has_piece_speeds(kept)):
+            return kept
+        # A route kept by an earlier version has no speeds per piece of road. It is asked for again, and serves as it
+        # is when there is no answer.
+        try:
+            payload = self._request_osrm_json(coord_str, waypoints)
+        except (requests.RequestException, RuntimeError, NoRouteError):
+            if kept is None:
+                raise
+            return kept
+        payload["asked_for_speeds"] = True
+        try:
+            write_json_cache(cache_file, payload)
+        except OSError:
+            pass
+        return payload
 
+    def _request_osrm_json(self, coord_str: str, waypoints: list[GeoPoint]) -> dict[str, Any]:
         url = f"{self.base_url}/route/v1/driving/{coord_str}"
         params = {
             "overview": "full",
             "geometries": "geojson",
             "steps": "true",
-            "annotations": "false",
+            "annotations": "speed",
         }
         attempt = 0
         while True:
@@ -1235,10 +1384,6 @@ class OSRMRouteProvider(RouteProvider):
             raise RuntimeError(
                 f"OSRM routing failed (HTTP {status}, {code or 'no code'}): {payload.get('message', 'no route')}"
             )
-        try:
-            write_json_cache(cache_file, payload)
-        except OSError:
-            pass
         return payload
 
     def _build_route_from_osrm(
@@ -1250,8 +1395,10 @@ class OSRMRouteProvider(RouteProvider):
     ) -> Route:
         osrm_route = payload["routes"][0]
         raw_steps: list[dict[str, Any]] = []
+        piece_speeds: list[np.ndarray | None] = []  # for each step, the service's speed between its points
         for leg in osrm_route.get("legs", []):
             raw_steps.extend(leg.get("steps", []))
+            piece_speeds.extend(_step_piece_speeds(leg))
 
         # Average speed of each step. OSRM rounds durations to 0.1 s, so the speed of a step a few metres
         # long says nothing (11 m at 30 m/s came out as a 25 mph side street): such a step takes the speed
@@ -1289,6 +1436,21 @@ class OSRMRouteProvider(RouteProvider):
             n_in = int(np.searchsorted(cross_arr, hi, side="right") - np.searchsorted(cross_arr, lo, side="left"))
             return n_in / max(0.5, (hi - lo) / 1000.0)
 
+        # The lengths and speeds of all pieces with a speed, to tell mph signs from km/h signs
+        piece_m: list[np.ndarray | None] = [None] * len(raw_steps)
+        parts: list[np.ndarray] = []
+        for s_idx, speeds in enumerate(piece_speeds):
+            if speeds is not None:
+                pts = np.asarray(raw_steps[s_idx]["geometry"]["coordinates"], dtype=float)[:, :2]
+                lengths = _piece_lengths_m(pts)
+                lengths *= max(float(raw_steps[s_idx].get("distance") or 0.0), 0.01) / lengths.sum()
+                piece_m[s_idx] = lengths
+                parts.append(np.column_stack([lengths, speeds, pts[:-1, 1], pts[:-1, 0]]))
+            else:
+                # Keeps the positions along the route right; no speed, no vote
+                parts.append(np.array([[float(raw_steps[s_idx].get("distance") or 0.0), 0.0, 0.0, 0.0]]))
+        in_mph = _mph_signs(*np.concatenate(parts).T) if any(p is not None for p in piece_speeds) else None
+
         # Flatten OSRM steps into ~4 km max sub-segments with exact geometry, road class, and maneuvers
         sub_records: list[dict[str, Any]] = []
         for s_idx, step in enumerate(raw_steps):
@@ -1314,10 +1476,14 @@ class OSRMRouteProvider(RouteProvider):
             if str(step.get("mode") or "") == "ferry" or "ferry" in classes:
                 hw = "ferry"
             else:
-                # An Interstate is known by its number and keeps its own rule for the limit
-                expressway = not re.search(r"\bI[-\s]?\d+", ref.upper()) and _is_expressway_step(step, avg_spd)
+                expressway = not _is_interstate(ref) and _is_expressway_step(step, avg_spd)
                 hw = _infer_osrm_highway_type(classes, ref, man_type, avg_spd, distance_m=step_dist, expressway=expressway)
-            spd_limit = _infer_osrm_speed_limit_mps(hw, avg_spd, expressway)
+            speeds = piece_speeds[s_idx]
+            if hw in ("motorway_link", "trunk_link") and speeds is not None and step_dist >= 2000.0:
+                # A ramp that is mostly the road it leads to: 8 km of the Dutch A1 came as one
+                if float(piece_m[s_idx][speeds >= 45.0 * MPH_TO_MPS * _OSRM_SPEED_SHARE].sum()) > 0.5 * step_dist:
+                    hw = hw.removesuffix("_link")
+            spd_limit = _infer_osrm_speed_limit_mps(hw, avg_spd)
             name_tunnel, name_bridge = _structure_from_road_name(name)
             is_tunnel = ("tunnel" in classes) or name_tunnel
             is_bridge = ("bridge" in classes) or name_bridge
@@ -1354,17 +1520,26 @@ class OSRMRouteProvider(RouteProvider):
                 )
             )
 
-            # The street is cut at each traffic light along it, then into pieces of 4 km at most
+            # The posted limit between each two points. A ramp keeps the usual one: its signs only advise a speed.
+            limits: np.ndarray | None = None
+            if speeds is not None and in_mph is not None and hw not in ("motorway_link", "trunk_link", "ferry"):
+                mph_here = in_mph(step_start_m[s_idx], step_start_m[s_idx] + step_dist)
+                limits = _posted_limits(piece_m[s_idx], speeds, _limit_choices(mph_here, hw == "motorway", *latlon[0]))
+
+            # The street is cut at each traffic light along it and where the limit changes, then into pieces of 4 km at most
             surface = hw not in ("motorway", "motorway_link", "trunk_link", "ferry")
             step_density = _crossroads_per_km(step_start_m[s_idx] + 0.5 * step_dist) if surface else 0.0
-            cuts = [0, *_lights_along_step(step, latlon, hw, step_density), len(latlon) - 1]
+            lights = _lights_along_step(step, latlon, hw, step_density)
+            cuts = [0, *_with_limit_changes(lights, limits, piece_m[s_idx]), len(latlon) - 1]
             done_m = 0.0
             for part_i in range(len(cuts) - 1):
                 is_last_part = part_i == len(cuts) - 2
+                part_limit = None if limits is None else _main_limit(limits, piece_m[s_idx], cuts[part_i], cuts[part_i + 1])
                 chunks = _split_polyline_chunks(latlon[cuts[part_i] : cuts[part_i + 1] + 1], max_chunk_m=4000.0)
                 for c_i, (c_pts, c_len) in enumerate(chunks):
                     is_last_chunk = c_i == len(chunks) - 1
                     at_step_end = is_last_part and is_last_chunk
+                    at_light = is_last_chunk and not is_last_part and cuts[part_i + 1] in lights
                     done_m += c_len
                     sub_records.append(
                         {
@@ -1372,12 +1547,12 @@ class OSRMRouteProvider(RouteProvider):
                             "length_m": c_len,
                             "density": _crossroads_per_km(step_start_m[s_idx] + done_m - 0.5 * c_len) if surface else 0.0,
                             "hw": hw,
-                            "spd": spd_limit,
+                            "spd": spd_limit if part_limit is None else part_limit,
                             "name": name,
                             "is_struct": is_struct,
                             "is_bridge": is_bridge,
                             "is_tunnel": is_tunnel,
-                            "has_signal": end_has_signal if at_step_end else (is_last_chunk and not is_last_part),
+                            "has_signal": end_has_signal if at_step_end else at_light,
                             "has_stop": end_has_stop if at_step_end else False,
                             "signed_turn": end_signed_turn if at_step_end else 0.0,
                         }
