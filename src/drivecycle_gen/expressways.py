@@ -6,6 +6,7 @@ Regular congestion is the delay that is there on every such day. It needs three 
   Mobility Report, Texas A&M Transportation Institute): how much longer a trip takes in the peak than on a clear
   road. Elsewhere the number of fuel stations within 30 km stands in for the size of the place, fitted to those
   101 cities. It explains only a quarter of the differences between them, so an unlisted city gets a middling value.
+  In Europe the same estimate is raised to the level measured on English motorways.
 * When it happens. The same report gives the share of freeway delay and of traffic volume in each hour.
 * Where along the road. Queues come back at the same places: a fixed pattern spreads the delay as unevenly as the
   report measured it (40% of peak travel has 64% of the delay). Which places those are is made up.
@@ -29,7 +30,7 @@ import numpy as np
 from scipy.special import ndtri
 
 from drivecycle_gen.models import TrafficProfile
-from drivecycle_gen.station_lists import _unit_vectors, covers, station_list
+from drivecycle_gen.station_lists import StationList, _unit_vectors, covers, in_europe, station_list
 
 DisruptionLevel = Literal["typical", "none"]
 DISRUPTION_LEVELS: tuple[str, ...] = get_args(DisruptionLevel)
@@ -120,15 +121,28 @@ def nearest_city(lat: float, lon: float, within_km: float = 40.0) -> str | None:
 
 # Where no station list says how built-up a place is, every expressway counts as one near a small town.
 UNKNOWN_PLACE_DELAY = 0.15
+# Europe against the estimate from American cities. On 24 English motorways the delay measured in 2025 (Department for
+# Transport, table CGN0405e) is 2.8 s per mile, which even the emptiest have, plus 1.5 times that estimate. Drawing
+# the motorways again at random gives 0.75 to 1.95 in 8 of 10 cases, so this is a level for Europe, not for one city.
+EUROPE_DELAY_FACTOR = 1.5
+
+
+def _fuel_stations_around(lat: float, lon: float) -> tuple[StationList, float] | None:
+    """The fuel stations that show how built-up a place is, and the factor for its part of the world."""
+    at = np.array([lat]), np.array([lon])
+    if bool(in_europe(*at)[0]):
+        return station_list("fuel", "europe"), EUROPE_DELAY_FACTOR
+    return (station_list("fuel"), 1.0) if bool(covers("fuel", *at)[0]) else None
 
 
 @lru_cache(maxsize=200_000)
 def _place(i: int, j: int) -> tuple[float, float, float]:
     """Around the 0.02 degree node (i, j): peak delay per free-flow time, and the way to the middle of the built-up area in km (east, north)."""
     lat, lon = i * 0.02, j * 0.02
-    if not bool(covers("fuel", np.array([lat]), np.array([lon]))[0]):
+    around = _fuel_stations_around(lat, lon)
+    if around is None:
         return UNKNOWN_PLACE_DELAY, 0.0, 0.0
-    stations = station_list("fuel")
+    stations, factor = around
     hits = np.asarray(stations._tree.query_ball_point(_unit_vectors(np.array([lat]), np.array([lon]))[0], 2.0 * math.sin(30.0 / _EARTH_KM / 2.0)), dtype=int)
     if len(hits) < 8:
         return 0.0, 0.0, 0.0
@@ -145,7 +159,7 @@ def _place(i: int, j: int) -> tuple[float, float, float]:
         if d < 3.5 * c.reach_km:
             weight.append(math.exp(-0.5 * (d / c.reach_km) ** 2))
             log_delay.append(math.log(c.delay))
-    return built_up * math.exp(float(np.average(log_delay, weights=weight))), float(east.mean()), float(north.mean())
+    return factor * built_up * math.exp(float(np.average(log_delay, weights=weight))), float(east.mean()), float(north.mean())
 
 
 def _hash01(*keys: np.ndarray | int) -> np.ndarray:

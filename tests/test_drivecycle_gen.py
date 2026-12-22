@@ -8061,7 +8061,7 @@ def test_expressways_slow_down_by_city_and_hour() -> None:
     from drivecycle_gen.kinematics import TRAFFIC_PROFILES
 
     assert len(ex._cities()) == 101 and {c.name for c in ex._cities()} >= {"Los Angeles", "Toledo", "Winston-Salem"}
-    places = {"la": (34.03, -118.20), "seattle": (47.60, -122.33), "toledo": (41.65, -83.57), "nebraska": (40.82, -99.60), "europe": (51.34, 12.37)}
+    places = {"la": (34.03, -118.20), "seattle": (47.60, -122.33), "toledo": (41.65, -83.57), "nebraska": (40.82, -99.60), "london": (51.50, -0.12), "burgundy": (47.10, 4.75), "tokyo": (35.68, 139.69)}
 
     def delay(place: str, when: datetime, eastbound: bool = True, traffic=None, weights=None) -> float:
         lat, lon = places[place]
@@ -8082,8 +8082,10 @@ def test_expressways_slow_down_by_city_and_hour() -> None:
     assert both("la", wed(17)) > both("la", wed(8)) > both("la", wed(12, 30)) > 0.08
     assert both("la", datetime(2026, 4, 11, 14)) > 0.05 and both("la", wed(3)) < 0.05
     assert delay("la", wed(17)) == delay("la", wed(17))  # queues come back at the same places
+    # Europe has its own list of fuel stations: a big city there is slow as well, and the country is clear
+    assert both("london", wed(17)) > 0.25 and both("burgundy", wed(17)) < 0.005
     # Where no list says how built-up the place is, it counts as near a small town
-    assert 0.03 < both("europe", wed(17)) < 0.25
+    assert 0.03 < both("tokyo", wed(17)) < 0.25
     # A forced regime holds at any hour
     assert delay("la", wed(3), traffic=TRAFFIC_PROFILES["rush_hour"], weights=(0.95, 0.0, 0.35)) > 0.35
     assert delay("la", wed(17), traffic=TRAFFIC_PROFILES["free_flow"], weights=(0.0, 0.0, 0.04)) == 0.0
@@ -8121,7 +8123,9 @@ def test_an_expressway_is_known_by_its_ramps_not_only_by_an_interstate_number(tm
         return {s.highway_type for s in route.segments}, max(s.speed_limit_mps for s in route.segments) * 3.6
 
     ramps = [100, 285, 78, 250]  # off to one side ahead, or in from behind
-    assert road("A1", ramps) == ({"motorway"}, pytest.approx(104.6, abs=0.5))  # was a primary road at 80 to 90 km/h
+    assert road("A1", ramps, speed_mps=22.3) == ({"motorway"}, pytest.approx(96.6, abs=0.5))  # 100 km/h posted; was a primary road at 80
+    assert road("A 6", ramps, speed_mps=28.4) == ({"motorway"}, pytest.approx(128.7, abs=0.5))  # 130 posted
+    assert road("M-30", ramps, speed_mps=17.5) == ({"motorway"}, pytest.approx(80.5, abs=0.5))  # a city ring is slower
     assert road("US 101", ramps)[0] == {"motorway"} and road("I 80", [180, 0])[0] == {"motorway"}
     assert road("US 50", [180, 0])[0] == {"trunk"}  # side roads: an ordinary highway, however fast
     assert road("US 50", [100, 180, 285, 0])[0] == {"trunk"}
