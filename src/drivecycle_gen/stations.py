@@ -756,8 +756,15 @@ class StationFinder:
         lon: float,
         kind: StationKind = "any",
         max_radius_km: float = 12.0,
+        usable: Callable[[StationRecord], bool] = lambda st: True,
     ) -> StationRecord | None:
-        """Find the nearest real refueling or EV fast-charging station around `(lat, lon)`."""
+        """Find the nearest real refueling or EV fast-charging station around `(lat, lon)`.
+
+        `usable` says whether the car can charge at a station. It only counts where the search is for a charger:
+        a search for fuel, or for any station at all, does not ask it.
+        """
+        if kind in ("fuel", "any"):
+            usable = lambda st: True  # noqa: E731
         radius_m = int(min(max(max_radius_km, 1.0), _MAX_SEARCH_RADIUS_KM) * 1000.0)
         candidates: list[StationRecord] = []
 
@@ -767,32 +774,34 @@ class StationFinder:
             for k in kinds:
                 for rec in stations_near(k, lat, lon, max_radius_km):  # type: ignore[arg-type]
                     d_km = _haversine_km(lat, lon, rec.lat, rec.lon)
-                    candidates.append(rec.model_copy(update={"detour_km": round(d_km, 2)}))
+                    if usable(rec):
+                        candidates.append(rec.model_copy(update={"detour_km": round(d_km, 2)}))
             return min(candidates, key=lambda r: r.detour_km - (min(1.5, r.power_kw / 250.0) if kind == "ev_dc_fast" else 0.0), default=None)
 
         # 1. Try live/cached Overpass OSM stations first
         ov = self._query_overpass(lat, lon, radius_m=radius_m, kind=kind)
         for rec in ov:
             d_km = _haversine_km(lat, lon, rec.lat, rec.lon)
-            if d_km <= max_radius_km and _matches_kind(rec, kind):
+            if d_km <= max_radius_km and _matches_kind(rec, kind) and usable(rec):
                 candidates.append(rec.model_copy(update={"detour_km": round(d_km, 2)}))
         if not ov and self.use_overpass and time.monotonic() < self._outage_until and kind in ("fuel", "ev_dc_fast"):
-            candidates += [r for r in self._query_photon(lat, lon, max_radius_km, kind) if r.detour_km <= max_radius_km and _matches_kind(r, kind)]
+            found = self._query_photon(lat, lon, max_radius_km, kind)
+            candidates += [r for r in found if r.detour_km <= max_radius_km and _matches_kind(r, kind) and usable(r)]
 
         # 2. Always include curated corridor stations within radius (ensures DC fast + combo quality & offline resilience)
         for rec in CURATED_STATIONS:
             d_km = _haversine_km(lat, lon, rec.lat, rec.lon)
-            if d_km <= max_radius_km and _matches_kind(rec, kind):
+            if d_km <= max_radius_km and _matches_kind(rec, kind) and usable(rec):
                 candidates.append(rec.model_copy(update={"detour_km": round(d_km, 2)}))
 
         if not candidates and kind == "both":
             # Prefer a combo plaza slightly further along the corridor before relaxing to single-mode stations
             for rec in CURATED_STATIONS:
                 d_km = _haversine_km(lat, lon, rec.lat, rec.lon)
-                if d_km <= max(max_radius_km * 2.2, 32.0) and rec.station_type == "combo":
+                if d_km <= max(max_radius_km * 2.2, 32.0) and rec.station_type == "combo" and usable(rec):
                     candidates.append(rec.model_copy(update={"detour_km": round(d_km, 2)}))
             if not candidates:
-                return self.find_nearest(lat, lon, kind="ev_dc_fast", max_radius_km=max_radius_km) or self.find_nearest(
+                return self.find_nearest(lat, lon, kind="ev_dc_fast", max_radius_km=max_radius_km, usable=usable) or self.find_nearest(
                     lat, lon, kind="fuel", max_radius_km=max_radius_km
                 )
 
@@ -813,9 +822,10 @@ class StationFinder:
         pt: GeoPoint,
         kind: StationKind = "any",
         max_radius_km: float = 12.0,
+        usable: Callable[[StationRecord], bool] = lambda st: True,
     ) -> tuple[GeoPoint, StationRecord | None]:
-        """Snap an anchor/waypoint GeoPoint to the nearest real refueling or charging station."""
-        st = self.find_nearest(pt.lat, pt.lon, kind=kind, max_radius_km=max_radius_km)
+        """Snap an anchor/waypoint GeoPoint to the nearest real refueling station, or charging station the car can use."""
+        st = self.find_nearest(pt.lat, pt.lon, kind=kind, max_radius_km=max_radius_km, usable=usable)
         if st is None:
             return pt, None
         return st.to_geopoint(), st
@@ -866,9 +876,9 @@ class StationFinder:
                 near = [c for c in found if usable(c.record) and c.record.id not in seen_ids]
                 best = min(near, key=lambda c: 3.0 * c.offset_km + 0.2 * abs(c.pos_m / 1000.0 - tk), default=None)
                 st = best.record if best is not None else None
-            st = st or self.find_nearest(lat_t, lon_t, kind=kind, max_radius_km=max_detour_km)
+            st = st or self.find_nearest(lat_t, lon_t, kind=kind, max_radius_km=max_detour_km, usable=usable)
             if st is None and max_detour_km < 35.0:
-                st = self.find_nearest(lat_t, lon_t, kind=kind, max_radius_km=35.0)
+                st = self.find_nearest(lat_t, lon_t, kind=kind, max_radius_km=35.0, usable=usable)
             if st is None or st.id in seen_ids:
                 if not 0 < best_idx < len(pts) - 1:
                     continue  # no route node between the ends to stop at
