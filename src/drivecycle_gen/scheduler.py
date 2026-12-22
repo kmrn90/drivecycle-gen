@@ -2833,7 +2833,7 @@ def generate_road_trip(
                         next_morning = cur_time.replace(hour=8, minute=0, second=0, microsecond=0)
                     dwell_s = max(8.5 * 3600.0, (next_morning - cur_time).total_seconds())
                 stop_type: Literal["park", "charge", "refuel", "charge_and_refuel", "hotel"] = "hotel"
-                target_soc = 1.0
+                target_soc = _stop_target_soc(charger_kw)  # a night beside a fast charger ends at 85% like any other session
                 daily_drive_s = 0.0
             else:
                 base_chg_kw = _stop_base_charger_kw(stop_spec, snapped, default_stop_charger_kw)

@@ -155,7 +155,7 @@ class DrivingStyle(BaseModel):
     # The user's own cruising speed over the limit holds at any limit; a style's shrinks where the limit is high
     same_offset_at_any_limit: bool = False
     max_accel_mps2: float = 3.2
-    nominal_accel_mps2: float = 2.2
+    nominal_accel_mps2: float = 2.1       # From a standstill; it falls as the car speeds up
     max_decel_mps2: float = 3.6
     nominal_decel_mps2: float = 2.25
     max_jerk_mps3: float = 2.8
@@ -168,9 +168,10 @@ class DrivingStyle(BaseModel):
     # Highway overtaking / surge bursts (rate per km, speed increment m/s)
     passing_burst_prob_per_km: float = 0.10
     passing_burst_delta_mps: float = 3.6  # ~+8 mph
-    signal_stop_prob: float = 0.45
-    stop_dwell_mean_s: float = 21.0
-    stop_dwell_std_s: float = 9.0
+    # Traffic lights in the daytime: the share that stops the driver going straight on, and the wait (s) at one that does
+    signal_stop_prob: float = 0.36
+    stop_dwell_mean_s: float = 31.0
+    stop_dwell_std_s: float = 29.5
 
 
 class TrafficProfile(BaseModel):

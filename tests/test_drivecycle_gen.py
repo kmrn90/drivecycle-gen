@@ -4134,7 +4134,9 @@ def test_regression_plug_in_cadence_counts_home_plug_ins_and_respects_no_home_ch
     home, work = soaks("nightly_commuter", "phev", "every_3_days")
     plug_days = [ev.start_time.date() for ev in home if ev.plugged_in]
     assert len(plug_days) >= 2, "an every-3-days driver still plugs in at home"
-    assert all((b - a).days == 3 for a, b in zip(plug_days, plug_days[1:])), plug_days
+    for a, b in zip(plug_days, plug_days[1:]):
+        # The first time the driver comes home three days or more after the last plug-in (a day spent at home has no arrival)
+        assert b == min(ev.start_time.date() for ev in home if (ev.start_time.date() - a).days >= 3), plug_days
 
     # No home charger means no home charging, whatever the vehicle's cadence says
     for persona_name in ("non_plugger", "workplace_plugger"):
@@ -6467,6 +6469,7 @@ def test_street_graph_drops_roads_with_no_way_back(tmp_path: Path) -> None:
     (tmp_path / "cache").mkdir()
     ox.save_graphml(G, tmp_path / "cache" / "metro_detroit_north.graphml")  # as an earlier version cached it
 
+    (tmp_path / "cache" / "metro_detroit_north_stop_signs.json").write_text("[]")  # no map server is asked in a test
     prov = OSMnxRouteProvider(cache_dir=tmp_path / "cache")
     home = GeoPoint(id="home", name="Home", lat=42.40, lon=-83.2065)
     shop = GeoPoint(id="shop", name="Shop", lat=42.44, lon=-83.16)
@@ -6808,7 +6811,9 @@ def test_driver_stops_sooner_when_the_next_stop_is_out_of_reach(tmp_path: Path, 
     assert sched.manifest.ground_truth["completed"] is True and len(calls) >= 2
     assert [s for s in soaks if s.plugged_in] and abs(sum(t.distance_km for t in trips) - 330.0) < 2.0
     assert [t.trip_id for t in trips] == [f"rt_leg{k + 1:02d}" for k in range(len(trips))]
-    assert [t for t in trips if t.ground_truth["via_ids"]] == [trips[-1]]  # the pass-through point stays in its own part
+    ends_km = np.cumsum([t.distance_km for t in trips])
+    past_via = trips[int(np.searchsorted(ends_km, 275.0 - 0.5))]
+    assert [t for t in trips if t.ground_truth["via_ids"]] == [past_via]  # the pass-through point stays in its own part
 
     # Stops switched off by the user stay off
     sched = generate_road_trip(
@@ -8448,3 +8453,185 @@ def test_the_disruptions_setting_reaches_every_kind_of_run(tmp_path: Path, monke
     with contextlib.redirect_stdout(out):
         _print_delays(trip.manifest.events)
     assert out.getvalue().count("delay |") == 1 and "crash near Toledo (simulated) | 14 min" in out.getvalue()
+
+
+def _lights_road(n: int, every_m: float, highway: str = "secondary", mph: float = 40.0, **last) -> Route:
+    """A straight road with a traffic light every `every_m` metres; `last` changes every other piece of it."""
+    segs = []
+    for i in range(n):
+        lat = 42.0 + i * every_m / 111_200.0
+        segs.append(RouteSegment(
+            length_m=every_m, speed_limit_mps=mph * 0.44704, highway_type=highway, has_signal=True, start_lat=lat, start_lon=-83.7,
+            end_lat=lat + every_m / 111_200.0, end_lon=-83.7, **(last if i % 2 else {}),
+        ))
+    return Route(origin_id="a", destination_id="b", region="t", provider="t", total_distance_m=n * every_m, estimated_duration_s=60.0 * n, segments=segs)
+
+
+def test_traffic_lights_stop_drivers_as_often_and_as_long_as_real_ones() -> None:
+    """162 real cars: 36% of the lights stopped them by day, for 33 s on average, and 16% at 3 am, for 24 s."""
+    road = _lights_road(41, 500.0)
+
+    def drive(route: Route, hour: int, seeds: int = 16, **kw):
+        out = [
+            synthesize_drive_cycle(route, str(k), datetime(2026, 5, 12, hour, 0), style="moderate", dt_out_s=1.0,
+                                   rng=np.random.default_rng(k), weather_condition="dry", disruptions="none", **kw)
+            for k in range(seeds)
+        ]
+        stops = sum(int(c.metadata["signal_stops"]) for c in out)
+        return stops / (seeds * 40), sum(float(c.metadata["signal_delay_s"]) for c in out) / max(stops, 1)
+
+    day, day_wait = drive(road, 11)
+    night, night_wait = drive(road, 2)
+    evening, evening_wait = drive(road, 16)
+    assert 0.30 < day < 0.45 and 26.0 < day_wait < 40.0
+    assert 0.10 < night < 0.24 and night_wait < 0.85 * day_wait
+    assert evening > day and evening_wait > day_wait
+    # Where the user has set the traffic, the clock has no say
+    assert abs(drive(road, 2, traffic="moderate")[0] - drive(road, 11, traffic="moderate")[0]) < 0.06
+
+    # The smaller street waits more often for the bigger one, and lights close together are timed for the traffic along them
+    assert drive(_lights_road(41, 500.0, "tertiary"), 11)[0] > day + 0.08
+    assert drive(_lights_road(41, 200.0), 11)[0] < day - 0.05
+
+    # Two lights 30 m apart are the two carriageways of one wide road: one wait there, not two
+    wide = _lights_road(41, 500.0)
+    segs = [p for s in wide.segments for p in (s.model_copy(update={"length_m": 470.0}), s.model_copy(update={"length_m": 30.0}))]
+    both, _ = drive(wide.model_copy(update={"segments": segs}), 11)
+    assert abs(both - day) < 0.08  # stops per crossing; two chances to be stopped gave 60%
+
+    # A left turn has its own short green, also where it comes at the far carriageway
+    left = [s.model_copy(update={"signed_turn_deg": -90.0, "turn_angle_deg": 90.0}) if i % 2 else s for i, s in enumerate(segs)]
+    turning, turning_wait = drive(wide.model_copy(update={"segments": left}), 11)
+    assert turning > 0.60 and turning_wait > 1.25 * day_wait
+
+
+def test_drivers_pull_away_gently_and_push_on_harder_on_a_ramp() -> None:
+    """Real cars took 10 s from 10 to 30 mph (median); the simulated ones took 5."""
+
+    def speeds(highway: str, style: str, seed: int) -> np.ndarray:
+        road = Route(origin_id="a", destination_id="b", region="t", provider="t", total_distance_m=2000.0, estimated_duration_s=100.0, segments=[
+            RouteSegment(length_m=2000.0, speed_limit_mps=55 * 0.44704 if "motorway" in highway else 45 * 0.44704, highway_type=highway,
+                         start_lat=42.0, start_lon=-83.7, end_lat=42.018, end_lon=-83.7)])
+        return synthesize_drive_cycle(road, "x", datetime(2026, 7, 14, 2, 0), style=style, traffic="free_flow", dt_out_s=0.2,
+                                      rng=np.random.default_rng(seed), weather_condition="dry").vel_mps
+
+    def seconds(v: np.ndarray, mph: float) -> float:
+        """From 10 mph, because a drive begins with a crawl out of the parking place."""
+        return 0.2 * (int(np.argmax(v >= mph * 0.44704)) - int(np.argmax(v >= 10.0 * 0.44704)))
+
+    to_30 = {st: float(np.median([seconds(speeds("primary", st, k), 30.0) for k in range(6)])) for st in ("calm", "moderate", "aggressive")}
+    assert 7.0 < to_30["moderate"] < 13.0 and to_30["aggressive"] < to_30["moderate"] < to_30["calm"] < 17.0
+    street, ramp = (np.median([seconds(speeds(hw, "moderate", k), 45.0) for k in range(6)]) for hw in ("primary", "motorway_link"))
+    assert ramp < 0.85 * street
+
+
+def test_stop_signs_beside_the_crossing_reach_the_drive_and_are_rolled_through(tmp_path: Path, monkeypatch) -> None:
+    """On the map a stop sign is a point of the street before the crossing: 9 in 10 were lost with the street's shape."""
+    import osmnx as ox
+    import pytest
+    from shapely.geometry import LineString
+
+    from drivecycle_gen import routing as routing_mod
+    from drivecycle_gen.routing import MapDownloadError, _ends_at_stop_sign, _place_stop_signs
+
+    def graph() -> nx.MultiDiGraph:
+        G = nx.MultiDiGraph()
+        for n in range(5):
+            G.add_node(n, y=42.40 + 0.004 * n, x=-83.10, **({"highway": "traffic_signals"} if n == 3 else {}))
+        for a in range(4):
+            shape = [(-83.10, 42.40 + 0.004 * a), (-83.10, 42.4001 + 0.004 * a), (-83.10, 42.4039 + 0.004 * a), (-83.10, 42.404 + 0.004 * a)]
+            common = dict(length=445.0, highway="residential", maxspeed="25 mph", speed_mps=11.2, travel_time=39.8, name="Elm St")
+            G.add_edge(a, a + 1, geometry=LineString(shape), reversed=False, **common)
+            G.add_edge(a + 1, a, geometry=LineString(shape[::-1]), reversed=True, **common)
+        return G
+
+    signed = lambda G: sorted((u, v) for u, v, d in G.edges(data=True) if d.get("stop_sign"))  # noqa: E731
+    G = graph()
+    signs = [
+        (42.4039, -83.10, "forward"),    # before crossing 1, for those driving north
+        (42.4041, -83.10, "backward"),   # after it, for those driving south
+        (42.4079, -83.10, "backward"),   # before crossing 2 but facing the other way: for nobody
+        (42.4119, -83.10, ""),           # before crossing 3, which has a traffic light
+        (42.4159, -83.10, ""),           # before crossing 4; the map does not say which way it faces
+        (42.5000, -83.10, "forward"),    # on another street
+    ]
+    assert _place_stop_signs(G, signs) == 4 and signed(G) == [(0, 1), (2, 1), (2, 3), (3, 4)]
+    assert [_ends_at_stop_sign(G[a][a + 1][0], G.nodes[a + 1].get("highway")) for a in range(4)] == [True, False, False, True]
+    pt = lambda n: GeoPoint(id=str(n), name=str(n), lat=42.40 + 0.004 * n, lon=-83.10)  # noqa: E731
+    route = OSMnxRouteProvider(graph=G, cache_dir=tmp_path / "x").route(pt(0), pt(4), METRO_DETROIT_NORTH)
+    assert [s.has_stop_sign for s in route.segments] == [True, False, False, True]
+    assert route.segments[0].routing_signal_penalty_s > 0.0 == route.segments[1].routing_signal_penalty_s  # and it costs time in the choice of route
+
+    # The signs come from the map servers once, and are kept beside the street graph
+    cache = tmp_path / "cache"
+    cache.mkdir()
+    monkeypatch.setattr(routing_mod, "_largest_connected_part", lambda g: g)
+    ox.save_graphml(graph(), cache / "metro_detroit_north.graphml")
+    asked: list[int] = []
+
+    def servers_down(self, fn, single_tile=False):
+        asked.append(1)
+        raise MapDownloadError("none of them gave it")
+
+    monkeypatch.setattr(OSMnxRouteProvider, "_run_with_overpass_mirrors", servers_down)
+    assert signed(OSMnxRouteProvider(cache_dir=cache).ensure_graph(METRO_DETROIT_NORTH)) == []  # the streets work without them ...
+    signs_file = cache / "metro_detroit_north_stop_signs.json"
+    assert len(asked) == 1 and not signs_file.exists()  # ... and "no answer" is not kept as "no signs"
+    monkeypatch.setattr(OSMnxRouteProvider, "_run_with_overpass_mirrors", lambda self, fn, single_tile=False: signs)
+    assert signed(OSMnxRouteProvider(cache_dir=cache).ensure_graph(METRO_DETROIT_NORTH)) == [(0, 1), (2, 1), (2, 3), (3, 4)]
+    monkeypatch.setattr(OSMnxRouteProvider, "_run_with_overpass_mirrors", servers_down)
+    assert signs_file.exists() and len(signed(OSMnxRouteProvider(cache_dir=cache).ensure_graph(METRO_DETROIT_NORTH))) == 4 and len(asked) == 1
+
+    # A busy server's error page looks to OSMnx like an area without stop signs; only the real thing counts as one
+    def answer(message: str):
+        def features(*a, **k):
+            raise ox._errors.InsufficientResponseError(message)
+
+        return features
+
+    monkeypatch.setattr(OSMnxRouteProvider, "_run_with_overpass_mirrors", lambda self, fn, single_tile=False: fn(ox))
+    signs_file.unlink()
+    monkeypatch.setattr(ox, "features_from_bbox", answer("No matching features. Check query location, tags, and log."))
+    assert OSMnxRouteProvider(cache_dir=cache)._stop_signs(METRO_DETROIT_NORTH) == [] and signs_file.exists()
+    signs_file.unlink()
+    monkeypatch.setattr(ox, "features_from_bbox", answer("'a.server' responded: 200 OK <html>busy</html>"))
+    with pytest.raises(ox._errors.InsufficientResponseError):
+        OSMnxRouteProvider(cache_dir=cache)._stop_signs(METRO_DETROIT_NORTH)
+    assert not signs_file.exists()
+
+    # One real driver in five stood still at a stop sign; nine in ten were below 10 mph
+    signs_road = _lights_road(31, 400.0, "residential", 30.0)
+    signs_road.segments[:] = [s.model_copy(update={"has_signal": False, "has_stop_sign": True}) for s in signs_road.segments]
+    lowest: list[float] = []
+    full = 0
+    for k in range(8):
+        c = synthesize_drive_cycle(signs_road, str(k), datetime(2026, 5, 12, 11, 0), style="moderate", dt_out_s=0.5,
+                                   rng=np.random.default_rng(k), weather_condition="dry", disruptions="none")
+        pos = np.concatenate([[0.0], np.cumsum(0.5 * (c.vel_mps[1:] + c.vel_mps[:-1]) * np.diff(c.time_s))])
+        lowest += [float(c.vel_mps[(pos > 400.0 * i - 40.0) & (pos < 400.0 * i + 15.0)].min()) / 0.44704 for i in range(1, 31)]
+        full += int(c.metadata["turn_stops"])
+    assert 0.12 < full / len(lowest) < 0.36
+    assert np.mean(np.array(lowest) < 10.0) > 0.80 and 2.5 < np.median(lowest) < 7.0
+
+
+def test_a_night_beside_a_fast_charger_ends_at_85_percent_too(tmp_path: Path) -> None:
+    """A fast-charging stop that became the overnight stop filled the battery to 100%."""
+    from drivecycle_gen.models import WaypointStop
+    from drivecycle_gen.regions import US_CROSS_COUNTRY
+    from drivecycle_gen.vehicle import build_vehicle_spec
+
+    def night(charger_kw: float):
+        """Four hours to a charger on a day with two hours of driving at most: the driver sleeps there."""
+        stop = WaypointStop(point=_corridor_pt(5, "Charger"), mode="auto", charger_kw=charger_kw)
+        sched = generate_road_trip(
+            waypoints=[_corridor_pt(0, "A"), stop, _corridor_pt(7, "B")], region=US_CROSS_COUNTRY,
+            route_provider=_straight_corridor_provider(tmp_path / f"{charger_kw}", 7), start_time=datetime(2026, 7, 11, 11),
+            weather="climatology", vehicle=build_vehicle_spec("midsize_suv", "bev", ev_range_mi=280), max_daily_drive_hours=2.0,
+            hotel_charge=False, plug_at_stops=True, auto_vehicle_stops=False, dt_s=1.0, seed=0, cache_dir=str(tmp_path / "cache"),
+        )
+        (sleep,) = [s for s in _road_trip_events(sched)[1] if s.ground_truth["location_name"] == "Charger"]
+        assert sleep.stop_type == "hotel" and sleep.charger_kw == charger_kw and sleep.duration_s >= 8.5 * 3600.0
+        return sleep.ground_truth["energy_pct_end"]
+
+    assert 84.0 < night(250.0) <= 85.0
+    assert night(11.0) > 99.0  # a slow charger may fill it by the morning
