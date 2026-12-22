@@ -966,12 +966,37 @@ class OSMnxRouteProvider(RouteProvider):
         return route
 
 
+def _only_ramps_join(step: dict[str, Any]) -> bool:
+    """Whether nothing but ramps meets the road of an OSRM step: an expressway, whatever its number.
+
+    The public routing service gives no road classes, so only an "I-nn" was known for an expressway, and US 101 in
+    Los Angeles, Toronto's 401 and every motorway in Europe passed for ordinary roads. But it lists each junction
+    with the bearings of its roads, and ramps leave and join at a shallow angle. On 80 fast roads looked at, the
+    expressways had nearly nothing but ramps, and the ordinary highways mostly side roads at a right angle.
+    """
+    ramps = crossings = 0
+    for inter in (step.get("intersections") or [])[1:]:
+        bearings, way_in, way_out = inter.get("bearings") or [], inter.get("in"), inter.get("out")
+        if way_in is None or way_out is None or len(bearings) < 3:
+            continue
+        for k, b in enumerate(bearings):
+            if k not in (way_in, way_out):
+                angle = abs((float(b) - float(bearings[way_out]) + 180.0) % 360.0 - 180.0)
+                if 50.0 < angle < 130.0:
+                    crossings += 1
+                else:
+                    ramps += 1
+    km = float(step.get("distance") or 0.0) / 1000.0
+    return ramps >= 2 and crossings <= min(0.05 * ramps, 0.05 * km)
+
+
 def _infer_osrm_highway_type(
     classes: set[str],
     ref: str,
     maneuver_type: str,
     avg_speed_mps: float,
     distance_m: float | None = None,
+    only_ramps_join: bool = False,
 ) -> str:
     """Infer OSM-equivalent road class from OSRM step classes, route ref, and free-flow speed.
 
@@ -986,7 +1011,7 @@ def _infer_osrm_highway_type(
     )
     if maneuver_type == "fork" and not ref_u.strip():
         is_ramp = avg_speed_mps < 24.6 and (distance_m is None or distance_m < 5000.0)
-    if "motorway" in classes or re.search(r"\bI[-\s]?\d+", ref_u):
+    if "motorway" in classes or re.search(r"\bI[-\s]?\d+", ref_u) or (only_ramps_join and avg_speed_mps >= 20.0):
         return "motorway_link" if is_ramp else "motorway"
     # A US route is a trunk road where it is driven like one. Through a town centre at 25-40 mph it is a
     # primary street: classing every "US nn" as trunk gave Main Street a 50 mph limit.
@@ -1272,7 +1297,7 @@ class OSRMRouteProvider(RouteProvider):
             if str(step.get("mode") or "") == "ferry" or "ferry" in classes:
                 hw = "ferry"
             else:
-                hw = _infer_osrm_highway_type(classes, ref, man_type, avg_spd, distance_m=step_dist)
+                hw = _infer_osrm_highway_type(classes, ref, man_type, avg_spd, distance_m=step_dist, only_ramps_join=_only_ramps_join(step))
             spd_limit = _infer_osrm_speed_limit_mps(hw, avg_spd)
             name_tunnel, name_bridge = _structure_from_road_name(name)
             is_tunnel = ("tunnel" in classes) or name_tunnel

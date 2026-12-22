@@ -16,6 +16,7 @@ import numpy as np
 
 from drivecycle_gen.elevation import ElevationFallbackWarning, MetroDetroitTerrainProvider, OpenTopoDataProvider
 from drivecycle_gen.export import VALID_EXPORT_FORMATS, export_schedule
+from drivecycle_gen.expressways import DISRUPTION_LEVELS
 from drivecycle_gen.kinematics import (
     CRUISE_OVER_MPH_RANGE,
     PASSING_BOOST_MPH_RANGE,
@@ -70,6 +71,11 @@ def _add_speed_args(sp: argparse.ArgumentParser, fleet: bool = False) -> None:
         boost = f"Extra speed of a brief freeway pass, in mph ({lo_p:g} to {hi_p:g}; 0 = none; default: from --style: 5, 8, 12.5)."
     sp.add_argument("--cruise-over-mph", type=float, default=None, help=cruise)
     sp.add_argument("--passing-boost-mph", type=float, default=None, help=boost)
+    _add_disruptions_arg(sp)
+
+
+def _add_disruptions_arg(sp: argparse.ArgumentParser) -> None:
+    sp.add_argument("--disruptions", default="typical", choices=DISRUPTION_LEVELS, help="Crashes, breakdowns and roadworks on expressways, at typical rates or none (default: typical).")
 
 
 def _add_vehicle_args(sp: argparse.ArgumentParser, default_vtype: str | None = None) -> None:
@@ -117,6 +123,15 @@ def _build_route_provider(
     if use_osrm:
         return OSRMRouteProvider(cache_dir=cache_dir, elevation_provider=elev)
     return OSMnxRouteProvider(cache_dir=cache_dir, elevation_provider=elev)
+
+
+def _print_delays(events: list) -> None:
+    """Print the crashes, breakdowns and roadworks that cost a trip at least 5 minutes."""
+    for ev in events:
+        for d in (getattr(ev, "ground_truth", None) or {}).get("disruptions") or []:
+            if d["delay_min"] >= 5.0:
+                where = f"near {d['near']}" if d["near"] else f"at {d['at_km']:.0f} km"
+                print(f"  delay | {ev.trip_id} | {d['kind']} {where} (simulated) | {d['delay_min']:.0f} min")
 
 
 def _warn_stopped_on_empty(events: list, label: str = "") -> int:
@@ -664,6 +679,7 @@ def _build_parser() -> argparse.ArgumentParser:
     gen.add_argument("--condition", default="dry", choices=CONDITION_CHOICES, help="Road-surface weather/friction condition.")
     gen.add_argument("--season", default=None, choices=sorted(SEASON_PRESETS), help="Optional fixed season preset override.")
     gen.add_argument("--style", default=None, choices=STYLE_CHOICES, help="Override style or 'sample' from 25/55/20%% fleet mix.")
+    _add_disruptions_arg(gen)
     gen.add_argument("--dt", type=float, default=0.05, help="Output sample step in seconds (default 0.05 = 50 ms).")
     gen.add_argument("--grade-unit", default="percent", choices=["percent", "fraction"], help="Grade unit in exported files.")
     gen.add_argument("--seed", type=int, default=83, help="Deterministic RNG seed.")
@@ -788,6 +804,7 @@ def _dispatch(args: argparse.Namespace) -> int:
                 style=args.style,
                 cruise_over_mph=args.cruise_over_mph,
                 passing_boost_mph=args.passing_boost_mph,
+                disruptions=args.disruptions,
                 traffic=args.traffic,
                 weather=args.weather,
                 weather_condition=args.condition,
@@ -817,6 +834,7 @@ def _dispatch(args: argparse.Namespace) -> int:
                 f"Generated multi-stop trip ({' -> '.join(generated.manifest.ground_truth['waypoints'])}) via {provider.provider_name} | "
                 f"{len(trips)} legs ({sum(t.distance_km for t in trips):.1f} km) + {len(soaks)} stops"
             )
+            _print_delays(generated.manifest.events)
             _warn_stopped_on_empty(generated.manifest.events)
             _warn_weather_fallback(generated.manifest.ground_truth)
             print(f"Manifest written to {manifest_path}")
@@ -851,6 +869,7 @@ def _dispatch(args: argparse.Namespace) -> int:
             grade_load_factor=args.load_factor,
             weather_condition=args.condition,
             vehicle=vspec,
+            disruptions=args.disruptions,
         )
         violations = cycle.validate()
         if violations:
@@ -877,6 +896,7 @@ def _dispatch(args: argparse.Namespace) -> int:
                 "traffic_profile": traffic_label,
                 "congestion_mean": cycle.metadata["congestion_mean"],
                 "congestion_max": cycle.metadata["congestion_max"],
+                "disruptions": cycle.metadata["disruptions"],
                 "idm_active_share": cycle.metadata["idm_active_share"],
                 "weather_condition": cycle.metadata["weather_condition"],
                 "road_friction_mu": cycle.metadata["road_friction_mu"],
@@ -923,6 +943,7 @@ def _dispatch(args: argparse.Namespace) -> int:
             f"max {metrics['max_speed_kph']:.1f} kph | stops {int(metrics['stop_count'])} | "
             f"T={metrics['amb_temp_mean_c']:.1f} C{range_str}"
         )
+        _print_delays(generated.manifest.events)
         _warn_stopped_on_empty(generated.manifest.events)
         _warn_weather_fallback(generated.manifest.ground_truth)
         print(f"Manifest written to {manifest_path}")
@@ -958,6 +979,7 @@ def _dispatch(args: argparse.Namespace) -> int:
             towing_share=args.towing_share,
             max_cruise_over_mph=args.cruise_over_mph,
             max_passing_boost_mph=args.passing_boost_mph,
+            disruptions=args.disruptions,
             vehicle=vspec,
             dt_s=args.dt,
             grade_unit=args.grade_unit,
@@ -1023,6 +1045,7 @@ def _dispatch(args: argparse.Namespace) -> int:
             style=args.style,
             cruise_over_mph=args.cruise_over_mph,
             passing_boost_mph=args.passing_boost_mph,
+            disruptions=args.disruptions,
             traffic=args.traffic,
             weather=args.weather,
             weather_condition=args.condition,
@@ -1080,6 +1103,7 @@ def _dispatch(args: argparse.Namespace) -> int:
                 + (f" charger, {sgt['charge_avg_kw']:.0f} kW average" if sgt.get("charge_avg_kw") else "")
                 + (f" | source={sgt['station_source']}" if "station_source" in sgt else "")
             )
+        _print_delays(generated.manifest.events)
         _warn_stopped_on_empty(generated.manifest.events)
         _warn_weather_fallback(generated.manifest.ground_truth)
         print(f"Manifest written to {manifest_path}")
@@ -1109,6 +1133,7 @@ def _dispatch(args: argparse.Namespace) -> int:
             weather=args.weather,
             weather_condition=args.condition,
             driving_style_override=args.style,
+            disruptions=args.disruptions,
             vehicle=vspec,
             dt_s=args.dt,
             grade_unit=args.grade_unit,
@@ -1128,6 +1153,7 @@ def _dispatch(args: argparse.Namespace) -> int:
         plug_soaks = [s for s in soaks if s.plugged_in]
         total_km = sum(t.distance_km for t in trips)
         print(f"Generated {len(trips)} trips ({total_km:.1f} km total) and {len(soaks)} soaks ({len(plug_soaks)} plugged in)")
+        _print_delays(generated.manifest.events)
         _warn_stopped_on_empty(generated.manifest.events)
         _warn_weather_fallback(generated.manifest.ground_truth)
         print(f"Manifest written to {manifest_path}")

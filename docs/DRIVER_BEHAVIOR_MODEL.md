@@ -29,8 +29,16 @@ Drivers apply road-class additive speed offsets rather than a flat multiplier:
 
 `sample_driver_style()` draws $z \sim \mathcal{N}(0, 1)$ (Calm $z < -0.674$, Moderate $-0.674 \le z \le 0.842$, Aggressive $z > 0.842$) and interpolates all kinematic parameters smoothly with small per-driver jitter so fleet drivers are not identical clones.
 
-## 4. Bottleneck Traffic & Intersection Penalties (`traffic.py`, `routing.py`)
+## 4. Bottleneck Traffic & Intersection Penalties (`traffic.py`, `expressways.py`, `routing.py`)
 
+* **Expressways, regular congestion (`expressways.py`):** delay per free-flow time = (Travel Time Index of the city − 1) × hour factor × direction × fixed local pattern.
+  * City: 101 urban areas of the [2025 Urban Mobility Report](https://static.tti.tamu.edu/tti.tamu.edu/documents/mobility-report-2025.pdf) in `data/city_congestion.csv`, faded into open country by the fuel stations within 10 km. Unlisted places use `exp(-3.71 + 0.373 ln N)`, with `N` the fuel stations within 30 km. Fitted to the 101 areas, this explains only 26% of their differences.
+  * Hour: the report's share of weekday and weekend freeway delay in each hour, divided by its share of traffic. The delay per mile never falls below 35% of the peak's, even at night. That part is taken as crashes and roadworks, and only the rest as regular congestion.
+  * Direction: up to 30% more towards the middle of the city in the morning and away from it in the afternoon (an assumption).
+  * Local pattern: a log-normal factor (σ = 0.6) that changes over about 4 km. It gives the report's unevenness (40% of peak travel has 64% of the delay), but which places are slow is made up.
+  * Delay up to 24% lowers everyone's speed. Above that the car follows a slower vehicle, as below.
+* **Crashes and breakdowns:** drawn per trip, in proportion to the traffic. Assumed: 1.2 crashes per million vehicle miles. Five incidents to a crash, three in four on the shoulder, and the capacity left beside them are the defaults of [FHWA](https://ops.fhwa.dot.gov/publications/fhwahop13042/appb.htm) and the Highway Capacity Manual. The wait is the queue that builds while more traffic arrives than gets through, less 20% that goes another way.
+* **Roadworks:** fixed by place and date, so all drivers and the way back meet the same ones: one per 200 miles, 125 days each ([FHWA](https://ops.fhwa.dot.gov/Wz/resources/facts_stats.htm)), 10 mph below the limit but not below 45. They cost less than the 10% of all delay that FHWA attributes to work zones.
 * **Directional Bottlenecks $c(s) \in [0, 1]$:** Regional `BottleneckZone` choke points modulate by weekday AM (`08:00`) / PM (`17:15`) and weekend curves, travel bearing alignment (`0.55-1.0`), and day-to-day variability while keeping uncongested stretches fast.
 * **Aperiodic Car-Following Stream:** When $c(s) \ge 0.20$, a `VirtualLeadVehicle` follows a Markov shockwave + Ornstein-Uhlenbeck stream speed (no periodic sine waves). Calm drivers damp minor upstream fluctuations via a `2.15 s` IDM headway and `28 s` lookahead EMA (`~0.30 m/s²` RMS accel); aggressive drivers track tightly (`0.80 s`) with lane-probe surges.
 * **Stochastic Signal & Turn Penalties:** Edge-state A* routing and turn kinematics sample right-skewed lognormal delays (`signal_delay_cv = 0.45`, `turn_penalty_cv = 0.40`) distinguishing signalized/unsignalized left, right, and U-turns.

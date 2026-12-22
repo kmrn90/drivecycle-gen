@@ -1229,6 +1229,13 @@
                   <option value="ice">Ice (μ = 0.18)</option>
                 </select>
               </div>
+              <div class="field" title="Simulated at typical rates on expressways. None of them is a real event.">
+                <label>Crashes &amp; Roadworks</label>
+                <select id="disruptSel">
+                  <option value="typical" selected>Typical</option>
+                  <option value="none">None</option>
+                </select>
+              </div>
               <p class="acc-note">Auto uses NASA POWER historical hourly precipitation and temperature to determine dry, rain, heavy rain, snow, or ice road conditions.</p>
             </div>
           </div>
@@ -1382,6 +1389,7 @@
 
       <!-- KPI Cards -->
       <div id="kpiGrid" class="kpi-grid"></div>
+      <p id="delayLine" class="acc-note hidden"></p>
 
       <!-- Fleet Analytics Panel (Speed/Accel, 24-Hr Driving & Charging, Daily Distance) -->
       <div id="fleetStatsPanel" class="box hidden" style="display:flex;flex-direction:column;gap:8px;">
@@ -1972,7 +1980,7 @@ function updateConfigSummaryCards() {
     const wShort = wVal === 'nasa_power'
       ? 'NASA POWER'
       : ($('weatherSel').options[$('weatherSel').selectedIndex]?.textContent.split('(')[0].trim() || wVal);
-    $('cfgWeatherVal').textContent = `${condLbl} · ${wShort}`;
+    $('cfgWeatherVal').textContent = `${condLbl} · ${wShort}${$('disruptSel') && $('disruptSel').value === 'none' ? ' · No crashes' : ''}`;
   }
   if ($('cfgFleetMixVal')) {
     const towPct = Number(($('fleetTowRange') && $('fleetTowRange').value) || 0);
@@ -3250,7 +3258,7 @@ function ensureProfileRangeFields(payload) {
 
 // Controls the Fleet tab shares with the route tabs. The fleet preset sets them, so their route values are
 // remembered on the way into Fleet and put back on the way out, where the route shown was made with them.
-const ROUTE_SHARED_CONTROL_IDS = ['vehSegSel', 'vehTypeSel', 'evRangeInput', 'dcPlugSel', 'condSel', 'weatherSel', 'cruiseOverInput', 'passBoostInput'];
+const ROUTE_SHARED_CONTROL_IDS = ['vehSegSel', 'vehTypeSel', 'evRangeInput', 'dcPlugSel', 'condSel', 'weatherSel', 'cruiseOverInput', 'passBoostInput', 'disruptSel'];
 let routeControlsSnapshot = null;
 
 function snapshotRouteControls() {
@@ -3309,6 +3317,7 @@ function loadFleetPreset() {
   $('dcPlugSel').value = pa.dc_plug || 'any';
   if (pa.condition) $('condSel').value = pa.condition;
   if (pa.weather) $('weatherSel').value = pa.weather;
+  $('disruptSel').value = pa.disruptions || 'typical';
   if ($('fleetTowRange')) $('fleetTowRange').value = String(Math.round(100 * Number(pa.towing_share || 0)));
   setSpeedSettingUi('cruiseOverInput', pa.cruise_over_mph ?? null);
   setSpeedSettingUi('passBoostInput', pa.passing_boost_mph ?? null);
@@ -3406,6 +3415,7 @@ function loadPreset(pid) {
   if (pa.condition) $('condSel').value = pa.condition;
   if (pa.weather) $('weatherSel').value = pa.weather;
   $('trafficSel').value = pa.traffic || 'auto';
+  $('disruptSel').value = pa.disruptions || 'typical';
   if (pa.vehicle_segment) $('vehSegSel').value = pa.vehicle_segment;
   if (pa.vehicle_type) $('vehTypeSel').value = pa.vehicle_type;
   setEvRangeUi(pa.ev_range_mi || null);
@@ -3564,7 +3574,7 @@ function buildCliCommand() {
     ? ' --stops "' + customStops.map(s => `${ptSpecToken(s)}:${Math.round(s.dwell_min ?? 10)}m:${s.mode || 'auto'}`).join(';') + '"'
     : '';
   const maxHrs = ($('maxDriveHrsInput') && $('maxDriveHrsInput').value.trim()) ? ` --max-drive-hours ${$('maxDriveHrsInput').value.trim()}` : '';
-  const speedFlags = speedCliFlags();
+  const speedFlags = speedCliFlags() + ($('disruptSel').value === 'none' ? ' --disruptions none' : '');
 
   if (activeMode === 'fleet') {
     const fltSeed = ($('fleetSeedInput') && $('fleetSeedInput').value) || seed;
@@ -3844,6 +3854,7 @@ async function runSimulation() {
         style: $('styleSel').value,
         cruise_over_mph: speedSettingMph('cruiseOverInput'),
         passing_boost_mph: speedSettingMph('passBoostInput'),
+        disruptions: $('disruptSel').value,
         traffic: $('trafficSel').value,
         weather: $('weatherSel').value,
         condition: $('condSel').value,
@@ -3869,6 +3880,7 @@ async function runSimulation() {
         style: $('styleSel').value,
         cruise_over_mph: speedSettingMph('cruiseOverInput'),
         passing_boost_mph: speedSettingMph('passBoostInput'),
+        disruptions: $('disruptSel').value,
         traffic: $('trafficSel').value,
         weather: $('weatherSel').value,
         condition: $('condSel').value,
@@ -3908,6 +3920,7 @@ async function runSimulation() {
         towing_share: parseFloat(($('fleetTowRange') && $('fleetTowRange').value) || '0') / 100.0,
         cruise_over_mph: speedSettingMph('cruiseOverInput'),
         passing_boost_mph: speedSettingMph('passBoostInput'),
+        disruptions: $('disruptSel').value,
         vehicle_segment: $('vehSegSel').value,
         vehicle_type: $('vehTypeSel').value,
         ev_range_mi: evRangeMiFromUi(),
@@ -4028,6 +4041,17 @@ function routeNotices(payload) {
   return out;
 }
 
+// One plain sentence about the time lost to crashes and roadworks; empty when there was none worth a word
+const DELAY_KINDS = { crash: 'a crash', breakdown: 'a broken-down car', roadworks: 'roadworks' };
+function delaySentence(payload) {
+  const all = (payload.traffic_delays || []).slice().sort((a, b) => b.delay_min - a.delay_min);
+  if (!all.length) return '';
+  const shown = all.slice(0, 2).map(d => `${fmtHrMin(d.delay_min)} to ${DELAY_KINDS[d.kind] || d.kind} ${d.near ? 'near ' + d.near : 'after ' + fmtDist(d.at_km, 0)}`);
+  const rest = all.slice(2);
+  if (rest.length) shown.push(`${fmtHrMin(rest.reduce((t, d) => t + d.delay_min, 0))} to ${rest.length} more`);
+  return `Lost on the way (simulated): ${shown.join(', ')}.`;
+}
+
 function fmtHrMin(min) {
   const m = Math.round(Number(min) || 0);
   return m >= 60 ? `${Math.floor(m / 60)} h ${String(m % 60).padStart(2, '0')} min` : `${m} min`;
@@ -4092,6 +4116,11 @@ function renderNotices(list) {
   box.classList.toggle('hidden', !list.length);
 }
 
+function setDelayLine(text) {
+  $('delayLine').textContent = text;
+  $('delayLine').classList.toggle('hidden', !text);
+}
+
 // ---------- KPI & Cards Rendering ----------
 function renderKPIs(items) {
   const grid = $('kpiGrid');
@@ -4132,6 +4161,7 @@ function renderRoutePayload(payload, fitMap = false) {
     ? ` · ${hwMps > 0 ? '+' : '-'}${fmtSpd(hwKph)} ${hwMps > 0 ? 'headwind' : 'tailwind'}`
     : '';
   renderNotices(routeNotices(payload));
+  setDelayLine(delaySentence(payload));
   const empty = (payload.ran_empty || [])[0];
   renderKPIs([
     ['Distance', fmtDist(s.distance_km), empty ? `Ran out of ${empty.energy}` : `${payload.legs.length} leg(s)`],
@@ -4697,6 +4727,7 @@ function renderFleet(data, opts = {}) {
     : ['Charge / Fuel', `${sm.total_charge_stops} chg`, `Refuels: ${sm.total_refuel_stops}`];
 
   renderNotices(fleetNotices(data));
+  setDelayLine('');
   renderKPIs([
     ['Fleet Size', `${fl.n_drivers} drivers`, `${fl.days}d · ${locLabel}`],
     ddKpi,
@@ -6373,7 +6404,7 @@ if ($('vehTypeSel')) $('vehTypeSel').addEventListener('change', vehicleTypeChang
 document.querySelectorAll('.tab').forEach(btn => btn.addEventListener('click', () => switchMode(btn.dataset.mode)));
 $('regionSel').addEventListener('change', () => { setCliText(buildCliCommand()); noteInputChangedWhileRunning(); });
 $('loadRange').addEventListener('input', () => { updateLoadLabel(); updateConfigSummaryCards(); setCliText(buildCliCommand()); noteInputChangedWhileRunning(); });
-['dtInput', 'styleSel', 'cruiseOverInput', 'passBoostInput', 'trafficSel', 'condSel', 'weatherSel', 'stopModeSel', 'autoKmInput', 'dwellInput', 'maxDriveHrsInput', 'vehSegSel', 'vehTypeSel', 'trailerTypeSel', 'evRangeInput', 'dcPlugSel', 'cadenceSel', 'coldIdleCheck', 'coldIdleMaxInput', 'coldRlRange', 'auxColdRange', 'auxHotRange', 'fleetDrivers', 'fleetDays', 'fleetStartDate', 'seedInput', 'fleetSeedInput', 'snapCheck', 'highDetailOsmnx']
+['dtInput', 'styleSel', 'cruiseOverInput', 'passBoostInput', 'trafficSel', 'condSel', 'weatherSel', 'disruptSel', 'stopModeSel', 'autoKmInput', 'dwellInput', 'maxDriveHrsInput', 'vehSegSel', 'vehTypeSel', 'trailerTypeSel', 'evRangeInput', 'dcPlugSel', 'cadenceSel', 'coldIdleCheck', 'coldIdleMaxInput', 'coldRlRange', 'auxColdRange', 'auxHotRange', 'fleetDrivers', 'fleetDays', 'fleetStartDate', 'seedInput', 'fleetSeedInput', 'snapCheck', 'highDetailOsmnx']
   .forEach(id => {
     const el = $(id);
     if (!el) return;

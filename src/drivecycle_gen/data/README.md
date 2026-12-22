@@ -1,6 +1,12 @@
-# Bundled station lists
+# Bundled data
 
-`scripts/build_station_lists.py` downloads the lists again. Each file carries the day its data was taken.
+`scripts/build_station_lists.py` downloads the station lists again. Each of them carries the day its data was taken.
+
+## `city_congestion.csv`
+
+The Travel Time Index of 101 urban areas in 2024: how much longer a trip takes in the peak (6 to 10 am and 3 to 7 pm on weekdays) than in light traffic. It covers freeways and main streets together, and both directions.
+
+Source: Table 1 of the 2025 Urban Mobility Report, Texas A&M Transportation Institute with INRIX, [report (PDF)](https://static.tti.tamu.edu/tti.tamu.edu/documents/mobility-report-2025.pdf). The positions are approximate city centres, added by hand.
 
 ## `fuel_stations.npz`
 

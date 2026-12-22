@@ -34,7 +34,7 @@ const NAMES = [
   // the low-severity web findings (W26-W31)
   'KM_TO_MI', 'MI_TO_KM', 'isImp', 'distUnit', 'convDistKm', 'fmtDist', 'fmtSignedPct', 'drawChartHeader',
   // typed places and result notices
-  'escHtml', 'resolveTypedPlace', 'resolveTypedPlaces', 'resolveSharedWorkplacePt', 'routeNotices', 'fmtHrMin', 'ferryNotice', 'STOP_SOURCES', 'stopSourceText', 'stopPowerText', 'elevationNotice', 'driversRanEmpty',
+  'escHtml', 'resolveTypedPlace', 'resolveTypedPlaces', 'resolveSharedWorkplacePt', 'routeNotices', 'DELAY_KINDS', 'delaySentence', 'fmtHrMin', 'ferryNotice', 'STOP_SOURCES', 'stopSourceText', 'stopPowerText', 'elevationNotice', 'driversRanEmpty',
   'fleetNotices', 'renderNotices', '_haversineKm', 'dropScenarioStops', 'keepScenarioStop', 'pinMoved',
   'distInputGet', 'distInputSet', 'evRangeMiFromUi', 'setEvRangeUi', 'autoStopsKmFromUi', 'setAutoStopsUi',
   'SPEED_SETTINGS', 'speedDeltaShown', 'keepSpeedSettingsAcross', 'speedSettingMph', 'setSpeedSettingUi', 'normalizeSpeedSetting', 'speedSettingsSummary', 'syncSpeedSettingInputs', 'speedCliFlags',
@@ -343,6 +343,14 @@ const scenario = `
     fleet_clean: fleetNotices({ fleet: demoBundle.sample_fleet.fleet, fleet_map: demoBundle.sample_fleet.fleet_map }),
     no_map: routeNotices({ legs: [{}], map_fallback: true }),
     ferry: routeNotices({ legs: [{}], summary: { ferry_km: 177.4, ferry_min: 425 } }),
+    delays: [
+      delaySentence({}), delaySentence({ traffic_delays: [] }),
+      delaySentence({ traffic_delays: [{ kind: 'crash', at_km: 40, near: 'Gary', delay_min: 14.2 }] }),
+      delaySentence({ traffic_delays: [
+        { kind: 'breakdown', at_km: 10, near: null, delay_min: 7 }, { kind: 'roadworks', at_km: 120.7, near: null, delay_min: 9 },
+        { kind: 'crash', at_km: 40, near: 'Gary', delay_min: 72 }, { kind: 'crash', at_km: 300, near: null, delay_min: 6 },
+      ] }),
+    ],
     fleet_no_map: fleetNotices({ fleet: { n_drivers: 1, drivers: [{}] }, map_fallback: true }),
   };
 
