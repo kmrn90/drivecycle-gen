@@ -72,8 +72,8 @@ DRIVING_STYLES: dict[str, DrivingStyle] = {
         freeway_offset_mps=round(2.5 * MPH_TO_MPS, 3),    # +2.5 mph (~72.5 mph in 70)
         arterial_offset_mps=round(2.0 * MPH_TO_MPS, 3),   # +2.0 mph
         local_offset_mps=round(1.0 * MPH_TO_MPS, 3),      # +1.0 mph
-        max_accel_mps2=2.1,
-        nominal_accel_mps2=1.25,
+        max_accel_mps2=2.35,
+        nominal_accel_mps2=1.75,
         max_decel_mps2=2.6,
         nominal_decel_mps2=1.30,
         max_jerk_mps3=1.20,
@@ -83,9 +83,9 @@ DRIVING_STYLES: dict[str, DrivingStyle] = {
         idm_min_gap_m=3.2,
         passing_burst_prob_per_km=0.03,
         passing_burst_delta_mps=round(5.0 * MPH_TO_MPS, 3),
-        signal_stop_prob=0.45,
-        stop_dwell_mean_s=23.0,
-        stop_dwell_std_s=10.0,
+        signal_stop_prob=0.36,
+        stop_dwell_mean_s=33.5,
+        stop_dwell_std_s=32.0,
     ),
     "moderate": DrivingStyle(
         name="moderate",
@@ -95,7 +95,7 @@ DRIVING_STYLES: dict[str, DrivingStyle] = {
         arterial_offset_mps=round(6.5 * MPH_TO_MPS, 3),   # +6.5 mph
         local_offset_mps=round(4.0 * MPH_TO_MPS, 3),      # +4.0 mph
         max_accel_mps2=3.25,
-        nominal_accel_mps2=2.2,
+        nominal_accel_mps2=2.1,
         max_decel_mps2=3.6,
         nominal_decel_mps2=2.25,
         max_jerk_mps3=2.8,
@@ -105,9 +105,9 @@ DRIVING_STYLES: dict[str, DrivingStyle] = {
         idm_min_gap_m=2.2,
         passing_burst_prob_per_km=0.10,
         passing_burst_delta_mps=round(8.0 * MPH_TO_MPS, 3),
-        signal_stop_prob=0.45,
-        stop_dwell_mean_s=21.0,
-        stop_dwell_std_s=9.0,
+        signal_stop_prob=0.36,
+        stop_dwell_mean_s=31.0,
+        stop_dwell_std_s=29.5,
     ),
     "aggressive": DrivingStyle(
         name="aggressive",
@@ -117,7 +117,7 @@ DRIVING_STYLES: dict[str, DrivingStyle] = {
         arterial_offset_mps=round(11.5 * MPH_TO_MPS, 3),  # +11.5 mph
         local_offset_mps=round(7.5 * MPH_TO_MPS, 3),      # +7.5 mph
         max_accel_mps2=4.5,
-        nominal_accel_mps2=3.2,
+        nominal_accel_mps2=2.7,
         max_decel_mps2=4.8,
         nominal_decel_mps2=3.05,
         max_jerk_mps3=4.4,
@@ -127,9 +127,9 @@ DRIVING_STYLES: dict[str, DrivingStyle] = {
         idm_min_gap_m=1.6,
         passing_burst_prob_per_km=0.25,
         passing_burst_delta_mps=round(12.5 * MPH_TO_MPS, 3),
-        signal_stop_prob=0.42,
-        stop_dwell_mean_s=18.0,
-        stop_dwell_std_s=8.0,
+        signal_stop_prob=0.335,
+        stop_dwell_mean_s=26.5,
+        stop_dwell_std_s=25.0,
     ),
 }
 
@@ -266,10 +266,11 @@ def sample_driver_style(
     art_mph = float(np.interp(z, zk, [0.0, 2.0, 6.5, 11.5, 14.0])) + float(rng.normal(0.0, 0.5))
     loc_mph = float(np.interp(z, zk, [-1.0, 1.0, 4.0, 7.5, 10.0])) + float(rng.normal(0.0, 0.4))
 
-    nom_acc = interp([1.1, 1.25, 2.2, 3.2, 3.6])
+    nom_acc = interp([1.6, 1.75, 2.1, 2.7, 3.0])
     max_acc = max(nom_acc + 0.6, interp([1.9, 2.1, 3.25, 4.5, 5.0]))
     nom_dec = interp([1.15, 1.30, 2.25, 3.05, 3.4])
     max_dec = max(nom_dec + 0.8, interp([2.4, 2.6, 3.6, 4.8, 5.2]))
+    dwell_s = float(np.interp(z, zk, [35.0, 33.5, 31.0, 26.5, 25.0]))
 
     return DrivingStyle(
         name=f"{assigned_tier}_z{z:+.2f}",
@@ -289,9 +290,9 @@ def sample_driver_style(
         idm_min_gap_m=round(max(1.30, interp([3.4, 3.2, 2.2, 1.6, 1.4])), 2),
         passing_burst_prob_per_km=round(interp([0.01, 0.03, 0.10, 0.25, 0.35], jitter_frac=0.08), 4),
         passing_burst_delta_mps=round(interp([4.0, 5.0, 8.0, 12.5, 15.0]) * MPH_TO_MPS, 3),
-        signal_stop_prob=round(float(np.interp(z, zk, [0.46, 0.45, 0.45, 0.42, 0.40])), 3),
-        stop_dwell_mean_s=round(float(np.interp(z, zk, [24.0, 23.0, 21.0, 18.0, 17.0])), 1),
-        stop_dwell_std_s=9.0,
+        signal_stop_prob=round(float(np.interp(z, zk, [0.365, 0.36, 0.36, 0.335, 0.32])), 3),
+        stop_dwell_mean_s=round(dwell_s, 1),
+        stop_dwell_std_s=round(0.95 * dwell_s, 1),
     )
 
 
@@ -405,6 +406,64 @@ def _sample_dwell_lognormal(
     sigma = math.sqrt(sigma2)
     mu = math.log(mean_s) - 0.5 * sigma2
     return float(np.clip(rng.lognormal(mu, sigma), lo_s, hi_s))
+
+
+# Traffic lights and stop signs, as 162 cars met them on 7,770 trips in Ann Arbor, Michigan, in 2017-18 (Vehicle Energy
+# Dataset, https://github.com/gsoh/VED). A driver going straight on is stopped by 36% of lights in the daytime, for 33 s on
+# average: often 10 s, now and then 90 s. At night most lights stay green for the main road and the queues are gone.
+_LIGHT_HOURS = (0.0, 2.5, 5.5, 6.5, 8.0, 14.5, 16.5, 19.0, 21.0, 23.0, 24.0)
+_LIGHT_STOPS_BY_HOUR = (0.60, 0.42, 0.62, 0.86, 1.0, 1.0, 1.14, 0.95, 0.88, 0.75, 0.60)
+_LIGHT_WAIT_BY_HOUR = (0.70, 0.68, 0.80, 0.95, 1.0, 0.97, 1.20, 1.0, 0.80, 0.72, 0.70)
+# The smaller of two crossing streets gets the shorter green
+_LIGHT_STOPS_BY_CLASS = {"trunk": 0.80, "primary": 0.85, "secondary": 1.0}
+_LIGHT_STOPS_SMALL_STREET = 1.5
+# Lights close to one another turn green one after the other for the traffic along the street
+_LIGHT_GAP_M = (150.0, 250.0, 400.0, 600.0, 1000.0, 1600.0)
+_LIGHT_STOPS_BY_GAP = (0.70, 0.72, 0.87, 1.0, 1.10, 1.30)
+# A wide road has a light at each of its carriageways: lights this close along the route are one crossing, with one wait
+_ONE_CROSSING_M = 90.0
+
+
+# How hard a driver speeds up falls with speed: to half of the pull from a standstill at the first number (m/s), and no
+# further than to the second one, a share of it. The same cars took 12 to 13 s from a standstill to 30 mph (median) and
+# pushed on harder on the ramp to a freeway: 50 mph after 400 m. One launch differs from the next.
+_PULL_ON_STREETS = (8.0, 0.33)
+_PULL_ON_FREEWAYS = (16.0, 0.50)
+_LAUNCH_SPREAD = 0.25
+
+
+def _light_stop_chance_and_wait(
+    style: DrivingStyle, highway_type: str, gap_m: float, turn_deg: float, congestion: float, hour: float | None
+) -> tuple[float, float]:
+    """The chance that a traffic light stops the driver, and for how many seconds on average if it does.
+
+    `gap_m` is the distance since the light before it, `turn_deg` the turn made at the crossing (left is negative),
+    `hour` the local time, or None to leave it out because the user has set the traffic.
+    """
+    stops = style.signal_stop_prob * (1.0 + 0.5 * congestion)
+    wait_s = style.stop_dwell_mean_s
+    if hour is not None:
+        stops *= float(np.interp(hour, _LIGHT_HOURS, _LIGHT_STOPS_BY_HOUR))
+        wait_s *= float(np.interp(hour, _LIGHT_HOURS, _LIGHT_WAIT_BY_HOUR))
+    if turn_deg >= 45.0:
+        # Right on red hardly helps: a car that has to stop is mostly behind others
+        return min(0.90, 1.15 * stops), wait_s
+    stops *= _LIGHT_STOPS_BY_CLASS.get(highway_type.removesuffix("_link"), _LIGHT_STOPS_SMALL_STREET)
+    stops = min(0.90, stops * float(np.interp(gap_m, _LIGHT_GAP_M, _LIGHT_STOPS_BY_GAP)))
+    if turn_deg <= -45.0:
+        # Its own short green, or a gap in the oncoming traffic
+        return min(0.95, stops + 0.58 * (1.0 - stops)), 1.5 * wait_s
+    return stops, wait_s
+
+
+def _full_stop_chance_and_roll_mps(style: DrivingStyle, congestion: float, rng: np.random.Generator) -> tuple[float, float]:
+    """At a stop sign: the chance of a full stop, and the speed at which the driver rolls through otherwise.
+
+    One in five of the measured drivers stood still, and half of the others were never below 5.4 mph.
+    """
+    z = style.aggressiveness_z
+    full = float(np.clip(0.21 - 0.05 * z + 0.4 * congestion, 0.06, 0.80))
+    return full, float(np.clip(5.4 * math.exp(0.12 * z) * rng.lognormal(0.0, 0.52), 2.5, 14.0)) * MPH_TO_MPS
 
 
 # Above these limits drivers go only half as much faster as the limit rises. Cars were measured at 73.4 mph on average on
@@ -799,6 +858,7 @@ def synthesize_drive_cycle(
     signal_delay_s = 0.0
     turn_stops = 0
     turn_delay_s = 0.0
+    last_light_s = -1e9  # where the last crossing with traffic lights began
 
     for seg_idx, (seg, (s_start, s_end)) in enumerate(zip(route.segments, seg_s_bounds)):
         is_hwy = seg.highway_type in HIGHWAY_CLASSES
@@ -841,60 +901,58 @@ def synthesize_drive_cycle(
                 c1 = min(n_grid, j_idx + 3)
                 v_cap[c0:c1] = np.minimum(v_cap[c0:c1], v_turn)
 
+            light_gap_m = s_end - last_light_s
+            same_crossing = light_gap_m < _ONE_CROSSING_M
+            if seg.has_signal and not seg.has_stop_sign and not same_crossing:
+                last_light_s = s_end
+
             can_stop = (s_end - last_stop_s) >= min_stop_spacing_m and (total_len - s_end) >= 40.0
             if can_stop:
-                # Signal stop likelihood & right-skewed queue dwell increase in congested corridors & bad weather
+                # Stops and right-skewed waits grow in congested corridors & bad weather
                 profile_sig_mult = forced_traffic.signal_stop_prob_mult if forced_traffic is not None else 1.0
                 sig_mult = (0.75 + 0.90 * j_cong) * max(0.0, float(profile_sig_mult))
                 dw_mult = seg_w.signal_dwell_mult
                 if seg.has_stop_sign:
-                    dwell = _sample_dwell_lognormal(3.8 * dw_mult, 0.35, 2.0, 12.0, rng)
-                    if is_left:
-                        dwell += _sample_dwell_lognormal(4.2 * dw_mult, 0.50, 1.5, 16.0, rng)
-                    if j_cong > 0.35:
-                        dwell += _sample_dwell_lognormal(2.5 * j_cong * dw_mult, 0.45, 0.8, 10.0, rng)
-                    stops.append((s_end, dwell))
-                    last_stop_s = s_end
-                    turn_stops += 1
-                    turn_delay_s += dwell
-                elif seg.has_signal:
-                    queue_lag = _sample_dwell_lognormal(3.8 * j_cong * dw_mult, 0.45, 0.0, 18.0, rng) if j_cong > 0.08 else 0.0
-                    if is_left:
-                        # Protected left-turn phases have shorter green share -> higher stop prob & longer right-skewed wait
-                        p_stop = min(0.95, seg_style.signal_stop_prob * sig_mult + 0.22)
-                        if rng.random() < p_stop:
-                            dwell = _sample_dwell_lognormal((seg_style.stop_dwell_mean_s + 11.0) * dw_mult, 0.42, 7.0, 95.0, rng) + queue_lag
-                            stops.append((s_end, dwell))
-                            last_stop_s = s_end
-                            signal_stops += 1
-                            signal_delay_s += dwell
-                    elif is_right:
-                        # Right-turn-on-red (RTOR): right-skewed gap-acceptance yield instead of full red cycle
-                        p_stop = min(0.90, seg_style.signal_stop_prob * sig_mult)
-                        if rng.random() < p_stop:
-                            dwell = _sample_dwell_lognormal((7.5 + 3.5 * j_cong) * dw_mult, 0.45, 3.0, 26.0, rng) + queue_lag * 0.5
-                            stops.append((s_end, dwell))
-                            last_stop_s = s_end
-                            signal_stops += 1
-                            signal_delay_s += dwell
+                    p_full, v_roll = _full_stop_chance_and_roll_mps(seg_style, j_cong, rng)
+                    if rng.random() < p_full:
+                        dwell = _sample_dwell_lognormal((8.5 + 6.0 * j_cong) * dw_mult, 1.3, 1.0, 45.0, rng)
+                        stops.append((s_end, dwell))
+                        last_stop_s = s_end
+                        turn_stops += 1
+                        turn_delay_s += dwell
                     else:
-                        p_stop = min(0.95, seg_style.signal_stop_prob * sig_mult)
-                        if rng.random() < p_stop:
-                            cv_sig = max(0.25, seg_style.stop_dwell_std_s / max(seg_style.stop_dwell_mean_s, 1.0))
-                            dwell = _sample_dwell_lognormal(seg_style.stop_dwell_mean_s * dw_mult, cv_sig, 5.0, 85.0, rng) + queue_lag
-                            stops.append((s_end, dwell))
-                            last_stop_s = s_end
-                            signal_stops += 1
-                            signal_delay_s += dwell
-                elif is_left and rng.random() < min(0.85, 0.55 * sig_mult):
+                        v_cap[max(0, j_idx - 1) : j_idx + 1] = np.minimum(v_cap[max(0, j_idx - 1) : j_idx + 1], v_roll)
+                elif same_crossing:
+                    pass  # the far side of a crossing whose light has already let the driver through
+                elif seg.has_signal:
+                    # The turn at a wide crossing often comes at its far carriageway, the wait before the first
+                    turn_deg, k = seg.signed_turn_deg, seg_idx + 1
+                    while k < len(route.segments) - 1 and seg_s_bounds[k][1] - s_end < _ONE_CROSSING_M:
+                        turn_deg += route.segments[k].signed_turn_deg
+                        k += 1
+                    clock = start_time + timedelta(seconds=float(eta_s_grid[j_idx]))
+                    p_stop, wait_s = _light_stop_chance_and_wait(
+                        seg_style, seg.highway_type, light_gap_m, 0.0 if is_hwy else turn_deg, j_cong,
+                        None if forced_traffic is not None else clock.hour + clock.minute / 60.0,
+                    )
+                    if rng.random() < min(0.95, p_stop * max(0.0, float(profile_sig_mult))):
+                        cv_sig = max(0.25, seg_style.stop_dwell_std_s / max(seg_style.stop_dwell_mean_s, 1.0))
+                        dwell = _sample_dwell_lognormal(wait_s * dw_mult, cv_sig, 3.0, 150.0, rng)
+                        if j_cong > 0.08:
+                            dwell += _sample_dwell_lognormal(3.8 * j_cong * dw_mult, 0.45, 0.0, 18.0, rng)
+                        stops.append((s_end, dwell))
+                        last_stop_s = s_end
+                        signal_stops += 1
+                        signal_delay_s += dwell
+                elif is_left and rng.random() < min(0.60, 0.22 * sig_mult):
                     # Unsignalized left turn across opposing traffic (right-skewed gap acceptance)
-                    dwell = _sample_dwell_lognormal((8.5 + 5.5 * j_cong) * dw_mult, 0.50, 3.0, 34.0, rng)
+                    dwell = _sample_dwell_lognormal((14.0 + 5.5 * j_cong) * dw_mult, 0.80, 3.0, 60.0, rng)
                     stops.append((s_end, dwell))
                     last_stop_s = s_end
                     turn_stops += 1
                     turn_delay_s += dwell
-                elif is_right and rng.random() < min(0.45, 0.18 * sig_mult):
-                    dwell = _sample_dwell_lognormal((3.5 + 1.5 * j_cong) * dw_mult, 0.45, 1.5, 13.0, rng)
+                elif is_right and rng.random() < min(0.30, 0.09 * sig_mult):
+                    dwell = _sample_dwell_lognormal((10.0 + 3.0 * j_cong) * dw_mult, 0.80, 2.0, 40.0, rng)
                     stops.append((s_end, dwell))
                     last_stop_s = s_end
                     turn_stops += 1
@@ -1012,6 +1070,7 @@ def synthesize_drive_cycle(
     a = 0.0
     eta = 0.0
     dwell_rem = 2.0
+    launch = 1.0  # how briskly the driver pulls away this time
     stop_ptr = 0
     lead = VirtualLeadVehicle()
     idm_steps = 0
@@ -1066,6 +1125,7 @@ def synthesize_drive_cycle(
             a = 0.0
             lead.active = False
             dwell_rem = next_dwell
+            launch = float(np.clip(rng.lognormal(0.0, _LAUNCH_SPREAD), 0.5, 1.8))
             stop_ptr += 1
             continue
 
@@ -1141,10 +1201,12 @@ def synthesize_drive_cycle(
             # Physical uphill gravity pull + summer thermal/altitude derating + power-limited launch
             g_pull = 9.81 * max(0.0, local_grade_pct / 100.0)
             therm_acc_mult = (1.0 + 0.55 * local_therm) if tow_frac > 0.02 else 1.0
-            a_nom_eff = max(0.25, eff_style.nominal_accel_mps2 * cold_fac - g_pull * 0.45 * max(1.0, grade_load_factor) * tow_climb_var * therm_acc_mult)
+            a_nom_eff = max(0.25, eff_style.nominal_accel_mps2 * launch * cold_fac - g_pull * 0.45 * max(1.0, grade_load_factor) * tow_climb_var * therm_acc_mult)
             if creep_approach_cap is not None:
                 a_nom_eff = min(a_nom_eff, 0.85)
-            a_free = a_nom_eff * (1.0 - ratio**4)
+            # Gentler with speed on the way up; the small corrections that hold a cruising speed stay as brisk
+            halves_at, left = _PULL_ON_FREEWAYS if local_is_hwy else _PULL_ON_STREETS
+            a_free = a_nom_eff * min(1.0 - ratio**4, max(left, 1.0 / (1.0 + v / halves_at)))
             if v < 3.0 and v_target > 6.0 and tow_frac <= 0.02:
                 a_free = min(eff_style.max_accel_mps2 * cold_fac, a_free * 1.15)
             # Cap acceleration by realistic powertrain peak wheel power (critical under heavy towing)
@@ -1229,6 +1291,7 @@ def synthesize_drive_cycle(
             a = 0.0
             lead.active = False
             dwell_rem = next_dwell
+            launch = float(np.clip(rng.lognormal(0.0, _LAUNCH_SPREAD), 0.5, 1.8))
             stop_ptr += 1
 
         s = s_next

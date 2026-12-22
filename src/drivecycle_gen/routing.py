@@ -244,6 +244,46 @@ def _node_is_stop_sign(node_highway: Any) -> bool:
     return bool(_STOP_SIGN_RE.search(str(node_highway or "").lower()))
 
 
+def _ends_at_stop_sign(edge: dict[str, Any], end_node_highway: Any) -> bool:
+    """Whether a driver who reaches the end of this piece of street has a stop sign there, and no traffic light."""
+    if "traffic_signals" in str(end_node_highway or "").lower():
+        return False
+    return bool(edge.get("stop_sign")) or _node_is_stop_sign(end_node_highway)
+
+
+def _place_stop_signs(G: nx.MultiDiGraph, signs: list[tuple[float, float, str]]) -> int:
+    """Mark the pieces of street that end at one of these stop signs (lat, lon, direction tag); returns how many.
+
+    On the map a stop sign is a point of the street a few metres before the crossing. The street graph only keeps
+    crossings, so nine signs in ten were lost. The point is still there in the shape of the street. It counts for
+    the driver whose way ends at the crossing next to it and, where the map says which way the sign faces, only
+    if that agrees: on 213 real passes of a sign that faced the other way, no car slowed below 10 mph.
+    """
+    facing = {(round(lon, 7), round(lat, 7)): direction for lat, lon, direction in signs}
+    placed = 0
+    for _, _, data in G.edges(data=True):
+        geom = data.get("geometry")
+        if geom is None or not hasattr(geom, "coords"):
+            continue
+        pts = [(float(x), float(y)) for x, y in geom.coords]
+        found = [(k, facing[key]) for k in range(1, len(pts) - 1) if (key := (round(pts[k][0], 7), round(pts[k][1], 7))) in facing]
+        if not found:
+            continue
+        done_m = [0.0]
+        for a, b in zip(pts[:-1], pts[1:]):
+            done_m.append(done_m[-1] + _haversine_m(a[1], a[0], b[1], b[0]))
+        for k, direction in found:
+            if done_m[k] <= 0.5 * done_m[-1]:
+                continue  # it stands at the start of this piece, for drivers who come the other way
+            backwards = data.get("reversed")
+            if direction in ("forward", "backward") and isinstance(backwards, bool) and (direction == "backward") != backwards:
+                continue
+            data["stop_sign"] = True
+            placed += 1
+            break
+    return placed
+
+
 # A waypoint further than this from every road of a region's street graph is outside the region
 _MAX_SNAP_DISTANCE_M = 25_000.0
 _ROUTE_WEIGHTS = ("travel_time", "length")
@@ -503,7 +543,7 @@ class OSMnxRouteProvider(RouteProvider):
         self.cost_config = cost_config or RoutingCostConfig()
         self.use_turn_and_signal_penalties = use_turn_and_signal_penalties
         self._graphs: dict[str, nx.MultiDiGraph] = {}
-        self._adj_cache: dict[int, tuple[dict[Any, tuple[float, float, bool, bool]], dict[Any, list[tuple[Any, float, str, float, float]]]]] = {}
+        self._adj_cache: dict[int, tuple[dict[Any, tuple[float, float, bool]], dict[Any, list[tuple[Any, float, str, float, float, bool]]]]] = {}
         self._vmax_cache: dict[int, float] = {}
         self._route_cache: dict[tuple[str, str, str, str], Route] = {}
         if graph is not None:
@@ -526,7 +566,7 @@ class OSMnxRouteProvider(RouteProvider):
         "https://maps.mail.ru/osm/tools/overpass/api",
     )
 
-    def _run_with_overpass_mirrors(self, fn: Any, single_tile: bool = False) -> nx.MultiDiGraph:
+    def _run_with_overpass_mirrors(self, fn: Any, single_tile: bool = False) -> Any:
         """Execute an OSMnx download function, failing over across public Overpass mirrors."""
         import osmnx as ox
 
@@ -588,6 +628,38 @@ class OSMnxRouteProvider(RouteProvider):
         )
         return G
 
+    def _stop_signs(self, region: RegionSpec, force_download: bool = False) -> list[tuple[float, float, str]]:
+        """The stop signs of a region (lat, lon, direction tag), kept in a small file next to its street graph.
+
+        Without them the streets can still be driven, so a map server that does not answer is no error: the signs are
+        asked for again the next time the program starts.
+        """
+        path = self.cache_dir / f"{region.name}_stop_signs.json"
+        kept = None if force_download else read_json_cache(path)
+        if isinstance(kept, list):
+            return [(float(lat), float(lon), str(direction)) for lat, lon, direction in kept]
+
+        def download(ox: Any) -> list[tuple[float, float, str]]:
+            try:
+                found = ox.features_from_bbox((region.west, region.south, region.east, region.north), {"highway": "stop"})
+            except ox._errors.InsufficientResponseError as exc:
+                if "No matching features" in str(exc):
+                    return []
+                raise  # a server that is busy or broken gives the same kind of error
+            facing = found["direction"] if "direction" in found.columns else [None] * len(found)
+            return [
+                (float(p.y), float(p.x), d if d in ("forward", "backward") else "")
+                for p, d in zip(found.geometry, facing)
+                if p.geom_type == "Point"
+            ]
+
+        try:
+            signs = self._run_with_overpass_mirrors(download)
+        except MapDownloadError:
+            return []
+        write_json_cache(path, signs)
+        return signs
+
     def ensure_graph(self, region: RegionSpec, force_download: bool = False) -> nx.MultiDiGraph:
         """Load cached GraphML for a region, downloading from OpenStreetMap if absent."""
         if "__injected__" in self._graphs:
@@ -629,6 +701,8 @@ class OSMnxRouteProvider(RouteProvider):
         G = _largest_connected_part(G)
         if not self._has_travel_times(G):
             G = self._enrich_graph_speeds(G)
+        if not self._is_corridor_region(region):  # a corridor's graph has the main roads only
+            _place_stop_signs(G, self._stop_signs(region, force_download))
         self._graphs[region.name] = G
         return G
 
@@ -667,28 +741,27 @@ class OSMnxRouteProvider(RouteProvider):
 
     def _build_fast_adjacency(
         self, G: nx.MultiDiGraph
-    ) -> tuple[dict[Any, tuple[float, float, bool, bool]], dict[Any, list[tuple[Any, float, str, float, float]]]]:
+    ) -> tuple[dict[Any, tuple[float, float, bool]], dict[Any, list[tuple[Any, float, str, float, float, bool]]]]:
         """Pre-index node attributes and outgoing edges for fast turn- & signal-penalized A*."""
         gid = id(G)
         if gid in self._adj_cache:
             return self._adj_cache[gid]
 
-        nodes_info: dict[Any, tuple[float, float, bool, bool]] = {}
+        nodes_info: dict[Any, tuple[float, float, bool]] = {}
         for n, d in G.nodes(data=True):
             hw_node = str(d.get("highway", "")).lower()
             nodes_info[n] = (
                 float(d["y"]),
                 float(d["x"]),
                 "traffic_signals" in hw_node,
-                _node_is_stop_sign(hw_node),
             )
 
-        adj: dict[Any, list[tuple[Any, float, str, float, float]]] = {}
+        adj: dict[Any, list[tuple[Any, float, str, float, float, bool]]] = {}
         vmax = 0.0
         bonus = min(1.0, max(0.05, float(self.cost_config.freeway_bonus_factor)))
         for u in G.nodes:
-            lat_u, lon_u, _, _ = nodes_info[u]
-            out_list: list[tuple[Any, float, str, float, float]] = []
+            lat_u, lon_u, _ = nodes_info[u]
+            out_list: list[tuple[Any, float, str, float, float, bool]] = []
             for v, edge_dict in G[u].items():
                 best_edge = min(edge_dict.values(), key=lambda d: float(d.get("travel_time", d.get("length", 1e9))))
                 tt = float(best_edge.get("travel_time", 0.0))
@@ -696,9 +769,9 @@ class OSMnxRouteProvider(RouteProvider):
                 if tt <= 0.0:
                     spd = float(best_edge.get("speed_mps") or parse_maxspeed_mps(best_edge.get("maxspeed"), hw))
                     tt = max(1.0, float(best_edge.get("length", 10.0))) / max(spd, 1.0)
-                lat_v, lon_v, _, _ = nodes_info[v]
+                lat_v, lon_v, _ = nodes_info[v]
                 b_in, b_out = _edge_entry_exit_bearings(lat_u, lon_u, lat_v, lon_v, best_edge.get("geometry"))
-                out_list.append((v, tt, hw, b_in, b_out))
+                out_list.append((v, tt, hw, b_in, b_out, _ends_at_stop_sign(best_edge, G.nodes[v].get("highway"))))
                 # Fastest way the search can cover ground on this edge (the freeway bonus shortens its cost)
                 vmax = max(vmax, _haversine_m(lat_u, lon_u, lat_v, lon_v) / max(tt * (bonus if hw == "motorway" else 1.0), 1e-6))
             adj[u] = out_list
@@ -716,7 +789,7 @@ class OSMnxRouteProvider(RouteProvider):
     ) -> tuple[list[Any], dict[tuple[Any, Any, Any], tuple[float, float]]]:
         """Edge-state A* shortest path with stochastic per-intersection signal delays & turn penalties."""
         nodes_info, adj = self._build_fast_adjacency(G)
-        dest_lat, dest_lon, _, _ = nodes_info[dest_node]
+        dest_lat, dest_lon, _ = nodes_info[dest_node]
         cos_ref = math.cos(math.radians(dest_lat))
         # The straight-line heuristic must never overestimate: divide by the fastest edge of this graph
         # (at least 38 m/s), not by a fixed 38 m/s that a 160 km/h road exceeds
@@ -724,7 +797,7 @@ class OSMnxRouteProvider(RouteProvider):
         cfg = self.cost_config
 
         def h_sec(n: Any) -> float:
-            la, lo, _, _ = nodes_info[n]
+            la, lo, _ = nodes_info[n]
             dy = (la - dest_lat) * 111_132.0
             dx = (lo - dest_lon) * 111_320.0 * cos_ref
             return math.hypot(dx, dy) * inv_vmax
@@ -735,13 +808,13 @@ class OSMnxRouteProvider(RouteProvider):
         g_score: dict[tuple[Any, Any], float] = {start_state: 0.0}
         parent: dict[tuple[Any, Any], tuple[Any, Any] | None] = {start_state: None}
         tie = 0
-        pq: list[tuple[float, int, float, Any, Any, float, str]] = [
-            (h_sec(orig_node), tie, 0.0, None, orig_node, 0.0, "")
+        pq: list[tuple[float, int, float, Any, Any, float, str, bool]] = [
+            (h_sec(orig_node), tie, 0.0, None, orig_node, 0.0, "", False)
         ]
 
         goal_state: tuple[Any, Any] | None = None
         while pq:
-            _, _, g_cur, prev_n, u, prev_exit_brg, prev_hw = heapq.heappop(pq)
+            _, _, g_cur, prev_n, u, prev_exit_brg, prev_hw, u_stop = heapq.heappop(pq)
             state = (prev_n, u)
             if g_cur > g_score.get(state, float("inf")) + 1e-9:
                 continue
@@ -749,8 +822,8 @@ class OSMnxRouteProvider(RouteProvider):
                 goal_state = state
                 break
 
-            _, _, u_sig, u_stop = nodes_info[u]
-            for v, tt, hw, b_in, b_out in adj.get(u, ()):
+            _, _, u_sig = nodes_info[u]
+            for v, tt, hw, b_in, b_out, v_stop in adj.get(u, ()):
                 step_cost = tt * (cfg.freeway_bonus_factor if hw == "motorway" else 1.0)
                 if prev_n is not None:
                     tkey = (prev_n, u, v)
@@ -768,7 +841,7 @@ class OSMnxRouteProvider(RouteProvider):
                     g_score[nxt_state] = ng
                     parent[nxt_state] = state
                     tie += 1
-                    heapq.heappush(pq, (ng + h_sec(v), tie, ng, u, v, b_out, hw))
+                    heapq.heappush(pq, (ng + h_sec(v), tie, ng, u, v, b_out, hw, v_stop))
 
         if goal_state is None:
             raise nx.NetworkXNoPath(f"No path between {orig_node} and {dest_node}")
@@ -890,7 +963,7 @@ class OSMnxRouteProvider(RouteProvider):
 
             end_node_hw = str(G.nodes[v].get("highway", "")).lower()
             has_signal = "traffic_signals" in end_node_hw
-            has_stop_sign = _node_is_stop_sign(end_node_hw)
+            has_stop_sign = _ends_at_stop_sign(data, end_node_hw)
             sig_pen_s = 0.0
             turn_pen_s = 0.0
             if i + 1 < len(entry_bearings):
