@@ -210,6 +210,9 @@ def _dc_plug(body: dict[str, Any]) -> Any:
     return plug if plug in ("ccs", "nacs") else "any"
 
 
+# A crash, breakdown or roadworks that costs less than this is not worth a word in the results
+_NOTABLE_DELAY_MIN = 5.0
+
 # Stops the simulator places by itself. One without a station behind it is made up.
 _PLANNED_STOP_PURPOSES = ("road_trip_stop", "overnight_hotel", "bev_en_route_dc_fast", "bev_low_range_dc_fast", "refuel_stop")
 
@@ -220,6 +223,11 @@ def _speed_settings(body: dict[str, Any]) -> tuple[float | None, float | None]:
         _num(body, "cruise_over_mph", None, lo=CRUISE_OVER_MPH_RANGE[0], hi=CRUISE_OVER_MPH_RANGE[1]),
         _num(body, "passing_boost_mph", None, lo=PASSING_BOOST_MPH_RANGE[0], hi=PASSING_BOOST_MPH_RANGE[1]),
     )
+
+
+def _disruptions(body: dict[str, Any]) -> str:
+    """Whether the drive can meet crashes, breakdowns and roadworks; anything but "none" means it can."""
+    return "none" if body.get("disruptions") == "none" else "typical"
 
 
 def _cli_tail(
@@ -246,6 +254,8 @@ def _cli_tail(
         tail += f" --cruise-over-mph {round(cruise_over, 2):g}"
     if passing_boost is not None:
         tail += f" --passing-boost-mph {round(passing_boost, 2):g}"
+    if _disruptions(body) == "none":
+        tail += " --disruptions none"
     notes: list[str] = list(extra_notes)
     if trailer_lbs:
         notes.append(f"trailer {trailer_lbs:.0f} lb ({trailer_type}): its aerodynamic drag")
@@ -370,6 +380,7 @@ def serialize_schedule_for_ui(
     refuel_all: list[int] = []
     stops_out: list[dict[str, Any]] = []
     ran_empty: list[dict[str, Any]] = []
+    traffic_delays: list[dict[str, Any]] = []
     elevation_substitute: str | None = None
 
     cum_dist_km = 0.0
@@ -423,6 +434,11 @@ def serialize_schedule_for_ui(
                 )
             else:
                 seen_leg_pairs.add(leg_pair)
+            traffic_delays += [
+                {"kind": d["kind"], "at_km": round(cum_dist_km + d["at_km"], 1), "near": d["near"], "delay_min": d["delay_min"]}
+                for d in cyc.metadata.get("disruptions", [])
+                if d["delay_min"] >= _NOTABLE_DELAY_MIN
+            ]
             elevation_substitute = elevation_substitute or cyc.metadata.get("elevation_substitute")
             if emit_map_segs:
                 for coords, c_idx in map_segs:
@@ -717,6 +733,7 @@ def serialize_schedule_for_ui(
         "summary": summary,
         "destination_name": destination_name,
         "ran_empty": ran_empty,
+        "traffic_delays": traffic_delays,
         "station_search": sched.manifest.ground_truth.get("station_search"),
         "elevation_substitute": elevation_substitute,
         "legs": leg_records,
@@ -1136,6 +1153,7 @@ class _StudioState:
                         style=style_name,
                         cruise_over_mph=cruise_over,
                         passing_boost_mph=passing_boost,
+                        disruptions=_disruptions(body),
                         traffic=traffic_val,
                         weather=weather_mode,
                         weather_condition=condition,
@@ -1168,6 +1186,7 @@ class _StudioState:
                             style=style_name,
                             cruise_over_mph=cruise_over,
                             passing_boost_mph=passing_boost,
+                            disruptions=_disruptions(body),
                             traffic=traffic_val,
                             weather=weather_mode,
                             weather_condition=condition,
@@ -1249,6 +1268,7 @@ class _StudioState:
                 trailer_type=trailer_type,  # type: ignore[arg-type]
                 weather_condition=condition,
                 vehicle=vspec,
+                disruptions=_disruptions(body),
             )
         if progress is not None:
             progress.report(94.0, "Serializing drive cycle telemetry…", force=True)
@@ -1374,6 +1394,7 @@ class _StudioState:
                 style=style_name,
                 cruise_over_mph=cruise_over,
                 passing_boost_mph=passing_boost,
+                disruptions=_disruptions(body),
                 traffic=rt_traffic,
                 weather=weather_mode,
                 weather_condition=condition,

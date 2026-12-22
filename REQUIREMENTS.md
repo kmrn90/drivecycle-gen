@@ -23,7 +23,7 @@ Each trip outputs aligned, fixed-step time-series arrays (default `0.05 s` / `20
 ## 2. Core Layers
 
 * **Hybrid Routing (`routing.py`, `elevation.py`):** Cached `OSMnx` street/corridor graphs with stochastic signal and turn penalties plus cached `OSRM` global routing, enriched with `OpenTopoData` DEM elevation and AASHTO grade caps.
-* **Kinematics & Traffic (`kinematics.py`, `traffic.py`):** `calm`, `moderate`, `aggressive`, and `sample`/`mixed` styles with curvature lateral-accel limits, ETA-aware directional bottlenecks, aperiodic Markov + OU car-following, and physical validation checks (`vel >= 0`, `accel == dv/dt`, bounded jerk/grade).
+* **Kinematics & Traffic (`kinematics.py`, `traffic.py`, `expressways.py`):** `calm`, `moderate`, `aggressive`, and `sample`/`mixed` styles with curvature lateral-accel limits, ETA-aware directional bottlenecks, expressway congestion by city and hour, simulated crashes and roadworks (optional), aperiodic Markov + OU car-following, and physical validation checks (`vel >= 0`, `accel == dv/dt`, bounded jerk/grade).
 * **Multi-Day Scheduler (`scheduler.py`, `personas.py`):** Chronological trip + parked/soak timelines with wall-clock timestamps, plug-in cadences, range-triggered stops, overnight hotels, multi-core fleets, and separated `ground_truth` vs. observable fields.
 * **Weather & Friction (`weather.py`):** Public-domain NASA POWER historical hourly weather, offline NOAA monthly climatology, optional Open-Meteo archive, elevation lapse rate (`-6.5 degC / 1000 m`), cold-soak moderation, and surface friction presets.
 * **Reproducibility & Licensing:** Deterministic per-scenario seeding; MIT codebase with permissive dependencies and ODbL 1.0 OpenStreetMap attribution.

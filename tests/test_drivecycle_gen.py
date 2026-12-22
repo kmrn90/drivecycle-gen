@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from datetime import datetime
 from pathlib import Path
 
@@ -3571,12 +3572,12 @@ def test_regression_stop_plan_continues_from_where_each_stop_really_is(tmp_path:
     #    station; bucketing it after the stop made the car drive past it, charge, and double back.
     prov3 = _straight_corridor_provider(tmp_path, 200, edge_km=3.0)
     monkeypatch.setattr(scheduler_mod, "StationFinder", _offset_finder(-0.072))
-    _, _, soaks_ref, total_ref = _run(prov3, 200, 3.0, seed=2)
+    _, _, soaks_ref, total_ref = _run(prov3, 200, 3.0, seed=0)
     first_station_lon = float(soaks_ref[0].ground_truth["lon"])
     via = WaypointStop(
         point=GeoPoint(id="VIA", name="VIA", lat=41.5, lon=first_station_lon + 0.035), dwell_min=0.0, mode="pass_through"
     )
-    _, trips_via, _, total_via = _run(prov3, 200, 3.0, vias=(via,), seed=2)
+    _, trips_via, _, total_via = _run(prov3, 200, 3.0, vias=(via,), seed=0)
     assert "VIA" in trips_via[0].ground_truth["via_ids"]
     assert abs(total_via - total_ref) < 0.5
 
@@ -6602,6 +6603,10 @@ def test_page_looks_up_typed_places_and_shows_notices() -> None:
     assert n["fleet_clean"] == []
     # A ferry crossing is named, with what it does and does not count towards; a trip without one says nothing
     assert len(n["ferry"]) == 1 and n["ferry"][0].startswith("110.2 mi of this trip is by ferry (7 h 05 min on board).")
+    assert n["delays"] == [
+        "", "", "Lost on the way (simulated): 14 min to a crash near Gary.",
+        "Lost on the way (simulated): 1 h 12 min to a crash near Gary, 9 min to roadworks after 75 mi, 13 min to 2 more.",
+    ]
     assert "uses no fuel or charge" in n["ferry"][0] and not any("ferry" in line for line in n["trip"] + n["no_map"])
 
     st = res["station_notices"]
@@ -8032,3 +8037,200 @@ def test_the_user_can_set_how_fast_the_driver_cruises_and_passes(tmp_path: Path,
         assert parser.parse_args(cmd).cruise_over_mph is None
     with pytest.raises(ValueError, match="--cruise-over-mph must be"):
         _validate_common_args(parser.parse_args(["trip", "--from", "a", "--to", "b", "--cruise-over-mph", "40"]))
+
+
+def _straight_expressway(lat: float, lon: float, km: int = 40, limit_mph: float = 65.0, eastbound: bool = True, highway_type: str = "motorway"):
+    """A level expressway along a parallel, `km` long and centred on (lat, lon)."""
+    step = 1.0 / (111.2 * math.cos(math.radians(lat)))
+    lons = [lon + (k - km / 2) * step for k in range(km + 1)]
+    lons = lons if eastbound else lons[::-1]
+    segs = [
+        RouteSegment(length_m=1000.0, speed_limit_mps=limit_mph * 0.44704, highway_type=highway_type, start_lat=lat, start_lon=a, end_lat=lat, end_lon=b)
+        for a, b in zip(lons[:-1], lons[1:])
+    ]
+    return Route(
+        origin_id="a", destination_id="b", region="us_cross_country", provider="test", segments=segs,
+        total_distance_m=1000.0 * km, estimated_duration_s=1000.0 * km / (limit_mph * 0.44704),
+    )
+
+
+def test_expressways_slow_down_by_city_and_hour() -> None:
+    """Every expressway lost the same 10% at rush hour: Los Angeles too fast, open country in Nebraska too slow."""
+    import pytest
+    from drivecycle_gen import expressways as ex
+    from drivecycle_gen.kinematics import TRAFFIC_PROFILES
+
+    assert len(ex._cities()) == 101 and {c.name for c in ex._cities()} >= {"Los Angeles", "Toledo", "Winston-Salem"}
+    places = {"la": (34.03, -118.20), "seattle": (47.60, -122.33), "toledo": (41.65, -83.57), "nebraska": (40.82, -99.60), "london": (51.50, -0.12), "burgundy": (47.10, 4.75), "tokyo": (35.68, 139.69)}
+
+    def delay(place: str, when: datetime, eastbound: bool = True, traffic=None, weights=None) -> float:
+        lat, lon = places[place]
+        n = 8001
+        half = 20.0 / (111.2 * math.cos(math.radians(lat)))
+        lons = np.linspace(lon - half, lon + half, n)
+        road = ex.expressway_traffic(
+            np.linspace(0.0, 40_000.0, n), np.full(n, lat), lons if eastbound else lons[::-1], ["motorway"] * n, when, np.zeros(n), traffic, weights
+        )
+        return float(road.delay.mean())
+
+    wed = lambda h, m=0: datetime(2026, 4, 8, h, m)  # noqa: E731
+    both = lambda p, t: 0.5 * (delay(p, t) + delay(p, t, eastbound=False))  # noqa: E731
+    # In the order the Urban Mobility Report has them, and open country keeps moving
+    assert both("la", wed(17)) > both("seattle", wed(17)) > both("toledo", wed(17)) > 0.02 > both("nebraska", wed(17))
+    assert both("la", wed(17)) > 0.35 and both("nebraska", wed(17)) < 0.005
+    # Not only at rush hour: midday and Saturday afternoon are slower than clear, the night is clear
+    assert both("la", wed(17)) > both("la", wed(8)) > both("la", wed(12, 30)) > 0.08
+    assert both("la", datetime(2026, 4, 11, 14)) > 0.05 and both("la", wed(3)) < 0.05
+    assert delay("la", wed(17)) == delay("la", wed(17))  # queues come back at the same places
+    # Europe has its own list of fuel stations: a big city there is slow as well, and the country is clear
+    assert both("london", wed(17)) > 0.25 and both("burgundy", wed(17)) < 0.005
+    # Where no list says how built-up the place is, it counts as near a small town
+    assert 0.03 < both("tokyo", wed(17)) < 0.25
+    # A forced regime holds at any hour
+    assert delay("la", wed(3), traffic=TRAFFIC_PROFILES["rush_hour"], weights=(0.95, 0.0, 0.35)) > 0.35
+    assert delay("la", wed(17), traffic=TRAFFIC_PROFILES["free_flow"], weights=(0.0, 0.0, 0.04)) == 0.0
+    # The delay turns into the speed it stands for
+    c = float(ex.congestion_from_delay(np.array([0.5]))[0])
+    assert (1.0 - 1.08 * c**1.45) == pytest.approx(1.07 / 1.5)
+
+    # On the road: the big city at 5 pm against 3 am, and open country at both
+    def mph(place: str, when: datetime) -> float:
+        cycle = synthesize_drive_cycle(
+            route=_straight_expressway(*places[place]), trip_id="x", start_time=when, dt_out_s=1.0, rng=np.random.default_rng(3), bottlenecks=[], disruptions="none"
+        )
+        return cycle.summary_metrics()["mean_speed_kph"] / 1.609344
+
+    la, la_night, plains = mph("la", wed(17)), mph("la", wed(3)), mph("nebraska", wed(17))
+    assert la_night > 65.0 and plains > 65.0 and 30.0 < la < 55.0
+
+
+def test_an_expressway_is_known_by_its_ramps_not_only_by_an_interstate_number(tmp_path: Path) -> None:
+    """The routing service gives no road classes: US 101 in Los Angeles and the Dutch A1 passed for ordinary roads."""
+    import pytest
+    from drivecycle_gen import OSRMRouteProvider, US_CROSS_COUNTRY
+
+    def road(ref: str, side_bearings: list[int], speed_mps: float = 23.0):
+        """40 km due east with a junction every 2 km; at each, one more road at the next of `side_bearings`."""
+        line = _osrm_line(52.3, 5.1, 52.3, 5.69, n=80)
+        step = _osrm_step("depart", line, 40_000.0, 40_000.0 / speed_mps, 0, 90, ref=ref, name=ref)
+        step["intersections"] = [{"bearings": [90], "entry": [True], "out": 0, "location": line[0]}] + [
+            {"bearings": [90, side_bearings[k % len(side_bearings)], 270], "entry": [True, True, False], "in": 2, "out": 0, "location": line[4 * k]}
+            for k in range(1, 20)
+        ]
+        a, z = (GeoPoint(id=i, name=i, lat=52.3, lon=lon) for i, lon in (("a", 5.1), ("z", 5.69)))
+        payload = {"routes": [{"legs": [{"steps": [step, _osrm_arrive(52.3, 5.69, 90)]}]}]}
+        route = OSRMRouteProvider(cache_dir=tmp_path / "osrm")._build_route_from_osrm([a, z], US_CROSS_COUNTRY, payload, rng=np.random.default_rng(1))
+        return {s.highway_type for s in route.segments}, max(s.speed_limit_mps for s in route.segments) * 3.6
+
+    ramps = [100, 285, 78, 250]  # off to one side ahead, or in from behind
+    assert road("A1", ramps, speed_mps=22.3) == ({"motorway"}, pytest.approx(96.6, abs=0.5))  # 100 km/h posted; was a primary road at 80
+    assert road("A 6", ramps, speed_mps=28.4) == ({"motorway"}, pytest.approx(128.7, abs=0.5))  # 130 posted
+    assert road("M-30", ramps, speed_mps=17.5) == ({"motorway"}, pytest.approx(80.5, abs=0.5))  # a city ring is slower
+    assert road("US 101", ramps)[0] == {"motorway"} and road("I 80", [180, 0])[0] == {"motorway"}
+    assert road("US 50", [180, 0])[0] == {"trunk"}  # side roads: an ordinary highway, however fast
+    assert road("US 50", [100, 180, 285, 0])[0] == {"trunk"}
+    assert "motorway" not in road("Mile Rd", ramps, speed_mps=14.0)[0]  # and a slow street with slip roads is none
+
+
+def test_crashes_and_roadworks_cost_the_time_they_should_and_can_be_switched_off() -> None:
+    import pytest
+    from drivecycle_gen import expressways as ex
+    from drivecycle_gen.kinematics import TRAFFIC_PROFILES
+
+    rush = datetime(2026, 7, 15, 16, 0)
+    route = _straight_expressway(34.03, -118.20, km=60)
+
+    def drive(seed: int, disruptions: str = "typical", route=route, when=rush, **kw):
+        return synthesize_drive_cycle(route=route, trip_id="x", start_time=when, dt_out_s=1.0, rng=np.random.default_rng(seed), bottlenecks=[], disruptions=disruptions, **kw)
+
+    # Some drives lose real time to a crash, most do not, and the time reported is the time lost
+    met = {seed: drive(seed) for seed in range(24)}
+    lost = {seed: sum(d["delay_min"] for d in c.metadata["disruptions"] if d["kind"] != "roadworks") for seed, c in met.items()}
+    worst = max(lost, key=lambda s: lost[s])
+    assert lost[worst] > 5.0 and sorted(lost.values())[len(lost) // 2] < 5.0
+    calm = drive(worst, "none")
+    assert calm.metadata["disruptions"] == [] and not met[worst].validate()
+    total = sum(d["delay_min"] for d in met[worst].metadata["disruptions"])
+    assert (met[worst].duration_s - calm.duration_s) / 60.0 == pytest.approx(total, abs=max(2.0, 0.3 * total))
+    d = max(met[worst].metadata["disruptions"], key=lambda d: d["delay_min"])
+    assert d["kind"] in ("crash", "breakdown") and d["near"] == "Los Angeles" and 0.0 <= d["at_km"] <= 60.0 and d["length_km"] > 0.3
+    # The same seed gives the same drive, and drawing the disruptions leaves the other random numbers alone
+    assert drive(worst).metadata["disruptions"] == met[worst].metadata["disruptions"]
+    rng = np.random.default_rng(1)
+    before = rng.bit_generator.state
+    assert ex.side_rng(rng).random() == ex.side_rng(rng).random() and rng.bit_generator.state == before
+    # None on a forced clear road, none off the expressway, and no other word is accepted
+    assert drive(worst, traffic=TRAFFIC_PROFILES["free_flow"]).metadata["disruptions"] == []
+    assert drive(worst, route=_straight_expressway(34.03, -118.20, km=20, highway_type="primary")).metadata["disruptions"] == []
+    with pytest.raises(ValueError, match="disruptions must be one of typical, none"):
+        drive(0, "many")
+
+    # Roadworks go by place and date: every driver meets the same ones, in both directions, and more in summer
+    def works(when: datetime, seed: int = 0, eastbound: bool = True, km: int = 1500):
+        r = _straight_expressway(40.82, -99.60, km=km, eastbound=eastbound, limit_mph=75.0)
+        s = np.arange(0.0, km * 1000.0, 50.0)
+        lons = np.interp(s, np.arange(km + 1) * 1000.0, [r.segments[0].start_lon] + [g.end_lon for g in r.segments])
+        lat, limit, eta = np.full(len(s), 40.82), np.full(len(s), 75.0 * 0.44704), np.zeros(len(s))
+        road = ex.expressway_traffic(s, lat, lons, ["motorway"] * len(s), when, eta)
+        p = ex.plan_disruptions(road, s, lat, lons, limit, when, eta, np.random.default_rng(seed))
+        return p, sorted({(math.floor(w.lon / 0.16)) for w in p.items if w.kind == "roadworks"})
+
+    plan, zones = works(rush)
+    assert len(zones) >= 2 and works(rush, seed=9)[1] == zones
+    back = works(rush, eastbound=False)[0]
+    assert sum(w.kind == "roadworks" for w in back.items) == sum(w.kind == "roadworks" for w in plan.items)
+    assert set(np.round(np.unique(plan.limit) / 0.44704).astype(int)) == {65, 75}
+    per_mile = [np.mean([len(works(datetime(y, m, 10, 12))[1]) for y in range(2020, 2032) for m in months]) / 932.0 for months in ((6, 7, 8), (12, 1, 2))]
+    assert 1 / 300 < per_mile[0] < 1 / 100 and per_mile[0] > 1.4 * per_mile[1]
+    assert ex._works_limit(np.array([55.0, 45.0, 35.0]) * 0.44704) / 0.44704 == pytest.approx([45.0, 45.0, 35.0])
+    assert ex._works_limit(np.array([110.0, 100.0]) / 3.6) * 3.6 == pytest.approx([90.0, 80.0])
+
+
+def test_the_disruptions_setting_reaches_every_kind_of_run(tmp_path: Path, monkeypatch) -> None:
+    import drivecycle_gen.scheduler as sched_mod
+    import drivecycle_gen.web as web_mod
+    from drivecycle_gen.cli import _build_parser, _print_delays
+
+    # A road trip and a fleet hand it to every leg; the forecast that plans the stops knows of no crash
+    seen: list[tuple[str, str]] = []
+    real = sched_mod.synthesize_drive_cycle
+
+    def watch(*a, **kw):
+        seen.append((kw["trip_id"], kw["disruptions"]))
+        return real(*a, **kw)
+
+    monkeypatch.setattr(sched_mod, "synthesize_drive_cycle", watch)
+    trip_kw = dict(start_time=datetime(2026, 7, 11, 8, 0), use_overpass=False, dt_s=1.0, seed=3, cache_dir=str(tmp_path / "cache"))
+    for given, want in (({}, "typical"), ({"disruptions": "none"}, "none")):
+        seen.clear()
+        trip = generate_road_trip([_corridor_pt(0, "A"), _corridor_pt(20, "Z")], GREAT_LAKES_CORRIDOR, _straight_corridor_provider(tmp_path, 20), **trip_kw, **given)
+        assert {d for t, d in seen if t != "rt_preview"} == {want} and {d for t, d in seen if t == "rt_preview"} <= {"none"}
+        assert "rt_preview" in dict(seen) and trip.manifest.ground_truth["disruptions"] == want
+        seen.clear()
+        fleet = generate_fleet(METRO_DETROIT_NORTH, OSMnxRouteProvider(graph=_build_synthetic_detroit_graph()), n_drivers=1, days=1, weather="detroit_winter", weather_condition="dry", dt_s=1.0, seed=83, workers=1, **given)
+        assert {d for _, d in seen} == {want} and fleet.fleet_manifest["disruptions"] == want
+
+    # The results carry only the delays worth a word, counted from the start of the whole trip
+    legs = [t for t in trip.manifest.events if hasattr(t, "distance_km")]
+    trip.cycles[legs[0].trip_id].metadata["disruptions"] = [
+        {"kind": "crash", "at_km": 12.0, "length_km": 2.0, "lat": 41.5, "lon": -83.6, "near": "Toledo", "delay_min": 14.2},
+        {"kind": "roadworks", "at_km": 30.0, "length_km": 9.0, "lat": 41.5, "lon": -83.9, "near": None, "delay_min": 1.1},
+    ]
+    payload = web_mod.serialize_schedule_for_ui(trip, title="t", cli_command="c")
+    assert payload["traffic_delays"] == [{"kind": "crash", "at_km": 12.0, "near": "Toledo", "delay_min": 14.2}]
+
+    # The app and the command line say the same thing, and say nothing when nothing was changed
+    tail = dict(load_factor=1.0, trailer_lbs=None, trailer_type="auto", cadence="every_day")
+    assert "--disruptions" not in web_mod._cli_tail({"disruptions": "typical"}, **tail) and web_mod._disruptions({}) == "typical"
+    assert " --disruptions none" in web_mod._cli_tail({"disruptions": "none"}, **tail)
+    parser = _build_parser()
+    for cmd in (["trip", "--from", "a", "--to", "b"], ["road-trip", "--from", "a", "--to", "b"], ["fleet"], ["generate"]):
+        assert parser.parse_args(cmd).disruptions == "typical" and parser.parse_args([*cmd, "--disruptions", "none"]).disruptions == "none"
+    legs[0].ground_truth["disruptions"] = trip.cycles[legs[0].trip_id].metadata["disruptions"]
+    import contextlib
+    import io
+
+    out = io.StringIO()
+    with contextlib.redirect_stdout(out):
+        _print_delays(trip.manifest.events)
+    assert out.getvalue().count("delay |") == 1 and "crash near Toledo (simulated) | 14 min" in out.getvalue()

@@ -544,6 +544,7 @@ def generate_schedule(
     style_is_baseline: bool = False,
     max_cruise_over_mph: float | None = None,
     max_passing_boost_mph: float | None = None,
+    disruptions: str = "typical",
     grade_load_factor: float = 1.0,
     vehicle: VehicleSpec | None = None,
     snap_stations: bool = True,
@@ -565,6 +566,8 @@ def generate_schedule(
 
     `max_cruise_over_mph` and `max_passing_boost_mph` are upper limits on the driver's speeds on every day,
     shift days included (see `with_speed_settings`).
+
+    `disruptions`: "typical" for crashes, breakdowns and roadworks on expressways at typical rates, or "none".
     """
     if isinstance(persona, str):
         persona = get_persona(persona)
@@ -880,6 +883,7 @@ def generate_schedule(
                         prior_soak_min=prior_soak_min,
                         init_pack_temp_c=cur_pack_temp_c,
                         prior_plugged_in=last_soak_plugged_in,
+                        disruptions=disruptions,
                     )
 
                 if cycle.metadata.get("stopped_on_empty") and vspec.vehicle_type == "bev" and replans < 4:
@@ -950,6 +954,7 @@ def generate_schedule(
                             "traffic_profile": cycle.metadata["traffic_profile"],
                             "congestion_mean": cycle.metadata["congestion_mean"],
                             "congestion_max": cycle.metadata["congestion_max"],
+                            "disruptions": cycle.metadata["disruptions"],
                             "idm_active_share": cycle.metadata["idm_active_share"],
                             "weather_condition": cycle.metadata["weather_condition"],
                             "road_friction_mu": cycle.metadata["road_friction_mu"],
@@ -1196,6 +1201,7 @@ def generate_schedule(
         events=events,
         ground_truth={
             "persona": persona.name,
+            "disruptions": disruptions,
             "persona_description": persona.description,
             "stranded_trips": stranded_trip_ids,
             "home_id": persona.home_id,
@@ -1503,6 +1509,7 @@ def _plan_vehicle_road_trip_stops(
         init_ev_frac=0.5 if is_bev else init_ev_frac,
         init_fuel_frac=1.0,
         stop_on_empty=False,
+        disruptions="none",  # nobody knows about a crash before leaving
         init_pack_temp_c=init_pack_temp_c,
         prior_plugged_in=prior_plugged_in,
         prior_soak_min=prior_soak_min,
@@ -2349,6 +2356,7 @@ def generate_road_trip(
     style: DrivingStyle | str = "moderate",
     cruise_over_mph: float | None = None,
     passing_boost_mph: float | None = None,
+    disruptions: str = "typical",
     traffic: TrafficProfile | str | None = None,
     weather: str = "climatology",
     weather_condition: WeatherCondition | str = "dry",
@@ -2622,6 +2630,7 @@ def generate_road_trip(
                         prior_soak_min=prior_soak_min_rt,
                         init_pack_temp_c=cur_pack_temp_c_rt,
                         prior_plugged_in=last_soak_plugged_rt,
+                        disruptions=disruptions,
                     )
 
                 # The plan for a long trip is made before leaving, from a forecast. When this leg would use up
@@ -2731,6 +2740,7 @@ def generate_road_trip(
                             "traffic_profile": cycle.metadata["traffic_profile"],
                             "congestion_mean": cycle.metadata["congestion_mean"],
                             "congestion_max": cycle.metadata["congestion_max"],
+                            "disruptions": cycle.metadata["disruptions"],
                             "idm_active_share": cycle.metadata["idm_active_share"],
                             "vehicle_segment": vspec.segment,
                             "vehicle_type": vspec.vehicle_type,
@@ -2984,6 +2994,7 @@ def generate_road_trip(
             "driving_style": style_obj.name,
             "cruise_over_mph": cruise_over_mph,
             "passing_boost_mph": passing_boost_mph,
+            "disruptions": disruptions,
             "grade_load_factor": grade_load_factor,
             "max_daily_drive_hours": round(max_daily_drive_s / 3600.0, 2) if max_daily_drive_s else None,
             "vehicle": vspec.model_dump(),
@@ -3062,6 +3073,7 @@ def _fleet_worker_init(
     cache_dir: str,
     max_cruise_over_mph: float | None = None,
     max_passing_boost_mph: float | None = None,
+    disruptions: str = "typical",
 ) -> None:
     """Initialize shared read-only fleet context once per worker process."""
     _FLEET_WORKER_CTX.clear()
@@ -3079,6 +3091,7 @@ def _fleet_worker_init(
             "cache_dir": cache_dir,
             "max_cruise_over_mph": max_cruise_over_mph,
             "max_passing_boost_mph": max_passing_boost_mph,
+            "disruptions": disruptions,
         }
     )
 
@@ -3116,6 +3129,7 @@ def _fleet_worker_schedule(
         style_is_baseline=True,
         max_cruise_over_mph=ctx.get("max_cruise_over_mph"),
         max_passing_boost_mph=ctx.get("max_passing_boost_mph"),
+        disruptions=ctx.get("disruptions", "typical"),
         grade_load_factor=driver_load,
         vehicle=driver_vehicle,
         dt_s=ctx["dt_s"],
@@ -3174,6 +3188,7 @@ def generate_fleet(
     towing_share: float = 0.0,
     max_cruise_over_mph: float | None = None,
     max_passing_boost_mph: float | None = None,
+    disruptions: str = "typical",
     vehicle: VehicleSpec | None = None,
     dt_s: float = 0.05,
     grade_unit: Literal["percent", "fraction"] = "percent",
@@ -3190,6 +3205,9 @@ def generate_fleet(
     `max_cruise_over_mph` and `max_passing_boost_mph` cap how fast any driver of the fleet cruises over the
     limit and speeds up to pass. Drivers who are slower anyway keep their own speeds, and the mix of calm,
     moderate and aggressive drivers is drawn as before.
+
+    `disruptions`: "typical" for crashes, breakdowns and roadworks on expressways at typical rates, or "none".
+    Every driver meets the same roadworks; crashes and breakdowns are drawn for each trip.
     """
     if n_drivers < 1:
         raise ValueError("n_drivers must be >= 1")
@@ -3445,6 +3463,7 @@ def generate_fleet(
                         str(cache_dir),
                         max_cruise_over_mph,
                         max_passing_boost_mph,
+                        disruptions,
                     ),
                     fh,
                     protocol=pickle.HIGHEST_PROTOCOL,
@@ -3527,6 +3546,7 @@ def generate_fleet(
                     style_is_baseline=True,
                     max_cruise_over_mph=max_cruise_over_mph,
                     max_passing_boost_mph=max_passing_boost_mph,
+                    disruptions=disruptions,
                     grade_load_factor=d["driver_load"],
                     vehicle=d["driver_vehicle"],
                     dt_s=dt_s,
@@ -3636,6 +3656,7 @@ def generate_fleet(
         "towing_share": round(float(towing_share), 3),
         "max_cruise_over_mph": max_cruise_over_mph,
         "max_passing_boost_mph": max_passing_boost_mph,
+        "disruptions": disruptions,
         "route_provider": route_provider.provider_name,
         "weather": eff_fleet_weather,
         "weather_requested": weather or "climatology",

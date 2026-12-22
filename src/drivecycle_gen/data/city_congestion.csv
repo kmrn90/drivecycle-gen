@@ -1,0 +1,102 @@
+city,lat,lon,travel_time_index
+Los Angeles,34.05,-118.24,1.64
+San Francisco,37.77,-122.35,1.55
+Honolulu,21.32,-157.86,1.51
+Miami,25.85,-80.24,1.45
+New York,40.75,-73.95,1.44
+Riverside,34.00,-117.35,1.44
+San Jose,37.33,-121.90,1.44
+Bridgeport,41.15,-73.30,1.44
+San Juan,18.41,-66.07,1.43
+Seattle,47.61,-122.33,1.40
+Portland,45.52,-122.66,1.40
+Chicago,41.88,-87.68,1.37
+Houston,29.76,-95.38,1.36
+Denver,39.74,-104.98,1.35
+San Diego,32.77,-117.14,1.34
+Austin,30.28,-97.73,1.34
+Charleston SC,32.85,-79.99,1.34
+Sacramento,38.58,-121.45,1.32
+Washington,38.90,-77.04,1.31
+Dallas,32.80,-96.90,1.31
+Atlanta,33.77,-84.39,1.30
+Minneapolis,44.97,-93.23,1.29
+Tampa,27.96,-82.50,1.29
+New Orleans,29.96,-90.10,1.29
+Philadelphia,39.97,-75.16,1.27
+Nashville,36.15,-86.77,1.27
+Boston,42.36,-71.07,1.26
+San Antonio,29.45,-98.50,1.26
+Stockton,37.97,-121.30,1.26
+Laredo,27.53,-99.49,1.26
+Baltimore,39.30,-76.62,1.25
+Baton Rouge,30.44,-91.13,1.25
+Phoenix,33.46,-112.07,1.24
+Detroit,42.40,-83.10,1.24
+Jacksonville,30.30,-81.65,1.24
+Salt Lake City,40.72,-111.90,1.24
+Colorado Springs,38.84,-104.80,1.24
+Providence,41.82,-71.42,1.24
+Boulder,40.02,-105.25,1.24
+Orlando,28.54,-81.38,1.23
+Charlotte,35.22,-80.85,1.23
+Oklahoma City,35.48,-97.52,1.23
+Columbus,39.97,-83.00,1.23
+Las Vegas,36.15,-115.17,1.23
+Fresno,36.76,-119.78,1.23
+Madison,43.07,-89.40,1.22
+Boise,43.61,-116.24,1.22
+Oxnard,34.22,-119.15,1.22
+Albuquerque,35.10,-106.63,1.21
+Milwaukee,43.04,-87.95,1.20
+Omaha,41.25,-96.02,1.20
+Akron,41.08,-81.52,1.20
+New Haven,41.31,-72.93,1.20
+Kansas City,39.08,-94.58,1.19
+Pittsburgh,40.44,-79.99,1.19
+Virginia Beach,36.85,-76.20,1.19
+Louisville,38.23,-85.74,1.18
+Cincinnati,39.13,-84.50,1.18
+Knoxville,35.96,-83.95,1.18
+Spokane,47.66,-117.41,1.18
+Cape Coral,26.60,-81.90,1.18
+Sarasota,27.40,-82.53,1.18
+St Louis,38.64,-90.27,1.17
+Indianapolis,39.78,-86.15,1.17
+Hartford,41.76,-72.69,1.17
+Tucson,32.22,-110.93,1.17
+Wichita,37.69,-97.33,1.17
+Provo,40.27,-111.69,1.17
+McAllen,26.20,-98.20,1.17
+Cleveland,41.47,-81.67,1.16
+Grand Rapids,42.95,-85.66,1.16
+Buffalo,42.90,-78.84,1.16
+Bakersfield,35.36,-119.04,1.16
+Eugene,44.05,-123.08,1.16
+Raleigh,35.80,-78.65,1.15
+Tulsa,36.13,-95.94,1.15
+Rochester,43.16,-77.61,1.15
+Anchorage,61.20,-149.88,1.15
+Allentown,40.62,-75.45,1.15
+Memphis,35.13,-89.95,1.14
+Birmingham,33.51,-86.81,1.14
+El Paso,31.78,-106.43,1.14
+Little Rock,34.74,-92.32,1.14
+Albany,42.70,-73.82,1.13
+Columbia SC,34.02,-81.05,1.13
+Salem,44.94,-123.02,1.13
+Lancaster CA,34.64,-118.15,1.13
+Richmond,37.55,-77.46,1.12
+Worcester,42.26,-71.80,1.12
+Toledo,41.65,-83.57,1.11
+Dayton,39.76,-84.19,1.11
+Springfield MA,42.12,-72.59,1.11
+Pensacola,30.47,-87.23,1.11
+Jackson MS,32.31,-90.18,1.10
+Brownsville,25.93,-97.48,1.10
+Beaumont,30.08,-94.13,1.09
+Corpus Christi,27.76,-97.42,1.09
+Poughkeepsie,41.60,-73.97,1.09
+Greensboro,36.07,-79.80,1.08
+Indio,33.74,-116.30,1.08
+Winston-Salem,36.10,-80.25,1.07
