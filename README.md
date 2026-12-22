@@ -1,6 +1,6 @@
 # drivecycle-gen
 
-Map-based synthetic drive cycle, road-trip, and multi-day fleet generator (MIT license).
+Map Based synthetic drive cycle, roadtrip, and multi-day fleet generator (MIT license).
 
 **Results Viewer:** [DriveCycle Studio (GitHub Pages)](https://kmrn90.github.io/drivecycle-gen/) shows precomputed results from the simulator; run `drivecycle-gen ui` locally to simulate your own.
 
