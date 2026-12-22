@@ -77,9 +77,23 @@ On a road trip the simulator first drives the whole route as a forecast, finds t
 |---|---|
 | Fuel stations in the US, Canada and Mexico | List in the package, from OpenStreetMap |
 | Fast and Level 2 chargers in the US and Canada | Lists in the package, from the US Department of Energy's [Alternative Fuel Stations](https://developer.nlr.gov/docs/transportation/alt-fuel-stations-v1/) database |
+| Fuel stations, fast and Level 2 chargers in Europe | Lists in the package, from OpenStreetMap |
+| Chargers in Germany, France and Switzerland, on top of those | Lists in the package, from the three official charger registers |
 | Everywhere else | Live search in OpenStreetMap, through Photon and Overpass |
 
-The lists need no network. To bring them up to date, run `python scripts/build_station_lists.py` in a checkout, then rebuild the demo data with `python scripts/build_demo_data.py`. The charger database allows only a few requests a day without a key of your own. Sources, dates and licences are in [src/drivecycle_gen/data/README.md](src/drivecycle_gen/data/README.md); the fuel list is under the Open Database License, not the MIT licence of the code.
+**Europe.** The fuel list is good. The charger lists are close to complete in Germany and France, where the official registers fill in what OpenStreetMap lacks. In Switzerland the register is still missing some networks, among them MOVE. Everywhere else in Europe the lists are OpenStreetMap alone and have gaps: in the three countries with a register it had only 31 to 39% of the fast-charging places. There a trip may miss chargers that exist, and an EV may be reported as stranded where a real driver would find one. About a fifth of the fast chargers from OpenStreetMap give no power; they get the usual power of their network, or else a cautious 50 kW. The figures are in [src/drivecycle_gen/data/README.md](src/drivecycle_gen/data/README.md).
+
+**Plugs.** The fast-charge plug (`--dc-plug`) means the same car on both sides of the Atlantic:
+
+| Choice | North America | Europe |
+|---|---|---|
+| `any` (default) | CCS1 and NACS chargers | CCS2 chargers and all Tesla sites |
+| `ccs` | CCS1 chargers | CCS2 chargers, and Tesla sites open to all |
+| `nacs` | NACS chargers | A Tesla: CCS2 chargers and all Tesla sites |
+
+At a Level 2 charger every car can use Type 2 in Europe, as it can J1772 in North America.
+
+The lists need no network. To bring them up to date, run `python scripts/build_station_lists.py` in a checkout, then rebuild the demo data with `python scripts/build_demo_data.py`. The charger database allows only a few requests a day without a key of your own. Sources, dates and licences are in [src/drivecycle_gen/data/README.md](src/drivecycle_gen/data/README.md); the lists are under the licences of their sources, not the MIT licence of the code. **The Swiss charger lists may not be used commercially** without permission from the Swiss Federal Office of Energy; delete `fast_chargers_ch.npz` and `level2_chargers_ch.npz` for commercial use, and the rest works without them.
 
 When the live search does not answer, or with `--no-overpass`, stops can be made up. They are marked as such in the results.
 
@@ -150,7 +164,7 @@ Add `--sales` with a CSV of US sales by nameplate to repeat the fit; the sales f
 ## License & Attribution
 
 * **Code:** [MIT License](LICENSE).
-* **Bundled station lists:** fuel stations © OpenStreetMap contributors (ODbL 1.0); chargers from the U.S. Department of Energy (DOE)/NLR/ALLIANCE. See [src/drivecycle_gen/data/README.md](src/drivecycle_gen/data/README.md).
+* **Bundled station lists:** fuel stations, and chargers in Europe, © OpenStreetMap contributors (ODbL 1.0); chargers in Germany from Bundesnetzagentur.de (CC BY 4.0), in France from the Base nationale des IRVE, transport.data.gouv.fr (Licence Ouverte 2.0), and in Switzerland from the Swiss Federal Office of Energy (commercial use only with its permission); chargers in the US and Canada from the U.S. Department of Energy (DOE)/NLR/ALLIANCE. See [src/drivecycle_gen/data/README.md](src/drivecycle_gen/data/README.md).
 * **Map & Routing Data (fetched at runtime):** [OpenStreetMap](https://www.openstreetmap.org/copyright) (ODbL 1.0), [OSRM](https://project-osrm.org/), [MapLibre GL JS](https://maplibre.org/) / [OpenFreeMap](https://openfreemap.org/), and [Photon](https://photon.komoot.io/) / [Nominatim](https://nominatim.org/).
 * **Elevation, Vehicle & Weather Data:** Public-domain USGS 3DEP / SRTM (`OpenTopoData`), U.S. EPA MY2026 Test Car List road-load data, public-domain [NASA POWER](https://power.larc.nasa.gov/) historical climate data, NOAA monthly climate normals (offline fallback), and optional [Open-Meteo](https://open-meteo.com/) historical weather (CC BY 4.0).
 

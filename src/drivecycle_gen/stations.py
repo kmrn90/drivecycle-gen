@@ -20,7 +20,7 @@ import requests
 
 from drivecycle_gen.cachefile import read_json_cache, write_json_cache
 from drivecycle_gen.models import GeoPoint, Route, StationRecord
-from drivecycle_gen.station_lists import covers, station_list
+from drivecycle_gen.station_lists import covers, stations_near
 
 StationKind = Literal["any", "fuel", "ev_dc_fast", "ev_l2", "both"]
 
@@ -52,7 +52,7 @@ _COUNT_PREFIX_RE = re.compile(r"\d+\s*[x×*]\s*")
 _SOCKET_ABSENT = {"no", "0", "none", "false", ""}
 
 
-def _power_value_kw(raw: object) -> float:
+def _power_value_kw(raw: object, most_kw: float = _MAX_CHARGER_KW) -> float:
     """Largest charging power (kW) named in one OSM tag value, 0.0 when there is none.
 
     Handles "150 kW", "2 x 150 kW" (two points of 150 kW, not 2 kW), "50 kW;150 kW", "11000 W" and bare
@@ -68,7 +68,7 @@ def _power_value_kw(raw: object) -> float:
                 kw = val * _POWER_UNIT_KW[unit]
             else:
                 kw = val / 1000.0 if val > 1000.0 else val
-            if 0.0 < kw <= _MAX_CHARGER_KW:
+            if 0.0 < kw <= most_kw:
                 best = max(best, kw)
     return best
 
@@ -116,7 +116,9 @@ def _parse_plugs(tags: dict[str, str], is_fuel: bool) -> list[str]:
     joined = " ".join(_present_sockets(tags)) + " " + " ".join(counted.keys()).lower() + " " + " ".join(str(v) for v in counted.values()).lower()
     if "supercharger" in joined or "nacs" in joined or "tesla" in joined:
         plugs.append("NACS")
-    if "type1_combo" in joined or "type2_combo" in joined or "ccs" in joined:
+    if "type2_combo" in joined:
+        plugs.append("CCS2")
+    if "type1_combo" in joined or ("ccs" in joined and "CCS2" not in plugs):
         plugs.append("CCS1")
     if "chademo" in joined:
         plugs.append("CHAdeMO")
@@ -759,11 +761,11 @@ class StationFinder:
         radius_m = int(min(max(max_radius_km, 1.0), _MAX_SEARCH_RADIUS_KM) * 1000.0)
         candidates: list[StationRecord] = []
 
-        # In North America the lists in the package have every fuel station and fast charger: nothing to ask for
+        # In North America and Europe the lists in the package are used, and no service is asked
         kinds = [k for k in (("fuel", "ev_dc_fast") if kind == "any" else (kind,)) if self.use_overpass and bool(covers(k, lat, lon))]
         if kinds and (kind != "any" or len(kinds) == 2):
             for k in kinds:
-                for rec in station_list(k).near(lat, lon, max_radius_km):  # type: ignore[arg-type]
+                for rec in stations_near(k, lat, lon, max_radius_km):  # type: ignore[arg-type]
                     d_km = _haversine_km(lat, lon, rec.lat, rec.lon)
                     candidates.append(rec.model_copy(update={"detour_km": round(d_km, 2)}))
             return min(candidates, key=lambda r: r.detour_km - (min(1.5, r.power_kw / 250.0) if kind == "ev_dc_fast" else 0.0), default=None)
