@@ -78,11 +78,22 @@ def _add_disruptions_arg(sp: argparse.ArgumentParser) -> None:
     sp.add_argument("--disruptions", default="typical", choices=DISRUPTION_LEVELS, help="Crashes, breakdowns and roadworks on expressways, at typical rates or none (default: typical).")
 
 
+def _road_load(text: str) -> tuple[float, float, float]:
+    try:
+        a, b, c = (float(x) for x in text.split(","))
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"expected three numbers A,B,C such as 27.02,0.2873,0.0122, got {text!r}") from None
+    return a, b, c
+
+
 def _add_vehicle_args(sp: argparse.ArgumentParser, default_vtype: str | None = None) -> None:
     sp.add_argument("--segment", default=None, choices=SEGMENT_CHOICES, help="EPA vehicle segment (default: midsize_suv).")
     sp.add_argument("--vehicle-type", default=default_vtype, choices=VEHICLE_TYPE_CHOICES, help="Vehicle propulsion class (bev, phev, hybrid, ice).")
     sp.add_argument("--ev-range-mi", type=float, default=None, help="Target rated EV range in miles (BEV/PHEV).")
     sp.add_argument("--fuel-range-mi", type=float, default=None, help="Target rated fuel tank range in miles (ICE/Hybrid/PHEV).")
+    sp.add_argument("--test-weight-lbs", type=float, default=None, help="Your own car's EPA test weight in pounds: the empty car plus 300 (default: the segment's average).")
+    sp.add_argument("--road-load", type=_road_load, default=None, metavar="A,B,C", help="Your own car's EPA target road-load coefficients in lbf, lbf/mph and lbf/mph^2, e.g. 27.02,0.2873,0.0122 (default: the segment's average).")
+    sp.add_argument("--battery-kwh", type=float, default=None, help="Your own car's usable battery size in kWh (BEV/PHEV). Without --ev-range-mi the range follows from it.")
     sp.add_argument("--plug-in", default=None, choices=CADENCE_CHOICES, help="How often the driver plugs in at home, or at work when the persona has no home charger (every_day, every_other_day, every_3_days, workplace, never).")
     sp.add_argument("--dc-plug", default=None, choices=["any", "ccs", "nacs"], help="Fast chargers an EV can use on road trips: any (own plug plus adapter, the default), or only those with a CCS or a NACS plug. In Europe, ccs is a car that is not a Tesla (CCS2 chargers, and Tesla sites open to all) and nacs a Tesla (CCS2 chargers and all Tesla sites).")
     sp.add_argument("--regen-eff", type=float, default=None, help="Override braking regen capture efficiency (0.0-0.95).")
@@ -93,7 +104,10 @@ def _add_vehicle_args(sp: argparse.ArgumentParser, default_vtype: str | None = N
 def _vehicle_from_args(args: argparse.Namespace, always_build: bool = False) -> VehicleSpec | None:
     has_explicit = any(
         getattr(args, k, None) is not None
-        for k in ("segment", "vehicle_type", "ev_range_mi", "fuel_range_mi", "plug_in", "regen_eff", "dc_plug")
+        for k in (
+            "segment", "vehicle_type", "ev_range_mi", "fuel_range_mi", "plug_in", "regen_eff", "dc_plug",
+            "test_weight_lbs", "road_load", "battery_kwh",
+        )
     )
     if not has_explicit and not always_build:
         return None
@@ -105,6 +119,9 @@ def _vehicle_from_args(args: argparse.Namespace, always_build: bool = False) -> 
         plug_in_cadence=getattr(args, "plug_in", None),
         regen_efficiency=getattr(args, "regen_eff", None),
         dc_plug=getattr(args, "dc_plug", None) or "any",
+        test_weight_lbs=getattr(args, "test_weight_lbs", None),
+        road_load_lbf=getattr(args, "road_load", None),
+        battery_kwh=getattr(args, "battery_kwh", None),
     )
 
 
@@ -171,6 +188,8 @@ def _warn_ignored_vehicle_flags(args: argparse.Namespace) -> None:
     if vtype in ("ice", "hybrid"):
         if getattr(args, "ev_range_mi", None) is not None:
             ignored.append("--ev-range-mi (no plug-in battery)")
+        if getattr(args, "battery_kwh", None) is not None:
+            ignored.append("--battery-kwh (no plug-in battery)")
         if getattr(args, "plug_in", None) is not None:
             ignored.append("--plug-in (it does not plug in)")
     if vtype == "bev" and getattr(args, "fuel_range_mi", None) is not None:

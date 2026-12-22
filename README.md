@@ -8,7 +8,7 @@ Use it in the browser with DriveCycle Studio, or from the command line. [See sam
 
 - Finds routes on OpenStreetMap roads, with real elevation.
 - Drives them with a calm, moderate, or aggressive driver, in traffic that depends on the place and the hour.
-- Models electric, plug-in hybrid, hybrid, and gasoline vehicles in nine sizes, based on EPA data for model year 2026. Towing is optional.
+- Models electric, plug-in hybrid, hybrid, and gasoline vehicles in nine sizes, based on EPA data for model year 2026. You can also enter your own car's weight, road load, and battery size (under **Advanced**). Towing is optional.
 - Accounts for temperature, wind, rain, snow, and ice.
 - Plans charging, fuel, and hotel stops, at real stations where it can find them.
 - Exports to NumPy (`.npz`), MATLAB (`.mat`), CSV, and JSON.
