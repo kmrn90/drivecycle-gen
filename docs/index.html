@@ -1117,7 +1117,7 @@
                   <label id="evRangeLbl">EV Range (mi)</label>
                   <input id="evRangeInput" type="number" min="20" max="600" step="10" placeholder="Auto (EPA)" />
                 </div>
-                <div id="dcPlugField" class="field" title="Which public fast chargers the car can use on the way">
+                <div id="dcPlugField" class="field" title="Which public fast chargers the car can use on the way. In North America: CCS1, or NACS (Tesla) plugs. In Europe: CCS is a car that is not a Tesla, at every CCS2 charger and the Tesla sites open to all; NACS (Tesla) is a Tesla, which can use CCS2 chargers and all Tesla sites.">
                   <label>Fast-Charge Plug</label>
                   <select id="dcPlugSel">
                     <option value="any" selected>Any (With Adapter)</option>
@@ -4025,12 +4025,14 @@ function routeNotices(payload) {
   const search = payload.station_search || {};
   if (empty && search.no_charger_in_reach) {
     out.push('No public fast charger that fits this car is known within its reach on that part of the route. '
-      + 'A car with more range, a higher starting charge or another route may make it.');
+      + 'A car with more range, a higher starting charge or another route may make it.'
+      + (search.partial_list ? ' There may be one all the same: in Europe, the charger list is close to complete only in Germany and France.' : ''));
   }
   const planned = (payload.stops || []).filter(st => st.plugged_in || st.refueled);
   const madeUp = planned.filter(st => st.made_up).length;
   if (madeUp) {
-    const why = search.live ? 'the station search did not answer for part of the route' : 'this run did not look up real stations';
+    const why = !search.live ? 'this run did not look up real stations'
+      : (search.complete ? 'no suitable one is known near there' : 'the station search did not answer for part of the route');
     out.push(`${madeUp} of the ${planned.length} charging and fuel stops ${madeUp === 1 ? 'is' : 'are'} made up, because ${why}. `
       + `${madeUp === 1 ? 'It marks' : 'They mark'} where the car has to stop; there may be no station there.`);
   }
@@ -4063,7 +4065,8 @@ function ferryNotice(km, min) {
 }
 
 const STOP_SOURCES = {
-  afdc: 'US/Canada charger list', osm_list: 'OpenStreetMap', overpass: 'OpenStreetMap', photon: 'OpenStreetMap', curated: 'built-in list',
+  afdc: 'US/Canada charger list', osm_list: 'OpenStreetMap', osm_eu: 'OpenStreetMap', overpass: 'OpenStreetMap', photon: 'OpenStreetMap', curated: 'built-in list',
+  bnetza: 'Bundesnetzagentur.de', irve: 'French charger register (IRVE)', bfe: 'Swiss Federal Office of Energy',
 };
 
 function stopSourceText(st, search) {

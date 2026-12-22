@@ -1,7 +1,7 @@
 """Real fuel stations and fast chargers along a whole route, for planning stops ahead.
 
-In North America they come from the lists in the package (see `station_lists`), without any request. Elsewhere
-they are looked up in OpenStreetMap, through Overpass and Photon, and the answers are cached under `cache/stations/`.
+In North America and Europe they come from the lists in the package (see `station_lists`), without any request.
+Elsewhere they are looked up in OpenStreetMap, through Overpass and Photon, and the answers are cached under `cache/stations/`.
 """
 
 from __future__ import annotations
@@ -19,7 +19,7 @@ import requests
 from drivecycle_gen.cachefile import read_json_cache, write_json_cache
 from drivecycle_gen.models import StationRecord
 from drivecycle_gen.progress import check_active_cancelled, sleep_or_cancel
-from drivecycle_gen.station_lists import covers, station_list
+from drivecycle_gen.station_lists import covers, has_gaps, stations_near
 from drivecycle_gen.stations import CLIENT_HEADERS, OVERPASS_URLS, StationFinder, _matches_kind
 
 CorridorKind = Literal["fuel", "ev_dc_fast", "ev_l2"]
@@ -104,6 +104,8 @@ class CorridorStations:
         # planner found no charger in reach
         self.incomplete = False
         self.gaps = 0
+        # Fast chargers were looked up where the list in the package is known to lack many
+        self.partial_list = False
 
     def along(
         self,
@@ -130,6 +132,7 @@ class CorridorStations:
         radius_km = usual_km if radius_km is None else max(radius_km, usual_km)
         complete = self._fetch_missing(p_lat, p_lon, kind, radius_km)
         self.incomplete |= not complete and kind != "ev_l2"
+        self.partial_list |= kind == "ev_dc_fast" and bool(has_gaps(kind, p_lat, p_lon).any())
         pad = max(0.2, 1.2 * radius_km / 111.0)
         box = (p_lat.min() - pad, p_lat.max() + pad, p_lon.min() - 2 * pad, p_lon.max() + 2 * pad)
         records = [r for r in self._records[kind].values() if box[0] <= r.lat <= box[1] and box[2] <= r.lon <= box[3]]
@@ -142,7 +145,7 @@ class CorridorStations:
         bundled, complete = covers(kind, lat, lon), True
         if bundled.any():
             # The points are 1 km apart, so half a km more finds everything within the radius of the line
-            found = station_list(kind).near(lat[bundled], lon[bundled], (radius_km or CORRIDOR_RADIUS_KM[kind]) + 0.5)
+            found = stations_near(kind, lat[bundled], lon[bundled], (radius_km or CORRIDOR_RADIUS_KM[kind]) + 0.5)
             self._records[kind].update({r.id: r for r in found})
         if kind == "ev_l2":
             return bool(bundled.all())  # only from the list: an overnight stop can do without

@@ -325,13 +325,17 @@ const scenario = `
     all_real: withSearch({ live: true, complete: true }, [real, motel]),
     outage: withSearch({ live: true, complete: false }, [real, invented, invented]),
     one: withSearch({ live: true }, [invented, real]),
+    none_known: withSearch({ live: true, complete: true, partial_list: true }, [invented, real]),
     off: withSearch({ live: false }, [invented]),
     gap: withSearch({ live: true, complete: true, no_charger_in_reach: true }, [real], trip.ran_empty),
+    gap_in_europe: withSearch({ live: true, complete: true, no_charger_in_reach: true, partial_list: true }, [real], trip.ran_empty),
     labels: [real, invented, motel, { plugged_in: true, source: 'photon' }, { source: 'anchor' }].map(st => stopSourceText(st)),
     power: [
       { plugged_in: true, charger_kw: 350, charge_avg_kw: 131.8 }, { plugged_in: true, charger_kw: 7.2 }, { plugged_in: false, charger_kw: 350 },
     ].map(st => stopPowerText(st)),
     dated: stopSourceText(real, { list_dates: { afdc: '2026-12-17' } }),
+    dated_in_europe: stopSourceText({ ...real, source: 'osm_eu' }, { list_dates: { afdc: '2026-12-17', osm_eu: '2026-12-20' } }),
+    dated_registers: ['bnetza', 'irve', 'bfe'].map(source => stopSourceText({ ...real, source }, { list_dates: { [source]: '2026-12-08' } })),
   };
   out.notices = {
     trip: routeNotices(trip), shown_box, clean_hidden: __toggled.noticeBox, old_payload: routeNotices({ legs: [{}] }),

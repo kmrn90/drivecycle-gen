@@ -84,7 +84,7 @@ def _add_vehicle_args(sp: argparse.ArgumentParser, default_vtype: str | None = N
     sp.add_argument("--ev-range-mi", type=float, default=None, help="Target rated EV range in miles (BEV/PHEV).")
     sp.add_argument("--fuel-range-mi", type=float, default=None, help="Target rated fuel tank range in miles (ICE/Hybrid/PHEV).")
     sp.add_argument("--plug-in", default=None, choices=CADENCE_CHOICES, help="How often the driver plugs in at home, or at work when the persona has no home charger (every_day, every_other_day, every_3_days, workplace, never).")
-    sp.add_argument("--dc-plug", default=None, choices=["any", "ccs", "nacs"], help="Fast chargers an EV can use on road trips: any (own plug plus adapter, the default), or only those with a CCS or a NACS plug.")
+    sp.add_argument("--dc-plug", default=None, choices=["any", "ccs", "nacs"], help="Fast chargers an EV can use on road trips: any (own plug plus adapter, the default), or only those with a CCS or a NACS plug. In Europe, ccs is a car that is not a Tesla (CCS2 chargers, and Tesla sites open to all) and nacs a Tesla (CCS2 chargers and all Tesla sites).")
     sp.add_argument("--regen-eff", type=float, default=None, help="Override braking regen capture efficiency (0.0-0.95).")
     sp.add_argument("--soak-dt", type=float, default=60.0, help="Coarse soak time step (s) for stitched continuous full_cycle export (default: 60.0).")
     sp.add_argument("--no-stitched", action="store_true", help="Skip exporting variable-step stitched full_cycle.npz/.mat.")

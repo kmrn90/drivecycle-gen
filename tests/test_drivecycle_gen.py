@@ -4245,7 +4245,7 @@ def test_regression_station_search_is_not_cut_off_before_the_nearest(tmp_path: P
 
     from drivecycle_gen import stations as st_mod
 
-    lat0, lon0 = 47.0, 20.0  # outside North America, where the search is live
+    lat0, lon0 = 47.0, 100.0  # Mongolia: outside the lists in the package, where the search is live
 
     def element(el_id: int, amenity: str, km_north: float, km_east: float, **tags: str) -> dict:
         return {
@@ -5064,39 +5064,39 @@ def test_regression_station_lookup_radius_cells_outages_and_charger_tags(tmp_pat
         def _query_photon(self, lat, lon, radius_km, kind):
             return []
 
-    # The radius asked for is the radius searched: 20, 28 and 35 km were all cut to 15 km
+    # In Mongolia, outside the lists in the package. The radius asked for is the radius searched: 20, 28 and 35 km were all cut to 15 km
     finder = Finder(cache_dir=tmp_path / "st")
     for km in (12.0, 20.0, 28.0, 35.0):
-        finder.find_nearest(46.0 + km / 100.0, 20.0, kind="fuel", max_radius_km=km)
+        finder.find_nearest(46.0 + km / 100.0, 100.0, kind="fuel", max_radius_km=km)
     assert [r for _, _, r in asked] == [12_800, 20_800, 28_800, 35_800]
 
     # A fuel station 30 km out is found when 35 km is asked for (the scheduler's last resort)
-    far = {"type": "node", "id": 7, "lat": 48.27, "lon": 20.0, "tags": {"amenity": "fuel", "name": "Far Fuel"}}
+    far = {"type": "node", "id": 7, "lat": 48.27, "lon": 100.0, "tags": {"amenity": "fuel", "name": "Far Fuel"}}
     finder.answer = [far]
-    found = finder.find_nearest(48.0, 20.0, kind="fuel", max_radius_km=35.0)
+    found = finder.find_nearest(48.0, 100.0, kind="fuel", max_radius_km=35.0)
     assert found is not None and found.name == "Far Fuel" and 29.0 < found.detour_km < 31.0
-    assert finder.find_nearest(48.0, 20.0, kind="fuel", max_radius_km=12.0) is None
+    assert finder.find_nearest(48.0, 100.0, kind="fuel", max_radius_km=12.0) is None
 
     # Points in the same cache cell share one answer, fetched around the cell centre with a margin, so it
     # holds for each of them; distances are measured from the point that asked
     asked.clear()
-    near = {"type": "node", "id": 1, "lat": 46.005, "lon": 20.0, "tags": {"amenity": "fuel", "name": "A"}}
+    near = {"type": "node", "id": 1, "lat": 46.005, "lon": 100.0, "tags": {"amenity": "fuel", "name": "A"}}
     finder.answer = [near]
-    north = finder.find_nearest(46.0049, 20.0, kind="fuel")
-    south = finder.find_nearest(45.9951, 20.0, kind="fuel")
-    assert asked == [(46.0, 20.0, 12_800)]
+    north = finder.find_nearest(46.0049, 100.0, kind="fuel")
+    south = finder.find_nearest(45.9951, 100.0, kind="fuel")
+    assert asked == [(46.0, 100.0, 12_800)]
     assert north.detour_km == 0.01 and south.detour_km == 1.1
-    assert len(list((tmp_path / "st").rglob("ov3_46.00_20.00_fuel_12000.json"))) == 1
+    assert len(list((tmp_path / "st").rglob("ov3_46.00_100.00_fuel_12000.json"))) == 1
 
     # No server answering is not "no stations here": it used to be remembered for the life of the finder
     asked.clear()
     outage = Finder(cache_dir=tmp_path / "st2")
     outage.answer = None
-    assert outage.find_nearest(47.0, 20.0, kind="fuel") is None
-    assert outage.find_nearest(47.0, 20.0, kind="fuel") is None and len(asked) == 1, "no hammering during the outage"
-    outage.answer = [{"type": "node", "id": 2, "lat": 47.001, "lon": 20.0, "tags": {"amenity": "fuel", "name": "B"}}]
+    assert outage.find_nearest(47.0, 100.0, kind="fuel") is None
+    assert outage.find_nearest(47.0, 100.0, kind="fuel") is None and len(asked) == 1, "no hammering during the outage"
+    outage.answer = [{"type": "node", "id": 2, "lat": 47.001, "lon": 100.0, "tags": {"amenity": "fuel", "name": "B"}}]
     outage._outage_until = 0.0  # the cooldown has passed
-    assert outage.find_nearest(47.0, 20.0, kind="fuel").name == "B"
+    assert outage.find_nearest(47.0, 100.0, kind="fuel").name == "B"
 
 
 def test_regression_city_pois_cache_order_and_curated_fleet_regions(tmp_path: Path, monkeypatch) -> None:
@@ -6619,6 +6619,11 @@ def test_page_looks_up_typed_places_and_shows_notices() -> None:
         "Source: US/Canada charger list", "Made up: no real station looked up here", "Place not looked up", "Source: OpenStreetMap", "",
     ]
     assert st["dated"] == "Source: US/Canada charger list, 2026-12-17"
+    assert "because no suitable one is known near there" in st["none_known"][0] and "did not answer" in st["outage"][0]
+    assert st["dated_in_europe"] == "Source: OpenStreetMap, 2026-12-20"
+    assert "in Europe" not in st["gap"][1] and "in Europe, the charger list is close to complete only in Germany and France" in st["gap_in_europe"][1]
+    assert st["dated_registers"] == [
+        "Source: Bundesnetzagentur.de, 2026-12-08", "Source: French charger register (IRVE), 2026-12-08", "Source: Swiss Federal Office of Energy, 2026-12-08"]
     assert st["power"] == [" · 350 kW charger, 132 kW on average", " · 7 kW", ""]
 
 
@@ -6818,7 +6823,7 @@ def test_bundled_station_lists_are_complete_small_and_searchable() -> None:
 
     fuel, fast = station_list("fuel"), station_list("ev_dc_fast")
     assert len(fuel) > 120_000 and len(fast) > 12_000
-    assert sum((DATA_DIR / f).stat().st_size for f in LIST_FILES.values()) < 5_000_000
+    assert sum((DATA_DIR / f).stat().st_size for files in LIST_FILES.values() for f in files.values()) < 8_000_000
     slow = station_list("ev_l2")
     assert len(slow) > 50_000 and sum(s.lodging for s in slow.near(39.74, -104.99, 40.0)) >= 5
     assert all(3.0 <= s.power_kw <= 19.5 and s.station_type == "ev_l2" for s in slow.near(39.74, -104.99, 40.0))
@@ -6927,13 +6932,266 @@ def test_stations_along_a_route_need_no_request_in_north_america_and_outages_are
     assert [round(f.pos_m / 1000.0) for f in out_back] == [100, 500]
 
     # Elsewhere the search is live. Nobody answers: that is not "no stations here"
-    lat, lon, cum = line(51.5, 0.0)
+    lat, lon, cum = line(-33.9, 150.9)
     assert cs.along(lat, lon, cum, "ev_dc_fast") == ([], False) and cs.incomplete and asked
 
-    # Where the lists hold good: Detroit, El Paso, San Luis Potosi, Ciudad Juarez, London
-    lats, lons = [42.3, 31.8, 22.2, 31.5, 51.5], [-83.0, -106.3, -100.9, -106.6, -0.1]
-    assert list(covers("ev_dc_fast", lats, lons)) == [True, True, False, False, False]
-    assert list(covers("fuel", lats, lons)) == [True, True, True, True, False]
+    # Where the lists hold good: Detroit, El Paso, San Luis Potosi, Ciudad Juarez, London, Sydney
+    lats, lons = [42.3, 31.8, 22.2, 31.5, 51.5, -33.9], [-83.0, -106.3, -100.9, -106.6, -0.1, 151.2]
+    assert list(covers("ev_dc_fast", lats, lons)) == [True, True, False, False, True, False]
+    assert list(covers("fuel", lats, lons)) == [True, True, True, True, True, False]
+    assert covers("ev_dc_fast", 51.5, -0.1) and not covers("anything", 51.5, -0.1)
+
+
+def test_european_trips_use_the_bundled_lists_without_any_request(tmp_path: Path, monkeypatch) -> None:
+    import requests as rq
+
+    import drivecycle_gen.corridor as co
+    from drivecycle_gen.station_lists import covers, in_europe, list_dates, station_list, stations_near
+    from drivecycle_gen.stations import StationFinder
+
+    asked: list[str] = []
+
+    def down(url, *_a, **_k):
+        asked.append(url)
+        raise rq.ConnectionError("offline")
+
+    monkeypatch.setattr(co.requests, "post", down)
+    monkeypatch.setattr(co.requests, "get", down)
+
+    # The A9 from Munich towards Nuremberg, as a straight line
+    n = 150
+    lat, lon, cum = np.linspace(48.14, 49.43, n + 1), np.linspace(11.60, 11.12, n + 1), np.arange(n + 1) * 1000.0
+    cs = co.CorridorStations(cache_dir=tmp_path / "c")
+    for kind in ("fuel", "ev_dc_fast", "ev_l2"):
+        found, complete = cs.along(lat, lon, cum, kind)
+        sources = {f.record.source for f in found}
+        assert complete and len(found) >= 10 and sources == ({"osm_eu"} if kind == "fuel" else {"osm_eu", "bnetza"})
+    assert cs.partial_list is False
+    found, complete = cs.along(lat, lon + 5.0, cum, "ev_dc_fast")  # the same in Austria and Czechia: OpenStreetMap alone
+    assert complete and {f.record.source for f in found} == {"osm_eu"} and cs.partial_list  # the page says that the list has gaps
+    assert not cs.incomplete and asked == []
+    near = StationFinder(cache_dir=tmp_path / "c").find_nearest(48.8566, 2.3522, kind="fuel")
+    assert near is not None and near.source == "osm_eu" and near.detour_km < 5.0 and asked == []
+
+    fuel, fast, slow = (station_list(kind, "europe") for kind in ("fuel", "ev_dc_fast", "ev_l2"))
+    assert len(fuel) > 150_000 and len(fast) > 25_000 and len(slow) > 100_000
+    assert datetime.fromisoformat(list_dates()["osm_eu"]) >= datetime(2026, 12, 1)
+    for spot in ((48.14, 11.58), (48.86, 2.35), (51.51, -0.13), (59.91, 10.75), (40.42, -3.70), (52.23, 21.01)):
+        chargers = stations_near("ev_dc_fast", *spot, 25.0)
+        assert len(stations_near("fuel", *spot, 10.0)) >= 10 and len(chargers) >= 3
+        assert all(20.0 <= c.power_kw <= 400.0 and {"CCS2", "Tesla"} & set(c.plugs) for c in chargers)
+        assert not any({"CCS1", "NACS", "J1772"} & set(c.plugs) for c in chargers)
+        assert all(2.0 <= c.power_kw <= 22.0 and set(c.plugs) <= {"Type 2", "Tesla"} for c in stations_near("ev_l2", *spot, 5.0))
+    assert len(stations_near("fuel", 28.12, -15.43, 10.0)) >= 10  # Las Palmas, on the Canary Islands
+    assert sum(c.lodging for c in stations_near("ev_l2", 47.27, 11.39, 30.0)) >= 5  # hotels around Innsbruck
+    # The lists reach past the area they are used in, so a road along its edge has the stations on both sides
+    for chargers in (fuel, fast, slow):
+        assert in_europe(chargers.lat, chargers.lon, 0.51).all() and not in_europe(chargers.lat, chargers.lon).all()
+    assert list(covers("fuel", [64.1, 28.1, 41.0, 35.7, 30.0], [-21.9, -15.4, 29.0, 51.4, 31.2])) == [True, True, True, False, False]
+
+
+def test_charger_registers_add_to_openstreetmap_without_listing_a_site_twice(tmp_path: Path, monkeypatch) -> None:
+    import drivecycle_gen.station_lists as sl
+
+    # The bundled lists: much more than OpenStreetMap alone, in each of the three countries
+    for area, spot, least in (("germany", (50.11, 8.68), 100), ("france", (45.76, 4.84), 60), ("switzerland", (47.38, 8.54), 40)):
+        found = sl.stations_near("ev_dc_fast", *spot, 15.0)
+        register = [c for c in found if c.source == sl.REGISTERS[area]]
+        assert len(register) >= least and all(20.0 <= c.power_kw <= 400.0 and "CCS2" in c.plugs and c.name for c in register)
+        alone = sl.station_list("ev_dc_fast", "europe").near(*spot, 15.0)
+        assert len(found) > 1.3 * len(alone) and len({c.id for c in found}) == len(found)
+        assert all(2.0 <= c.power_kw <= 22.0 and "Type 2" in c.plugs for c in sl.stations_near("ev_l2", *spot, 3.0) if c.source == sl.REGISTERS[area])
+    assert set(sl.REGISTERS.values()) < set(sl.list_dates())
+
+    # Where the lists still have gaps: not in Germany and France, even right at the border
+    towns = {"Kehl": (48.57, 7.81), "Strasbourg": (48.58, 7.75), "Ajaccio": (41.93, 8.74), "Basel": (47.55, 7.59), "Salzburg": (47.80, 13.04), "Turin": (45.07, 7.69), "Denver": (39.74, -104.99)}
+    lat, lon = np.array(list(towns.values())).T
+    assert dict(zip(towns, sl.has_gaps("ev_dc_fast", lat, lon).tolist())) == {
+        "Kehl": False, "Strasbourg": False, "Ajaccio": False, "Basel": True, "Salzburg": True, "Turin": True, "Denver": False}
+    assert not sl.has_gaps("fuel", lat, lon).any()
+
+    # Lists made up for the purpose, in northern Germany (0.001 degrees of latitude are 111 m)
+    def site(lat, name, plugs=("CCS2",), power=150.0, **more):
+        return {"lat": lat, "lon": 9.0, "name": name, "brand": name, "power_kw": power, "ports": 2, "plugs": list(plugs), **more}
+
+    for name in {f for files in sl.LIST_FILES.values() for f in files.values()} | {sl.REGISTER_AREA_FILE}:
+        (tmp_path / name).write_bytes((sl.DATA_DIR / name).read_bytes())
+    sl.write_list(tmp_path / "fast_chargers_eu.npz", [
+        site(53.0, "Same"), site(53.1, "Only here"), site(53.2, "Supercharger", ("CCS2", "Tesla")), site(53.3, "Tesla twice", ("Tesla",))], "2026-12-20")
+    sl.write_list(tmp_path / "fast_chargers_de.npz", [
+        site(53.001, "Same GmbH", power=300.0), site(53.2005, "Next to a Tesla site"), site(53.301, "Tesla", ("CCS2", "Tesla"))], "2026-12-08")
+    sl.write_list(tmp_path / "level2_chargers_eu.npz", [site(53.0, "Inn", ("Type 2",), 11.0, lodging=True)], "2026-12-20")
+    sl.write_list(tmp_path / "level2_chargers_de.npz", [site(53.0005, "Town works", ("Type 2",), 22.0, lodging=False)], "2026-12-08")
+
+    def forget():
+        for cached in (sl.station_list, sl._in_both, sl._list_dates, sl._outlines):
+            cached.cache_clear()
+
+    monkeypatch.setattr(sl, "DATA_DIR", tmp_path)
+    try:
+        forget()
+        found = {c.name: c for c in sl.stations_near("ev_dc_fast", 53.15, 9.0, 40.0)}
+        assert set(found) == {"Same GmbH", "Only here", "Supercharger", "Next to a Tesla site", "Tesla"}
+        assert (found["Same GmbH"].source, found["Same GmbH"].power_kw, found["Same GmbH"].id) == ("bnetza", 300.0, "bnetza_dc_53.0010_9.0000")
+        # A hotel that only OpenStreetMap knows of makes the register's charger a place to spend the night
+        (inn,) = sl.stations_near("ev_l2", 53.0, 9.0, 5.0)
+        assert (inn.name, inn.source, inn.lodging, inn.power_kw) == ("Town works", "bnetza", True, 22.0)
+
+        # The register files may be deleted (the Swiss ones have to be for commercial use): OpenStreetMap is left
+        for name in ("fast_chargers_de.npz", "level2_chargers_de.npz", "fast_chargers_ch.npz"):
+            (tmp_path / name).unlink()
+        forget()
+        assert {c.name for c in sl.stations_near("ev_dc_fast", 53.15, 9.0, 40.0)} == {"Same", "Only here", "Supercharger", "Tesla twice"}
+        assert set(sl.list_dates()) == {"osm_list", "afdc", "osm_eu", "irve"} and sl.has_gaps("ev_dc_fast", [53.0], [9.0]).all()
+    finally:
+        monkeypatch.undo()
+        forget()
+
+
+def test_charger_registers_are_read_and_put_together_into_sites(tmp_path: Path) -> None:
+    import csv
+    import json
+
+    build = _build_station_lists()
+
+    # Germany: up to six points on a line, a decimal comma, and either a power for each plug or one for all
+    head = "Ladeeinrichtungs-ID;Betreiber;Anzeigename (Karte);Ort;Breitengrad;Längengrad;Standortbezeichnung;" + ";".join(f"Steckertypen{k};Nennleistung Stecker{k}" for k in range(1, 7))
+    ccs, socket = "DC Fahrzeugkupplung Typ Combo 2 (CCS)", "AC Typ 2 Steckdose"
+    lines = [
+        f'1;IONITY GmbH;;Greding;49,0400;11,3500;;{ccs};350;"{ccs}; DC CHAdeMO";"350; 50"' + ";" * 8,
+        f'2;Volt AG & Co. KG;;HOF;50,3000;11,9000;Hotel Post;{socket};22;"{socket}; AC Schuko";"11; 3,7"' + ";" * 8,
+        f"3;Tesla Germany GmbH;;Hof;50,3100;11,9000;;{ccs};250" + ";" * 10,
+    ]
+    (tmp_path / "de.csv").write_text("Ladesäulenregister;\nLetzte Aktualisierung vom: 08.12.2026;\n" + "\n".join([head, *lines]) + "\n", encoding="utf-8-sig")
+    fast, slow, as_of = build.germany(tmp_path / "de.csv")
+    assert as_of == "2026-12-08" and [(p["name"], p["power_kw"], p["plugs"]) for p in fast] == [
+        ("IONITY, Greding", 350.0, ["CCS2"]), ("IONITY, Greding", 350.0, ["CCS2", "CHAdeMO"]), ("Tesla Germany, Hof", 250.0, ["CCS2", "Tesla"])]
+    assert [(p["name"], p["power_kw"], p["lodging"]) for p in slow] == [("Volt, Hof", 22.0, True), ("Volt, Hof", 11.0, True)]
+    (ionity, tesla), about = build.register_sites(fast, True)
+    assert (ionity["ports"], ionity["plugs"], tesla["ports"]) == (2, ["CCS2", "CHAdeMO"], 1)
+    assert about == {"sites": 2, "points": 3, "power given": 2, "power network": 0, "power assumed": 0}
+
+    # France: one point on a line, power in watts now and then, two-wheelers and lorries among them
+    cols = ["nom_enseigne", "nom_operateur", "nom_station", "adresse_station", "puissance_nominale", "prise_type_2", "prise_type_combo_ccs", "prise_type_chademo",
+            "condition_acces", "station_deux_roues", "consolidated_latitude", "consolidated_longitude", "datagouv_last_modified"]
+    base = dict.fromkeys(cols, "false") | {"nom_operateur": "Op", "nom_station": "S", "adresse_station": "1 Rue X, 38000 GRENOBLE", "condition_acces": "Accès libre",
+                                           "consolidated_latitude": "45.2", "consolidated_longitude": "5.7", "datagouv_last_modified": "2026-12-19T05:40:06"}
+    rows = [
+        {"nom_enseigne": "Tesla", "puissance_nominale": "250", "prise_type_combo_ccs": "true", "nom_station": "Avallon, France", "adresse_station": "33, rue X"},
+        {"nom_enseigne": "IONITY GmbH IONITY Langres", "puissance_nominale": "350", "prise_type_combo_ccs": "true", "adresse_station": "Aire de Langres"},
+        {"nom_enseigne": "Fast SAS", "puissance_nominale": "150000", "prise_type_combo_ccs": "true", "condition_acces": "Accès réservé"},
+        {"nom_enseigne": "Both", "puissance_nominale": "22", "prise_type_combo_ccs": "true", "prise_type_2": "true"},
+        {"nom_enseigne": "Bikes", "puissance_nominale": "3", "prise_type_2": "true", "station_deux_roues": "true"},
+        {"nom_enseigne": "Milence", "puissance_nominale": "400", "prise_type_combo_ccs": "true"},
+        {"nom_enseigne": "Town", "nom_station": "Hôtel de Ville", "puissance_nominale": "0", "prise_type_2": "true"},
+        {"nom_enseigne": "Household", "puissance_nominale": "3"},
+    ]
+    with open(tmp_path / "fr.csv", "w", encoding="utf-8", newline="") as f:
+        out = csv.DictWriter(f, cols)
+        out.writeheader()
+        out.writerows(base | r for r in rows)
+    fast, slow, as_of = build.france(tmp_path / "fr.csv")
+    assert as_of == "2026-12-19" and [(p["name"], p["power_kw"]) for p in fast] == [("Tesla, Avallon", 250.0), ("IONITY Langres", 350.0), ("Fast, Grenoble", 150.0)]
+    assert [(p["brand"], p["power_kw"], p["lodging"]) for p in slow] == [("Both", 22.0, False), ("Town", 0.0, False)]
+    (site,), about = build.register_sites(slow, False)  # the same place, reported by two
+    assert (site["brand"], site["power_kw"], site["ports"], about["power given"]) == ("Both", 22.0, 1, 1)
+
+    # Switzerland: the facts are in the text shown on the map
+    text = ("<tr><td>Socket CCS<br/>150.0kW<br/>x</td></tr><tr><td>Socket Type 2<br/>43.0kW<br/>x</td></tr>"
+            '<td class="cell-left">Operator</td><td>{}</td></tr><tr><td class="cell-left">Location</td><td>Dorfstrasse 2, 7220 Schiers</td>')
+    data = {"generated_at": "2026-12-21T23:37:29Z", "features": [
+        {"id": f"{code}*1", "geometry": {"coordinates": [9.68, lat]}, "properties": {"description": text.format(who)}}
+        for code, lat, who in (("CH*SIN", 46.9, '<a href="https://sintio.ch">Sintio</a>'), ("CH*ECU", 47.0, "Not specified"))]}
+    (tmp_path / "ch.json").write_text(json.dumps(data), encoding="utf-8")
+    fast, slow, as_of = build.switzerland(tmp_path / "ch.json")
+    assert as_of == "2026-12-21" and [p["name"] for p in fast] == ["Sintio, Schiers", "eCarUp, Schiers"] and len(slow) == 2
+    assert [s["power_kw"] for s in build.register_sites(slow, False)[0]] == [22.0, 22.0]
+
+    # A network's other sites speak for one without a power; a position outside the country is a wrong one
+    volt = [build._register_row(48.0 + 0.1 * k, 10.0, 200.0, True, "Volt GmbH", "") for k in range(10)]
+    silent = [build._register_row(50.0, 10.0, 0.0, True, who, "") for who in ("Volt GmbH", "Else AG", "Tesla SARL")]
+    got = {s["brand"]: (s["power_kw"], s["how"]) for s in build.register_sites([*volt, *({**p, "lat": 50.0 + k} for k, p in enumerate(silent))], True)[0] if s["lat"] >= 50.0}
+    assert got == {"Volt": (200.0, "network"), "Else": (50.0, "assumed"), "Tesla": (150.0, "assumed")}
+    square = [np.array([[9.0, 47.0], [11.0, 47.0], [11.0, 49.0], [9.0, 49.0], [9.0, 47.0]])]
+    assert [p["lat"] for p in build._near_country([{"lat": x, "lon": 10.0} for x in (48.0, 49.01, 49.1, 0.0)], square)] == [48.0, 49.01]
+
+
+def test_european_plugs_fit_the_cars_that_can_use_them() -> None:
+    from drivecycle_gen.scheduler import _can_charge_at, _fits_level2
+    from drivecycle_gen.stations import StationFinder
+    from drivecycle_gen.vehicle import build_vehicle_spec
+
+    ev = {plug: build_vehicle_spec("midsize_suv", "bev", dc_plug=plug) for plug in ("any", "ccs", "nacs")}
+    phev = build_vehicle_spec("midsize_suv", "phev")
+
+    def fits(check, *plugs):
+        return [check(ev[p], _charger("X", 100.0, plugs=plugs)) for p in ("any", "ccs", "nacs")]
+
+    # Any CCS2 charger takes every car; a site for Teslas alone only a Tesla; an old CHAdeMO one none
+    assert fits(_can_charge_at, "CCS2") == fits(_can_charge_at, "CCS2", "Tesla") == [True, True, True]
+    assert fits(_can_charge_at, "Tesla") == [True, False, True] and fits(_can_charge_at, "CHAdeMO") == [False, False, False]
+    # North America is as it was: a CCS1 charger is no use to a car that charges on NACS only
+    assert fits(_can_charge_at, "CCS1") == [True, True, False] and fits(_can_charge_at, "NACS") == [True, False, True]
+    assert fits(_fits_level2, "Type 2") == [True, True, True] and fits(_fits_level2, "Tesla") == [True, False, True]
+    assert _fits_level2(phev, _charger("X", 100.0, plugs=("Type 2",))) and not _fits_level2(phev, _charger("X", 100.0, plugs=("Tesla",)))
+
+    # The live search, still used on other continents, tells the two CCS plugs apart as well
+    def found(tags):
+        (rec,) = StationFinder._records_from_elements([{"type": "node", "id": 1, "lat": -33.9, "lon": 151.2, "tags": {"amenity": "charging_station", **tags}}], -33.9, 151.2)
+        return rec.plugs
+
+    assert found({"socket:type2_combo": "2"}) == ["CCS2"] and found({"socket:type1_combo": "2"}) == ["CCS1", "J1772"]
+
+
+def test_european_charger_rows_say_what_openstreetmap_says_and_guess_with_care() -> None:
+    build = _build_station_lists()
+
+    def at(lat, lon=10.0, **tags):
+        return {"lat": lat, "lon": lon, "tags": {k.replace("__", ":"): v for k, v in tags.items()}}
+
+    def rows(stations, points=(), lodging=()):
+        fast, slow, about = build.european_charger_rows(list(stations), list(points), list(lodging))
+        return {r["name"]: r for r in fast}, {r["name"]: r for r in slow}, about
+
+    fast, slow, about = rows([
+        at(50.0, name="Hub", socket__type2_combo="4", socket__type2_combo__output="2 x 300 kW", socket__chademo="1", socket__type2="2", socket__type2__output="43 kW"),
+        at(50.1, name="Megawatt", socket__type2_combo="2", socket__type2_combo__output="600 kW"),
+        at(50.2, name="No power", socket__type2_combo="yes"),
+        at(50.3, name="Open", brand="Tesla Supercharger", socket__type2_combo="8", access="customers"),
+        at(50.4, name="Teslas only", brand="Tesla Supercharger", socket__tesla_supercharger="8", socket__type2_combo="8", access__conditional="yes @ tesla_vehicles"),
+        at(50.5, name="Street", capacity="2"),
+        at(50.6, name="Strong", maxpower="150 kW", capacity="150"),  # the power given as the number of plugs too
+        *(at(51.0 + 0.1 * k, name=name, **tags) for k, (name, tags) in enumerate({
+            "Private": {"socket__type2_combo": "1", "access": "private"}, "Lorries": {"socket__type2_combo": "1", "motorcar": "no"},
+            "Bikes": {"bicycle": "yes"}, "Household": {"socket__schuko": "2"}, "Old Leaf": {"socket__chademo": "1"}}.items())),
+    ])
+    assert set(fast) == {"Hub", "Megawatt", "No power", "Open", "Teslas only", "Strong"} and set(slow) == {"Hub", "Street"}
+    assert {n: r["power_kw"] for n, r in fast.items()} == {"Hub": 300.0, "Megawatt": 400.0, "No power": 50.0, "Open": 150.0, "Teslas only": 150.0, "Strong": 150.0}
+    assert (fast["Hub"]["plugs"], fast["Hub"]["ports"]) == (["CCS2", "CHAdeMO"], 4) and (fast["Strong"]["plugs"], fast["Strong"]["ports"]) == (["CCS2"], 0)
+    assert fast["Open"]["plugs"] == ["CCS2", "Tesla"] and fast["Teslas only"]["plugs"] == ["Tesla"]
+    # No more than the 22 kW up to which the simulator takes a charger for an AC one; nothing said is 11 kW, plug unknown
+    assert (slow["Hub"]["power_kw"], slow["Hub"]["plugs"]) == (22.0, ["Type 2"])
+    assert (slow["Street"]["power_kw"], slow["Street"]["plugs"], slow["Street"]["ports"]) == (11.0, [], 2)
+    assert about["fast"] == {"sites": 6, "plug not given": 1, "power given": 3, "power network": 0, "power assumed": 3}
+
+    # A network's other sites speak for one that says nothing, once there are ten of them
+    net = [at(40.0 + 0.1 * k, name=f"N{k}", network="Volt", socket__type2_combo="2", socket__type2_combo__output="200 kW") for k in range(10)]
+    silent = at(45.0, name="Silent", network="Volt")
+    fast, slow, _ = rows([*net, silent])
+    assert fast["Silent"]["power_kw"] == 200.0 and fast["Silent"]["how"] == "network" and not slow
+    fast, slow, _ = rows([*net[:9], silent])
+    assert "Silent" not in fast and slow["Silent"]["power_kw"] == 11.0
+
+    # The charge points mapped beside a station fill in what it does not say; a hotel next door makes it a place to sleep
+    points = [at(50.0 + 1e-5 * k, man_made="charge_point", socket__type2_combo="1", socket__type2_combo__output="150 kW") for k in range(3)]
+    fast, _, _ = rows([at(50.0, name="Row")], points)
+    assert (fast["Row"]["power_kw"], fast["Row"]["ports"]) == (150.0, 3)
+    _, slow, _ = rows([at(50.0, name="By the inn", socket__type2="2"), at(50.1, name="Alone", socket__type2="2")], lodging=[(50.0005, 10.0)])
+    assert (slow["By the inn"]["lodging"], slow["Alone"]["lodging"]) == (True, False)
+    # Columns mapped one by one are one site; another network's beside them is its own
+    row = [at(50.0 + 2e-4 * k, name=f"C{k}", brand="Volt", socket__type2_combo="1", socket__type2_combo__output="100 kW") for k in range(3)]
+    fast, _, _ = rows([*row, at(50.0, name="Other", brand="Ampere", socket__type2_combo="1")])
+    assert len(fast) == 2 and max(r["ports"] for r in fast.values()) == 3
 
 
 def test_driver_looks_ahead_and_picks_among_the_chargers_in_reach(tmp_path: Path, monkeypatch) -> None:
@@ -6980,7 +7238,8 @@ def test_driver_looks_ahead_and_picks_among_the_chargers_in_reach(tmp_path: Path
     gt, names, *_ = drive([_charger("Too far", 480.0)])
     search = gt["station_search"]
     assert gt["completed"] is False and names == []
-    assert (search["live"], search["complete"], search["no_charger_in_reach"], set(search["list_dates"])) == (True, True, True, {"afdc", "osm_list"})
+    assert (search["live"], search["complete"], search["no_charger_in_reach"], set(search["list_dates"])) == (True, True, True, {"afdc", "osm_list", "osm_eu", "bnetza", "irve", "bfe"})
+    assert search["partial_list"] is False
     # A gap too long for the car: it gets as far as it can, without charging again and again before the gap
     gt, names, *_ = drive([_charger("Before gap", 170.0), _charger("Too far", 700.0)], edges=13)
     assert gt["completed"] is False and names == ["Before gap"]

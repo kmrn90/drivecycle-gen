@@ -237,7 +237,8 @@ class VehicleSpec(BaseModel):
     daily_charge_target_frac: float = Field(default=0.90, gt=0.2, le=1.0)
     # Highest power the car takes at a fast charger; 0 derives it from the pack size
     max_dc_charge_kw: float = Field(default=0.0, ge=0.0, le=500.0)
-    # Fast-charging plugs the car can use. "any": its own plug and an adapter, which covers CCS and NACS
+    # Fast-charging plugs the car can use. "any": its own plug and an adapter, which covers CCS and NACS. In Europe
+    # "ccs" is a CCS2 car that is no Tesla, and "nacs" a Tesla, which has a CCS2 socket there and can use both
     dc_plug: Literal["any", "ccs", "nacs"] = "any"
     long_trip_ev_buffer_min_mi: float = Field(default=20.0, ge=5.0)
     long_trip_ev_buffer_max_mi: float = Field(default=50.0, ge=10.0)
@@ -284,7 +285,7 @@ class StationRecord(BaseModel):
     ports: int = 0  # charging ports, 0 when not known
     lodging: bool = False  # at a hotel, inn or campground: somewhere to stay while the car charges
     # "generic" is a made-up stop, placed on the route where no real station could be looked up
-    source: Literal["overpass", "curated", "generic", "afdc", "photon", "osm_list"] = "curated"
+    source: Literal["overpass", "curated", "generic", "afdc", "photon", "osm_list", "osm_eu", "bnetza", "irve", "bfe"] = "curated"
     detour_km: float = 0.0
 
     def to_geopoint(self) -> GeoPoint:
