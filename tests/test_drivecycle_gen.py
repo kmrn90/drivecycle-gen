@@ -3430,7 +3430,7 @@ def test_regression_bev_plan_credits_only_what_each_stop_delivers(tmp_path: Path
     real_finder = scheduler_mod.StationFinder
 
     class _SlowFinder(real_finder):  # type: ignore[misc, valid-type]
-        def find_nearest(self, lat, lon, kind="any", max_radius_km=12.0):
+        def find_nearest(self, lat, lon, kind="any", max_radius_km=12.0, **kw):
             return StationRecord(
                 id=f"slow_{lat:.3f}_{lon:.3f}", name="Slow DC", lat=lat, lon=lon,
                 station_type="ev_dc_fast", power_kw=50.0, source="curated",
@@ -3506,7 +3506,7 @@ def test_regression_planned_stops_stay_on_the_corridor(tmp_path: Path, monkeypat
     real_finder = scheduler_mod.StationFinder
 
     class _WrongSideFinder(real_finder):  # type: ignore[misc, valid-type]
-        def find_nearest(self, lat, lon, kind="any", max_radius_km=12.0):
+        def find_nearest(self, lat, lon, kind="any", max_radius_km=12.0, **kw):
             # ~130 m north of the route: nearest graph node is on the opposite (eastbound) carriageway
             return StationRecord(
                 id=f"wrong_side_{lon:.3f}", name="Wrong-Side Plaza", lat=41.5012, lon=lon,
@@ -3539,7 +3539,7 @@ def test_regression_stop_plan_continues_from_where_each_stop_really_is(tmp_path:
 
     def _offset_finder(lon_offset: float):
         class _Finder(real_finder):  # type: ignore[misc, valid-type]
-            def find_nearest(self, lat, lon, kind="any", max_radius_km=12.0):
+            def find_nearest(self, lat, lon, kind="any", max_radius_km=12.0, **kw):
                 s_lon = round((lon + lon_offset) / 0.01) * 0.01
                 return StationRecord(
                     id=f"st_{s_lon:.2f}", name="Plaza", lat=41.5, lon=s_lon,
@@ -3614,7 +3614,7 @@ def test_regression_stop_plan_continues_from_where_each_stop_really_is(tmp_path:
     prov_edge = OSMnxRouteProvider(graph=G, cache_dir=tmp_path / "cache")
 
     class _NoStations(real_finder):  # type: ignore[misc, valid-type]
-        def find_nearest(self, lat, lon, kind="any", max_radius_km=12.0):
+        def find_nearest(self, lat, lon, kind="any", max_radius_km=12.0, **kw):
             return None
 
     monkeypatch.setattr(scheduler_mod, "StationFinder", _NoStations)
@@ -4673,7 +4673,7 @@ def test_regression_road_trip_hotel_checkout_manual_stop_snapped_stop_and_warm_l
 
     # 4. With snapped stops the next leg leaves from the station the vehicle is parked at
     class SnappingFinder(stations_mod.StationFinder):
-        def snap_waypoint(self, point, kind="both", max_radius_km=15.0):
+        def snap_waypoint(self, point, kind="both", max_radius_km=15.0, **kw):
             station = stations_mod.StationRecord(id="st_snap", name="Snap Fuel", lat=point.lat, lon=point.lon - 0.132, station_type="fuel", source="curated", detour_km=11.0)
             return station.to_geopoint(), station
 
@@ -7273,6 +7273,86 @@ def test_driver_looks_ahead_and_picks_among_the_chargers_in_reach(tmp_path: Path
     pumps = [_charger("Pump", 330.0 + 14.0 * k).model_copy(update={"id": f"f{k}", "name": f"Pump {k}", "station_type": "fuel"}) for k in range(20)]
     gt, names, soaks, _ = drive([], edges=13, vtype="ice", fuel=pumps)
     assert gt["completed"] and names and all(n.startswith("Pump") and s.refueled for n, s in zip(names, soaks))
+
+
+def test_added_charging_stop_goes_to_a_charger_that_fits_the_car(tmp_path: Path, monkeypatch) -> None:
+    """A charging stop added by hand went to the nearest charger, for a CCS car also to one for Teslas alone."""
+    import drivecycle_gen.stations as stations_mod
+    from drivecycle_gen.models import WaypointStop
+    from drivecycle_gen.scheduler import _can_charge_at
+    from drivecycle_gen.station_lists import station_list, stations_near
+    from drivecycle_gen.stations import StationFinder
+    from drivecycle_gen.vehicle import build_vehicle_spec
+
+    cars = {plug: build_vehicle_spec("midsize_suv", "bev", ev_range_mi=280, dc_plug=plug) for plug in ("any", "ccs", "nacs")}
+
+    # 1. The bundled lists of both continents, with their names for Tesla's plug and for the one of other cars: stops
+    #    at sites for Teslas alone, spread over the continent
+    finder = StationFinder(cache_dir=tmp_path / "c")
+    for area, tesla_plug, ccs_plug in (("north_america", "NACS", "CCS1"), ("europe", "Tesla", "CCS2")):
+        chargers = station_list("ev_dc_fast", area)
+        sites = [st for st in chargers.near(chargers.lat, chargers.lon, 0.01) if st.plugs == [tesla_plug]]
+        sites = sites[:: max(1, len(sites) // 80)]
+        moved = 0
+        for site in sites:
+            plain = finder.find_nearest(site.lat, site.lon, kind="ev_dc_fast", max_radius_km=15.0)
+            found = {
+                plug: finder.find_nearest(site.lat, site.lon, kind="ev_dc_fast", max_radius_km=15.0, usable=lambda st: _can_charge_at(car, st))
+                for plug, car in cars.items()
+            }
+            assert found["nacs"] is not None and _can_charge_at(cars["nacs"], found["nacs"])
+            assert found["any"] == plain or plain.plugs == ["CHAdeMO"]
+            fitting = [st for st in stations_near("ev_dc_fast", site.lat, site.lon, 15.0) if ccs_plug in st.plugs]
+            assert (found["ccs"] is None) == (not fitting)
+            if found["ccs"] is not None:
+                assert ccs_plug in found["ccs"].plugs
+                moved += found["ccs"].id != plain.id
+        assert moved > len(sites) // 3
+
+    # Elsewhere, among what a live search finds, and what the place search finds while that one is down
+    here = [_charger(name, km, plugs=plugs).model_copy(update={"lat": -33.9, "detour_km": km}) for name, km, plugs in (("Tesla", 1.0, ("NACS",)), ("Combo", 4.0, ("CCS1",)))]
+    for down in (False, True):
+        finder._outage_until = float("inf") if down else 0.0
+        monkeypatch.setattr(finder, "_query_overpass", lambda *a, **k: [] if down else here)
+        monkeypatch.setattr(finder, "_query_photon", lambda *a: here)
+        names = [finder.find_nearest(-33.9, here[0].lon, kind="ev_dc_fast", usable=lambda st: _can_charge_at(car, st)).name for car in cars.values()]
+        assert names == ["Tesla", "Combo", "Tesla"]
+
+    # 2. Whole trips, with a stop asked for 110 km along the road
+    def stops_of(stations, plug="any", vtype="bev", mode="charge", n=44, by_hand=True, **kw):
+        monkeypatch.setattr(stations_mod, "CURATED_STATIONS", list(stations))
+        asked = [WaypointStop(point=_corridor_pt(22, "Asked for", 5.0), mode=mode)] if by_hand else []
+        car = cars[plug] if vtype == "bev" else build_vehicle_spec("midsize_suv", vtype, dc_plug=plug)
+        trip = generate_road_trip(
+            [_corridor_pt(0, "A", 5.0), *asked, _corridor_pt(n, "B", 5.0)], GREAT_LAKES_CORRIDOR, _straight_corridor_provider(tmp_path, n, 5.0),
+            start_time=datetime(2026, 7, 11, 8), weather="climatology", vehicle=car, use_overpass=False, dt_s=1.0, seed=0,
+            cache_dir=str(tmp_path / "cache"), **{"auto_vehicle_stops": False, "snap_stops": True, **kw},
+        )
+        return [s.ground_truth["location_name"] for s in _road_trip_events(trip)[1]]
+
+    tesla, combo = _charger("Tesla", 111.0, plugs=("NACS",)), _charger("Combo", 116.0)
+    old = _charger("Old", 110.0, plugs=("CHAdeMO",))
+    for mode in ("charge", "auto"):
+        assert [stops_of([old, tesla, combo], plug, mode=mode) for plug in cars] == [["Tesla"], ["Combo"], ["Tesla"]]
+    # None that fits within 15 km: the stop stays where it was asked for, as it does where there is no charger
+    assert stops_of([old, tesla, _charger("Far", 130.0)], "ccs") == stops_of([], "ccs") == ["Asked for"]
+
+    # A stop to charge and refuel: plazas have to fit too. What fits a fast charger is no matter to a car that
+    # does not use one, whatever plug the page still has selected for it
+    plaza = tesla.model_copy(update={"id": "plaza", "name": "Plaza", "station_type": "combo", "plugs": ["NACS", "Gasoline"]})
+    pump = tesla.model_copy(update={"id": "pump", "name": "Pump", "station_type": "fuel", "power_kw": 0.0, "plugs": ["Gasoline", "Diesel"]})
+    assert [stops_of([plaza, combo], plug, mode="charge_and_refuel") for plug in cars] == [["Plaza"], ["Combo"], ["Plaza"]]
+    for vtype in ("ice", "phev"):
+        assert stops_of([plaza, combo], "ccs", vtype, mode="charge_and_refuel") == ["Plaza"]
+        assert stops_of([pump, combo], "ccs", vtype, mode="refuel") == ["Pump"]
+    assert stops_of([pump, combo], "ccs", mode="refuel") == ["Pump"]
+
+    # 3. Stops the planner adds without the list of stations beside the road: at a fixed distance, and by range
+    road = [_charger(f"{name} {k}", 20.0 * k + off, plugs=plugs) for k in range(1, 30) for name, off, plugs in (("Tesla", 0.0, ("NACS",)), ("Combo", 6.0, ("CCS1",)))]
+    for how in ({"auto_stop_interval_km": 100.0}, {"auto_vehicle_stops": True}):
+        for plug, kinds in (("ccs", {"Combo"}), ("nacs", {"Tesla"})):
+            names = stops_of(road, plug, n=110, by_hand=False, **how)
+            assert names and {name.split()[0] for name in names} == kinds, (how, plug, names)
 
 
 def test_plugin_hybrid_sleeps_at_a_level2_hotel_and_never_fast_charges(tmp_path: Path, monkeypatch) -> None:

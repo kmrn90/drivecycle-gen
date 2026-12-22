@@ -1646,7 +1646,9 @@ def _plan_vehicle_road_trip_stops(
         lat_i, lon_i = float(preview.lat[i]), float(preview.lon[i])
         trig_m = float(cum_m[i]) * route_scale
         max_forward_m = max_forward_km * 1000.0
-        st = finder.find_nearest(lat_i, lon_i, kind=kind, max_radius_km=28.0) if search else None
+        st = None
+        if search:
+            st = finder.find_nearest(lat_i, lon_i, kind=kind, max_radius_km=28.0, usable=lambda st: _can_charge_at(vehicle, st))
         if st is not None and st.id not in used_station_ids and _hav_km(st.lat, st.lon, end_lat, end_lon) >= 12.0:
             st_pos_m, detour_km = _station_route_pos(st, trig_m)
             # Reject snapped stations that are too far ahead (eating the reserve), a long drive off the
@@ -2487,7 +2489,11 @@ def generate_road_trip(
                 if m_end_stop.mode == "charge"
                 else ("fuel" if m_end_stop.mode == "refuel" else ("both" if m_end_stop.mode == "charge_and_refuel" else stop_kind))
             )
-            gp_s, st_s = finder.snap_waypoint(m_end_stop.point, kind=snap_k, max_radius_km=15.0)
+            # Only an electric car fast-charges: for the others the plug says nothing about where they can stop
+            gp_s, st_s = finder.snap_waypoint(
+                m_end_stop.point, kind=snap_k, max_radius_km=15.0,
+                usable=lambda st: vspec.vehicle_type != "bev" or _can_charge_at(vspec, st),
+            )
             if st_s is not None and (snap_k != "ev_l2" or _fits_level2(vspec, st_s)):
                 station_by_wp_id[gp_s.id] = st_s
                 resolved_end_stop = m_end_stop.model_copy(update={"point": gp_s})
