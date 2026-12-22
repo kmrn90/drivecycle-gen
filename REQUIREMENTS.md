@@ -13,7 +13,7 @@ Each trip outputs aligned, fixed-step time-series arrays (default `0.05 s` / `20
 | `elevation` | `m` | DEM elevation with tunnel/bridge portal interpolation |
 | `ambient_temp` / `battery_temp_c` | `degC` | Ambient air temperature and lumped battery pack thermal state |
 | `headwind_mps` / `crosswind_mps` | `m/s` | Route-projected aerodynamic headwind and crosswind components |
-| `plugged_in` / `charger_kw` / `refueling` | `0/1` / `kW` / `0/1` | Charging and refueling state across trips and soaks |
+| `plugged_in` / `charger_kw` / `refueling` | `0/1` / `kW` / `0/1` | Charging and refueling state across trips and soaks. `charger_kw` is the power drawn: in a DC fast charge it follows the battery's level and temperature (`charging.py`) |
 | `on_ferry` | `0/1` | Only on trips with a ferry crossing: 1 while the car is carried, parked and switched off |
 | `wheel_power_kw` / `aux_power_kw` | `kW` | EPA MY2026 road-load wheel power and dynamic HVAC/accessory load |
 | `ev_range_rem_mi` / `fuel_range_rem_mi` / `energy_pct` | `mi` / `mi` / `%` | Energy-equivalent remaining range and state of charge |

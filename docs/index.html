@@ -2889,7 +2889,7 @@ function buildMapGeoJSON(payload) {
   const stopFeatures = [];
   for (const st of (payload.stops || [])) {
     const col = st.stop_type === 'hotel' ? '#475569' : (st.plugged_in ? '#2563eb' : (st.refueled ? '#334155' : '#64748b'));
-    const kwStr = st.plugged_in && st.charger_kw > 0 ? ` · ${Math.round(st.charger_kw)} kW` : '';
+    const kwStr = stopPowerText(st);
     const html = `<strong>${escHtml(st.name)}</strong><br/>${escHtml(String(st.stop_type || '').replace(/_/g, ' '))}${kwStr}<br/>@ ${fmtDist(st.dist_km)} · Dwell ${st.duration_min.toFixed(0)} min`
       + (st.made_up ? `<br/><em>${escHtml(stopSourceText(st, payload.station_search))}</em>` : '');
     stopFeatures.push({
@@ -4048,6 +4048,13 @@ function stopSourceText(st, search) {
   return STOP_SOURCES[st.source] ? `Source: ${STOP_SOURCES[st.source]}${asOf ? `, ${asOf}` : ''}` : '';
 }
 
+// The charger's rating, and for a fast charge what the car really drew from it
+function stopPowerText(st) {
+  if (!st.plugged_in || !(st.charger_kw > 0)) return '';
+  const rated = Math.round(st.charger_kw);
+  return st.charge_avg_kw > 0 ? ` · ${rated} kW charger, ${Math.round(st.charge_avg_kw)} kW on average` : ` · ${rated} kW`;
+}
+
 function elevationNotice(kind) {
   const used = kind === 'detroit' ? 'an approximate terrain model was used' : (kind === 'explicit' ? 'stand-in terrain was used' : 'flat ground was used');
   return `No elevation data: the elevation service did not answer, so ${used} for some or all of the road. Hills, grades and their effect on energy use are missing. Run it again later for real terrain.`;
@@ -4149,7 +4156,7 @@ function renderRoutePayload(payload, fitMap = false) {
       const card = document.createElement('div');
       card.className = 'station-card';
       const tag = st.stop_type === 'hotel' ? '[Hotel]' : (st.plugged_in && st.refueled ? '[Charge+Fuel]' : (st.plugged_in ? '[Charge]' : (st.refueled ? '[Fuel]' : '[Park]')));
-      const kw = st.plugged_in && st.charger_kw > 0 ? ` · ${Math.round(st.charger_kw)} kW` : '';
+      const kw = stopPowerText(st);
       const plugs = st.plugs && st.plugs.length ? ` · ${escHtml(st.plugs.join(', '))}` : '';
       card.innerHTML = `
         <div class="st-title"><span style="color:var(--accent);font-weight:600;margin-right:4px;">${tag}</span>${escHtml(st.name)}</div>
@@ -5599,13 +5606,24 @@ function drawEnergyProfile() {
         let j = i;
         while (j + 1 < n && plug[j + 1] === 1) j++;
         const xa = xOf(xs[i]), xb = Math.max(xa + 5, xOf(xs[j]));
-        const isL2 = (chgKw[i] || 0) <= 20;
+        let topKw = 0;  // a fast charge starts and ends well below its peak
+        for (let k = i; k <= j; k++) topKw = Math.max(topKw, chgKw[k] || 0);
+        const isL2 = topKw <= 20;
         ctx.fillStyle = isL2 ? cssVar('--plug-l2') : cssVar('--plug-dc');
         ctx.fillRect(xa, padT, xb - xa, plotH);
         ctx.fillStyle = isL2 ? muted : cssVar('--accent');
         ctx.font = '700 10px system-ui, sans-serif';
         ctx.textAlign = 'center';
-        if (xb - xa >= 30) ctx.fillText(`${Math.round(chgKw[i] || 0)} kW`, 0.5 * (xa + xb), padT + 13);
+        if (xb - xa >= 30) ctx.fillText(`${Math.round(topKw)} kW${!isL2 && xb - xa >= 70 ? ' peak' : ''}`, 0.5 * (xa + xb), padT + 13);
+        if (!isL2 && xb - xa >= 30) {
+          // The power through the charge, as a share of its peak
+          ctx.beginPath();
+          for (let k = i; k <= j; k++) {
+            const x = xOf(xs[k]), y = padT + plotH - ((chgKw[k] || 0) / topKw) * (plotH - 18);
+            if (k === i) ctx.moveTo(x, y); else ctx.lineTo(x, y);
+          }
+          ctx.strokeStyle = cssVar('--accent'); ctx.lineWidth = 1.2; ctx.stroke();
+        }
         i = j;
       }
     }

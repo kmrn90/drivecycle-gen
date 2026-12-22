@@ -520,6 +520,17 @@ def cold_pack_discharge_eff_factor(pack_temp_c: float) -> float:
 # Thermal time constant (minutes) of a parked pack relaxing toward ambient, by powertrain
 PACK_SOAK_TAU_MIN: dict[str, float] = {"bev": 390.0, "phev": 240.0, "hybrid": 120.0, "ice": 60.0}
 
+# While driving: heat capacity (kJ/K), and heat lost to the air at rest (kW/K) and per m/s of speed
+_PACK_HEAT_CAPACITY = {"bev": 340.0, "phev": 125.0, "hybrid": 48.0, "ice": 30.0}
+_PACK_LOSS_BASE = {"bev": 0.015, "phev": 0.009, "hybrid": 0.007, "ice": 0.008}
+_PACK_LOSS_PER_MPS = {"bev": 0.00045, "phev": 0.00030, "hybrid": 0.00025, "ice": 0.00025}
+
+
+def pack_cooling_per_s(vel_mps: np.ndarray, vehicle_type: VehicleType) -> np.ndarray:
+    """How fast (1/s) a difference in battery temperature fades while driving at a speed."""
+    loss = _PACK_LOSS_BASE[vehicle_type] + _PACK_LOSS_PER_MPS[vehicle_type] * np.asarray(vel_mps, dtype=float)
+    return loss / _PACK_HEAT_CAPACITY[vehicle_type]
+
 
 def soak_battery_pack_temp_c(
     prev_pack_temp_c: float | None,
@@ -803,9 +814,9 @@ def estimate_cycle_energy(
             charger_kw=vehicle.home_charger_kw if prior_plugged_in else 0.0,
         )
     pack_temp_start = pack_t
-    c_th_kj_k = {"bev": 340.0, "phev": 125.0, "hybrid": 48.0, "ice": 30.0}.get(vtype, 150.0)
-    ua_base_kw_k = {"bev": 0.015, "phev": 0.009, "hybrid": 0.007, "ice": 0.008}.get(vtype, 0.010)
-    ua_v_kw_k = {"bev": 0.00045, "phev": 0.00030, "hybrid": 0.00025, "ice": 0.00025}.get(vtype, 0.0003)
+    c_th_kj_k = _PACK_HEAT_CAPACITY[vtype]
+    ua_base_kw_k = _PACK_LOSS_BASE[vtype]
+    ua_v_kw_k = _PACK_LOSS_PER_MPS[vtype]
 
     for i in range(n):
         dt_i = float(dt_arr[i])

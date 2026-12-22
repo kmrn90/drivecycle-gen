@@ -311,8 +311,10 @@ def stitch_continuous_cycle(
             # Sample that moment (and one second later), or the power stays on until the next sample:
             # a 15 kWh stop on a 60 s grid integrated to 17.5 kWh.
             chg_end_s = float(ev.ground_truth.get("charge_active_s", 0.0)) if (ev.plugged_in and ev.charger_kw > 0.0) else 0.0
-            if 0.0 < chg_end_s < dur:
-                pts = sorted({*pts, chg_end_s, min(dur, chg_end_s + 1.0)})
+            # A fast charge follows the car's charging curve, recorded about once a minute
+            curve: dict[str, list[float]] | None = ev.ground_truth.get("charge_profile") if chg_end_s > 0.0 else None  # type: ignore[assignment]
+            if 0.0 < chg_end_s < dur or curve:
+                pts = sorted({*pts, *(curve["time_s"] if curve else ()), min(dur, chg_end_s), min(dur, chg_end_s + 1.0)})
                 pts = [t for k, t in enumerate(pts) if k == 0 or t > pts[k - 1] + 1e-6]
             rel_t = np.asarray(pts, dtype=float)
             n = len(rel_t)
@@ -333,6 +335,10 @@ def stitch_continuous_cycle(
             if ev.plugged_in and ev.charger_kw > 0.0:
                 chg_b = np.where(rel_t <= charge_active_s + 1e-6, float(ev.charger_kw), 0.0)
                 chg_frac = np.clip(rel_t / max(charge_active_s, 1.0), 0.0, 1.0)
+                if curve:
+                    chg_b = np.where(chg_b > 0.0, np.interp(rel_t, curve["time_s"], curve["power_kw"]), 0.0)
+                    pct = np.interp(rel_t, curve["time_s"], curve["battery_pct"])
+                    chg_frac = (pct - pct[0]) / max(curve["battery_pct"][-1] - curve["battery_pct"][0], 1e-6)
             else:
                 chg_b = np.zeros(n, dtype=float)
                 chg_frac = frac

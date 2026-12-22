@@ -34,7 +34,7 @@ const NAMES = [
   // the low-severity web findings (W26-W31)
   'KM_TO_MI', 'MI_TO_KM', 'isImp', 'distUnit', 'convDistKm', 'fmtDist', 'fmtSignedPct', 'drawChartHeader',
   // typed places and result notices
-  'escHtml', 'resolveTypedPlace', 'resolveTypedPlaces', 'resolveSharedWorkplacePt', 'routeNotices', 'fmtHrMin', 'ferryNotice', 'STOP_SOURCES', 'stopSourceText', 'elevationNotice', 'driversRanEmpty',
+  'escHtml', 'resolveTypedPlace', 'resolveTypedPlaces', 'resolveSharedWorkplacePt', 'routeNotices', 'fmtHrMin', 'ferryNotice', 'STOP_SOURCES', 'stopSourceText', 'stopPowerText', 'elevationNotice', 'driversRanEmpty',
   'fleetNotices', 'renderNotices', '_haversineKm', 'dropScenarioStops', 'keepScenarioStop', 'pinMoved',
   'distInputGet', 'distInputSet', 'evRangeMiFromUi', 'setEvRangeUi', 'autoStopsKmFromUi', 'setAutoStopsUi',
   'SPEED_SETTINGS', 'speedDeltaShown', 'keepSpeedSettingsAcross', 'speedSettingMph', 'setSpeedSettingUi', 'normalizeSpeedSetting', 'speedSettingsSummary', 'syncSpeedSettingInputs', 'speedCliFlags',
@@ -328,6 +328,9 @@ const scenario = `
     off: withSearch({ live: false }, [invented]),
     gap: withSearch({ live: true, complete: true, no_charger_in_reach: true }, [real], trip.ran_empty),
     labels: [real, invented, motel, { plugged_in: true, source: 'photon' }, { source: 'anchor' }].map(st => stopSourceText(st)),
+    power: [
+      { plugged_in: true, charger_kw: 350, charge_avg_kw: 131.8 }, { plugged_in: true, charger_kw: 7.2 }, { plugged_in: false, charger_kw: 350 },
+    ].map(st => stopPowerText(st)),
     dated: stopSourceText(real, { list_dates: { afdc: '2026-12-17' } }),
   };
   out.notices = {
