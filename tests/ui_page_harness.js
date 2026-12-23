@@ -25,18 +25,20 @@ function extract(name) {
 }
 
 const NAMES = [
-  'STATIC_RUN_HINT', 'FLEET_EXPIRED_MSG', 'MIN_AUX_POWER_KW', '_CRC32_TABLE', 'ROUTE_SHARED_CONTROL_IDS',
+  'KM_TO_MI', 'MI_TO_KM', 'OWN_CAR', 'STATIC_RUN_HINT', 'FLEET_EXPIRED_MSG', 'MIN_AUX_POWER_KW', '_CRC32_TABLE', 'ROUTE_SHARED_CONTROL_IDS',
   'snapshotRouteControls', 'restoreRouteControls',
   'setStatus', 'setCliText', 'refreshCliCommand', 'crc32Bytes', 'buildZipBlob',
   'clientHvacAuxPowerKw', 'legacyCopyText', 'copyCliWithFeedback',
   'syncFleetExportOptions', 'exportFleetBundle', 'selectFleetDriver',
   'markPinsChanged', 'loadFleetPreset', 'switchMode', 'rerenderActiveForUnits',
   // the low-severity web findings (W26-W31)
-  'KM_TO_MI', 'MI_TO_KM', 'isImp', 'distUnit', 'convDistKm', 'fmtDist', 'fmtSignedPct', 'drawChartHeader',
+  'isImp', 'distUnit', 'convDistKm', 'fmtDist', 'fmtSignedPct', 'drawChartHeader',
   // typed places and result notices
   'escHtml', 'resolveTypedPlace', 'resolveTypedPlaces', 'resolveSharedWorkplacePt', 'routeNotices', 'DELAY_KINDS', 'delaySentence', 'fmtHrMin', 'ferryNotice', 'STOP_SOURCES', 'stopSourceText', 'stopPowerText', 'elevationNotice', 'driversRanEmpty',
   'fleetNotices', 'renderNotices', '_haversineKm', 'dropScenarioStops', 'keepScenarioStop', 'pinMoved',
   'distInputGet', 'distInputSet', 'evRangeMiFromUi', 'setEvRangeUi', 'autoStopsKmFromUi', 'setAutoStopsUi',
+  'ownCarShown', 'ownCarValue', 'setOwnCarUi', 'setOwnCarFrom', 'ownCarParams', 'ownRoadLoad', 'ownCarCliFlags', 'syncOwnCarInputs',
+  'SEGMENT_DEFAULT_ETW_LBS', 'getSelectedVehicleEtwLbs',
   'SPEED_SETTINGS', 'speedDeltaShown', 'keepSpeedSettingsAcross', 'speedSettingMph', 'setSpeedSettingUi', 'normalizeSpeedSetting', 'speedSettingsSummary', 'syncSpeedSettingInputs', 'speedCliFlags',
   'syncDistanceInputUnits', 'syncEvRangeLimits', 'vehicleTypeChanged', 'MAP_FALLBACK_NOTICE', 'setUnitSystem', 'cliNum', 'handleGlobalEscape', 'mapHoverBound', 'bindLayerHoverOnce',
 ];
@@ -256,6 +258,35 @@ const scenario = `
   const drawn = { hints: [$('cruiseOverInput').placeholder, $('passBoostInput').placeholder], cli: speedCliFlags() };
   setSpeedSettingUi('cruiseOverInput', null); setSpeedSettingUi('passBoostInput', null); $('styleSel').value = 'moderate';
   out.speed_settings = { blank, set_mph, in_kph, clamped, back, in_fleet_tab, after_fleet_tab, fleet, drawn };
+
+  // The figures of the user's own car: blank is the segment's average, the simulator gets pounds and lbf in any unit
+  const ownIds = Object.keys(OWN_CAR);
+  const own = () => ({
+    shown: ownIds.map(id => $(id).value), hints: ownIds.map(id => $(id).placeholder), labels: ownIds.map(id => $(OWN_CAR[id].lbl).textContent),
+    sent: ownCarParams(), cli: ownCarCliFlags(), state: $('ownCarState').textContent, warn: !__toggled.ownCarWarn,
+    battery_hidden: __toggled.ownBattField, range_hint: $('evRangeInput').placeholder, weight_used: getSelectedVehicleEtwLbs(),
+  });
+  activeMode = 'trip'; $('vehSegSel').value = 'midsize_car'; $('vehTypeSel').value = 'bev';
+  setOwnCarFrom(null); syncOwnCarInputs();
+  const own_blank = own();
+  ['4250', '75', '27.02', '0.2873', '0.0122'].forEach((v, i) => { $(ownIds[i]).value = v; });
+  syncOwnCarInputs();
+  const own_set = own();
+  setUnitSystem('metric');
+  const own_metric = own();
+  $('ownWeightInput').value = '2000'; syncOwnCarInputs();
+  const own_typed_kg = own().sent.test_weight_lbs;
+  setOwnCarUi('ownWeightInput', 4250); setUnitSystem('imperial'); setUnitSystem('metric'); setUnitSystem('imperial');
+  const own_back = own();
+  snapshotRouteControls(); setOwnCarFrom({}); const own_in_fleet = own().cli; restoreRouteControls();
+  const own_after_fleet = own().cli;
+  $('ownRlBInput').value = ''; syncOwnCarInputs();
+  const own_two_of_three = own();
+  setOwnCarUi('ownRlBInput', -0.2);
+  $('vehTypeSel').value = 'ice'; vehicleTypeChanged(); syncOwnCarInputs();
+  const own_gas = own();
+  setOwnCarFrom(null); $('vehTypeSel').value = 'bev'; $('vehSegSel').value = 'midsize_suv'; syncOwnCarInputs();
+  out.own_car = { own_blank, own_set, own_metric, own_typed_kg, own_back, own_in_fleet, own_after_fleet, own_two_of_three, own_gas };
 
   // W31: Esc in a text box does not cancel the running simulation; elsewhere it does
   activeSimJob = { id: 'job1' }; pickingTarget = null; __cancels.length = 0;

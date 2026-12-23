@@ -400,6 +400,13 @@
       letter-spacing: 0.03em;
       color: var(--muted);
     }
+    .own-car summary { cursor: pointer; list-style: none; }
+    .own-car summary::-webkit-details-marker { display: none; }
+    .own-car summary .own-car-state { margin-left: auto; font-weight: 600; text-transform: none; letter-spacing: 0; }
+    .own-car:not([open]) summary .acc-chev { transform: none; }
+    .own-car .grid2, .own-car .grid3 { margin-top: 8px; }
+    .own-car .grid3 { grid-template-columns: 1fr 1fr 1fr; }
+    .own-car .acc-note { margin-top: 8px; }
     .viewer-note {
       font-size: 11px;
       color: var(--muted);
@@ -1324,6 +1331,39 @@
                 </div>
               </div>
               <p id="speedSetNote" class="acc-note"></p>
+              <details id="ownCarBox" class="own-car">
+                <summary class="acc-subhead">
+                  <span>Your Own Car's Figures</span>
+                  <span id="ownCarState" class="own-car-state">Optional</span>
+                  <svg class="acc-chev" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><polyline points="6 9 12 15 18 9"/></svg>
+                </summary>
+                <div class="grid2">
+                  <div class="field">
+                    <label id="ownWeightLbl" for="ownWeightInput">Test Weight (lb)</label>
+                    <input id="ownWeightInput" type="number" min="0" step="any" value="" placeholder="Auto" />
+                  </div>
+                  <div id="ownBattField" class="field">
+                    <label id="ownBattLbl" for="ownBattInput">Usable Battery (kWh)</label>
+                    <input id="ownBattInput" type="number" min="0" step="any" value="" placeholder="From range" />
+                  </div>
+                </div>
+                <div class="grid3">
+                  <div class="field">
+                    <label id="ownRlALbl" for="ownRlAInput">A (lbf)</label>
+                    <input id="ownRlAInput" type="number" step="any" value="" placeholder="Auto" />
+                  </div>
+                  <div class="field">
+                    <label id="ownRlBLbl" for="ownRlBInput">B (lbf/mph)</label>
+                    <input id="ownRlBInput" type="number" step="any" value="" placeholder="Auto" />
+                  </div>
+                  <div class="field">
+                    <label id="ownRlCLbl" for="ownRlCInput">C (lbf/mph²)</label>
+                    <input id="ownRlCInput" type="number" step="any" value="" placeholder="Auto" />
+                  </div>
+                </div>
+                <p id="ownCarWarn" class="acc-note hidden" style="color:var(--warn);">Road load needs all three figures: A, B and C.</p>
+                <p class="acc-note">Blank uses the EPA average of the segment. Test weight is the empty car plus <span id="ownCarExtra">300 lb</span>. A, B and C are the road-load target coefficients in EPA's <a href="https://www.epa.gov/compliance-and-fuel-economy-data/data-cars-used-testing-fuel-economy" target="_blank" rel="noopener" style="color:var(--accent);">Test Car List</a>: all three or none.<span class="fleet-only hidden"> In a fleet these describe the average car, and each driver's differs a little.</span></p>
+              </details>
               <div class="grid2">
                 <div class="field route-only">
                   <label>Random Seed</label>
@@ -1719,6 +1759,69 @@ function syncDistanceInputUnits() {
   if ($('autoKmLbl')) $('autoKmLbl').textContent = `Stop Interval (${distUnit()})`;
   syncEvRangeLimits();
   $('autoKmInput').max = imp ? '310' : '500';
+  syncOwnCarInputs();
+}
+// ---------- The figures of the user's own car ----------
+// Blank by default: the EPA average of the segment applies. The simulator takes pounds and lbf; in metric units the
+// fields show kg and newtons. Like the EV range, each field remembers the exact value it was given.
+const OWN_CAR = {
+  ownWeightInput: { key: 'test_weight_lbs', lbl: 'ownWeightLbl', name: 'Test Weight', units: ['lb', 'kg'], si: 0.45359237, dec: 0, seg: 'etw_lbs' },
+  ownBattInput: { key: 'battery_kwh', lbl: 'ownBattLbl', name: 'Usable Battery', units: ['kWh', 'kWh'], si: 1, dec: 2 },
+  ownRlAInput: { key: 'road_load_a_lbf', lbl: 'ownRlALbl', name: 'A', units: ['lbf', 'N'], si: 4.4482216, dec: 2, seg: 'a_lbf' },
+  ownRlBInput: { key: 'road_load_b_lbf_per_mph', lbl: 'ownRlBLbl', name: 'B', units: ['lbf/mph', 'N/(km/h)'], si: 4.4482216 / MI_TO_KM, dec: 4, seg: 'b_lbf_mph' },
+  ownRlCInput: { key: 'road_load_c_lbf_per_mph2', lbl: 'ownRlCLbl', name: 'C', units: ['lbf/mph²', 'N/(km/h)²'], si: 4.4482216 / (MI_TO_KM * MI_TO_KM), dec: 5, seg: 'c_lbf_mph2' },
+};
+function ownCarShown(id, canon) { return String(Number((canon * (isImp() ? 1 : OWN_CAR[id].si)).toFixed(OWN_CAR[id].dec))); }
+function ownCarValue(id) {
+  const el = $(id);
+  const raw = el ? String(el.value || '').trim() : '';
+  if (!raw) return null;
+  if (el.dataset && el.dataset.shown === raw && el.dataset.canon) return Number(el.dataset.canon);
+  const v = parseFloat(raw);
+  return Number.isFinite(v) ? (isImp() ? v : v / OWN_CAR[id].si) : null;
+}
+function setOwnCarUi(id, canon) {
+  const el = $(id);
+  if (!el) return;
+  const ok = canon !== null && canon !== undefined && canon !== '' && Number.isFinite(Number(canon));
+  el.value = ok ? ownCarShown(id, Number(canon)) : '';
+  if (el.dataset) { el.dataset.shown = el.value; el.dataset.canon = ok ? String(Number(canon)) : ''; }
+}
+function setOwnCarFrom(params) { for (const [id, f] of Object.entries(OWN_CAR)) setOwnCarUi(id, (params || {})[f.key] ?? null); }
+// What the simulator is sent. A battery means nothing to a car without a plug
+function ownCarParams() {
+  const plugs = ['bev', 'phev'].includes($('vehTypeSel').value);
+  const out = {};
+  for (const [id, f] of Object.entries(OWN_CAR)) out[f.key] = id === 'ownBattInput' && !plugs ? null : ownCarValue(id);
+  return out;
+}
+function ownRoadLoad() {
+  const p = ownCarParams();
+  const abc = [p.road_load_a_lbf, p.road_load_b_lbf_per_mph, p.road_load_c_lbf_per_mph2];
+  const n = abc.filter(v => v !== null).length;
+  return { abc: n === 3 ? abc : null, incomplete: n > 0 && n < 3 };
+}
+function ownCarCliFlags() {
+  const p = ownCarParams(), rl = ownRoadLoad().abc;
+  const num = v => String(Number(v.toPrecision(6)));
+  return (p.test_weight_lbs !== null ? ` --test-weight-lbs ${num(p.test_weight_lbs)}` : '')
+    + (rl ? ` --road-load ${rl.map(num).join(',')}` : '')
+    + (p.battery_kwh !== null ? ` --battery-kwh ${num(p.battery_kwh)}` : '');
+}
+function syncOwnCarInputs() {
+  if (!$('ownCarBox')) return;
+  const p = ownCarParams(), used = Object.values(p).some(v => v !== null);
+  const seg = (appConfig && appConfig.vehicle_segments && appConfig.vehicle_segments[$('vehSegSel').value]) || {};
+  for (const [id, f] of Object.entries(OWN_CAR)) {
+    $(f.lbl).textContent = `${f.name} (${f.units[isImp() ? 0 : 1]})`;
+    // Three to a row leaves no room for the word
+    if (f.seg) $(id).placeholder = seg[f.seg] === undefined ? 'Auto' : (id === 'ownWeightInput' ? 'Auto ' : '') + ownCarShown(id, seg[f.seg]);
+  }
+  $('ownCarExtra').textContent = isImp() ? '300 lb' : '136 kg';
+  $('ownBattField').classList.toggle('hidden', !['bev', 'phev'].includes($('vehTypeSel').value));
+  $('ownCarWarn').classList.toggle('hidden', !ownRoadLoad().incomplete);
+  $('ownCarState').textContent = used ? 'In use' : 'Optional';
+  $('evRangeInput').placeholder = p.battery_kwh !== null ? 'From battery' : 'Auto (EPA)';
 }
 // ---------- The driver's own cruising and passing speeds ----------
 // The simulator takes both in mph over the posted limit. Blank leaves them to the driver style; in a fleet,
@@ -1782,10 +1885,11 @@ function keepSpeedSettingsAcross(change) {
   syncSpeedSettingInputs();
 }
 function setUnitSystem(sys) {
-  const evMi = evRangeMiFromUi(), stopKm = autoStopsKmFromUi();  // read in the units they were typed in
+  const evMi = evRangeMiFromUi(), stopKm = autoStopsKmFromUi(), ownCar = ownCarParams();  // read in the units they were typed in
   keepSpeedSettingsAcross(() => { unitSystem = sys; });
   setEvRangeUi(evMi);
   setAutoStopsUi(stopKm);
+  setOwnCarFrom(ownCar);
   syncDistanceInputUnits();
   refreshCliCommand();
   rerenderActiveForUnits();
@@ -1946,6 +2050,7 @@ function updateConfigSummaryCards() {
     const vt = $('vehTypeSel').value.toUpperCase();
     const towLbs = getTrailerWeightLbs();
     const parts = [seg, vt];
+    if (Object.values(ownCarParams()).some(v => v !== null)) parts.push('own figures');
     if (activeMode !== 'fleet' && towLbs > 0) {
       const tType = ($('trailerTypeSel') && $('trailerTypeSel').value) || 'auto';
       const tShort = tType === 'auto' ? 'tow' : ({ flatbed: 'flatbed', boat_utility: 'boat', enclosed_camper: 'camper', tall_rv: 'RV' }[tType] || 'tow');
@@ -3258,14 +3363,17 @@ function ensureProfileRangeFields(payload) {
 
 // Controls the Fleet tab shares with the route tabs. The fleet preset sets them, so their route values are
 // remembered on the way into Fleet and put back on the way out, where the route shown was made with them.
-const ROUTE_SHARED_CONTROL_IDS = ['vehSegSel', 'vehTypeSel', 'evRangeInput', 'dcPlugSel', 'condSel', 'weatherSel', 'cruiseOverInput', 'passBoostInput', 'disruptSel'];
+const ROUTE_SHARED_CONTROL_IDS = ['vehSegSel', 'vehTypeSel', 'evRangeInput', 'dcPlugSel', 'condSel', 'weatherSel', 'cruiseOverInput', 'passBoostInput', 'disruptSel', ...Object.keys(OWN_CAR)];
 let routeControlsSnapshot = null;
 
 function snapshotRouteControls() {
   routeControlsSnapshot = {};
-  // The EV range is kept in miles, the speed settings in mph: the Units setting may change before the snapshot is put back
+  // The EV range is kept in miles, the speed settings in mph, the own car's figures in pounds: the Units setting may
+  // change before the snapshot is put back
   for (const id of ROUTE_SHARED_CONTROL_IDS) {
-    if ($(id)) routeControlsSnapshot[id] = id === 'evRangeInput' ? evRangeMiFromUi() : (SPEED_SETTINGS[id] ? speedSettingMph(id) : $(id).value);
+    if (!$(id)) continue;
+    routeControlsSnapshot[id] = id === 'evRangeInput' ? evRangeMiFromUi()
+      : (SPEED_SETTINGS[id] ? speedSettingMph(id) : (OWN_CAR[id] ? ownCarValue(id) : $(id).value));
   }
 }
 
@@ -3273,7 +3381,10 @@ function restoreRouteControls() {
   if (!routeControlsSnapshot) return;
   for (const [id, value] of Object.entries(routeControlsSnapshot)) {
     if (!$(id)) continue;
-    if (id === 'evRangeInput') setEvRangeUi(value); else if (SPEED_SETTINGS[id]) setSpeedSettingUi(id, value); else $(id).value = value;
+    if (id === 'evRangeInput') setEvRangeUi(value);
+    else if (SPEED_SETTINGS[id]) setSpeedSettingUi(id, value);
+    else if (OWN_CAR[id]) setOwnCarUi(id, value);
+    else $(id).value = value;
   }
   routeControlsSnapshot = null;
   syncDefaultAuxSlidersForPowertrain(false);
@@ -3314,6 +3425,7 @@ function loadFleetPreset() {
   if (pa.vehicle_segment) $('vehSegSel').value = pa.vehicle_segment;
   if (pa.vehicle_type) $('vehTypeSel').value = pa.vehicle_type;
   setEvRangeUi(pa.ev_range_mi || null);
+  setOwnCarFrom(pa);
   $('dcPlugSel').value = pa.dc_plug || 'any';
   if (pa.condition) $('condSel').value = pa.condition;
   if (pa.weather) $('weatherSel').value = pa.weather;
@@ -3419,6 +3531,7 @@ function loadPreset(pid) {
   if (pa.vehicle_segment) $('vehSegSel').value = pa.vehicle_segment;
   if (pa.vehicle_type) $('vehTypeSel').value = pa.vehicle_type;
   setEvRangeUi(pa.ev_range_mi || null);
+  setOwnCarFrom(pa);
   $('dcPlugSel').value = pa.dc_plug || 'any';
   if (pa.plug_in_cadence) $('cadenceSel').value = pa.plug_in_cadence;
   syncDefaultAuxSlidersForPowertrain(true);
@@ -3459,6 +3572,8 @@ let auxColdCustom = false;
 let auxHotCustom = false;
 
 function getSelectedVehicleEtwLbs() {
+  const own = ownCarValue('ownWeightInput');
+  if (own !== null && own > 0) return own;
   const seg = ($('vehSegSel') && $('vehSegSel').value) || 'midsize_suv';
   const cfgSeg = appConfig && appConfig.vehicle_segments && appConfig.vehicle_segments[seg];
   return (cfgSeg && cfgSeg.etw_lbs) || SEGMENT_DEFAULT_ETW_LBS[seg] || 4750;
@@ -3493,10 +3608,10 @@ function clientTowingRoadLoadMult70(lbs, trailerType = 'auto') {
   if (lbs <= 0) return 1.0;
   const vSeg = ($('vehSegSel') && $('vehSegSel').value) || 'midsize_suv';
   const cfg = (appConfig && appConfig.vehicle_segments && appConfig.vehicle_segments[vSeg]) || { etw_lbs: 4750, a_lbf: 37.2, b_lbf_mph: 0.21, c_lbf_mph2: 0.0242 };
-  const baseA = cfg.a_lbf || 37.2, baseB = cfg.b_lbf_mph || 0.21, baseC = cfg.c_lbf_mph2 || 0.0242;
+  const [baseA, baseB, baseC] = ownRoadLoad().abc || [cfg.a_lbf || 37.2, cfg.b_lbf_mph || 0.21, cfg.c_lbf_mph2 || 0.0242];
   const baseF = Math.max(1, baseA + baseB * 70 + baseC * 4900);
   const aEff = baseA + 0.009 * lbs;
-  const bEff = baseB * (1 + 0.45 * (lbs / Math.max(2000, cfg.etw_lbs || 4750)));
+  const bEff = baseB * (1 + 0.45 * (lbs / Math.max(2000, getSelectedVehicleEtwLbs())));
   const area = saeJ2807FrontalAreaSqft(lbs);
   const cEff = baseC + 0.00085 * area * (TRAILER_AERO_MULT[trailerType] || 1.0);
   return (aEff + bEff * 70 + cEff * 4900) / baseF;
@@ -3569,6 +3684,7 @@ function buildCliCommand() {
   const evRng = evRngMi ? cliNum(evRngMi) : '';
   const cad = $('cadenceSel').value;
   const vehFlags = ` --segment ${vSeg} --vehicle-type ${vType}` + (evRng ? ` --ev-range-mi ${evRng}` : '')
+    + ownCarCliFlags()
     + ($('dcPlugSel').value !== 'any' ? ` --dc-plug ${$('dcPlugSel').value}` : '');
   const stopSpec = customStops.length
     ? ' --stops "' + customStops.map(s => `${ptSpecToken(s)}:${Math.round(s.dwell_min ?? 10)}m:${s.mode || 'auto'}`).join(';') + '"'
@@ -3625,6 +3741,7 @@ function updateVehicleSettingsReadouts() {
   if ($('vehSettingsSummary')) $('vehSettingsSummary').textContent = `${seg} · ${vt}`;
   if ($('dcPlugField')) $('dcPlugField').classList.toggle('hidden', vt !== 'BEV');
   syncEvRangeLimits();
+  syncOwnCarInputs();
   updateLoadLabel();
   const rlPct = Math.max(0, parseInt(($('coldRlRange') && $('coldRlRange').value) || '10', 10));
   if ($('coldRlVal')) {
@@ -3864,6 +3981,7 @@ async function runSimulation() {
         vehicle_segment: $('vehSegSel').value,
         vehicle_type: $('vehTypeSel').value,
         ev_range_mi: evRangeMiFromUi(),
+        ...ownCarParams(),
         dc_plug: $('dcPlugSel').value,
         plug_in_cadence: $('cadenceSel').value,
         ...therm,
@@ -3890,6 +4008,7 @@ async function runSimulation() {
         vehicle_segment: $('vehSegSel').value,
         vehicle_type: $('vehTypeSel').value,
         ev_range_mi: evRangeMiFromUi(),
+        ...ownCarParams(),
         dc_plug: $('dcPlugSel').value,
         plug_in_cadence: $('cadenceSel').value,
         ...therm,
@@ -3924,6 +4043,7 @@ async function runSimulation() {
         vehicle_segment: $('vehSegSel').value,
         vehicle_type: $('vehTypeSel').value,
         ev_range_mi: evRangeMiFromUi(),
+        ...ownCarParams(),
         dc_plug: $('dcPlugSel').value,
         plug_in_cadence: $('cadenceSel').value,
         ...therm,
@@ -6392,8 +6512,9 @@ if ($('auxHotRange')) $('auxHotRange').addEventListener('input', () => { auxHotC
 function vehicleTypeChanged() {
   const vt = $('vehTypeSel').value;
   // A range typed for one kind of car means something else for another: the 280 miles of an EV, left in
-  // the box, gave the plug-in hybrid chosen next a 96 kWh battery. Back to the car's own range.
+  // the box, gave the plug-in hybrid chosen next a 96 kWh battery. Back to the car's own range, and its own battery.
   setEvRangeUi(null);
+  setOwnCarUi('ownBattInput', null);
   if ($('stopModeSel')) {
     if (vt !== 'bev' && $('stopModeSel').value === 'charge') $('stopModeSel').value = 'refuel';
     else if (vt === 'bev' && $('stopModeSel').value === 'refuel') $('stopModeSel').value = 'charge';
@@ -6407,7 +6528,7 @@ if ($('vehTypeSel')) $('vehTypeSel').addEventListener('change', vehicleTypeChang
 document.querySelectorAll('.tab').forEach(btn => btn.addEventListener('click', () => switchMode(btn.dataset.mode)));
 $('regionSel').addEventListener('change', () => { setCliText(buildCliCommand()); noteInputChangedWhileRunning(); });
 $('loadRange').addEventListener('input', () => { updateLoadLabel(); updateConfigSummaryCards(); setCliText(buildCliCommand()); noteInputChangedWhileRunning(); });
-['dtInput', 'styleSel', 'cruiseOverInput', 'passBoostInput', 'trafficSel', 'condSel', 'weatherSel', 'disruptSel', 'stopModeSel', 'autoKmInput', 'dwellInput', 'maxDriveHrsInput', 'vehSegSel', 'vehTypeSel', 'trailerTypeSel', 'evRangeInput', 'dcPlugSel', 'cadenceSel', 'coldIdleCheck', 'coldIdleMaxInput', 'coldRlRange', 'auxColdRange', 'auxHotRange', 'fleetDrivers', 'fleetDays', 'fleetStartDate', 'seedInput', 'fleetSeedInput', 'snapCheck', 'highDetailOsmnx']
+['dtInput', 'styleSel', 'cruiseOverInput', 'passBoostInput', 'trafficSel', 'condSel', 'weatherSel', 'disruptSel', 'stopModeSel', 'autoKmInput', 'dwellInput', 'maxDriveHrsInput', 'vehSegSel', 'vehTypeSel', 'trailerTypeSel', 'evRangeInput', ...Object.keys(OWN_CAR), 'dcPlugSel', 'cadenceSel', 'coldIdleCheck', 'coldIdleMaxInput', 'coldRlRange', 'auxColdRange', 'auxHotRange', 'fleetDrivers', 'fleetDays', 'fleetStartDate', 'seedInput', 'fleetSeedInput', 'snapCheck', 'highDetailOsmnx']
   .forEach(id => {
     const el = $(id);
     if (!el) return;

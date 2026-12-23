@@ -29,7 +29,7 @@ function extract(name) {
 const NAMES = [
   'SEGMENT_DEFAULT_ETW_LBS', 'STATIC_RUN_HINT', 'KM_TO_MI', 'MI_TO_KM',
   'isImp', 'distInputGet', 'distInputSet', 'setEvRangeUi', 'setAutoStopsUi',
-  'SPEED_SETTINGS', 'speedDeltaShown', 'setSpeedSettingUi',
+  'SPEED_SETTINGS', 'speedDeltaShown', 'setSpeedSettingUi', 'OWN_CAR', 'ownCarShown', 'ownCarValue', 'setOwnCarUi', 'setOwnCarFrom',
   'getSelectedVehicleEtwLbs', 'ensureProfileRangeFields', 'setStatus', 'setCliText', 'refreshCliCommand',
   'applyViewerMode', 'loadPreset', 'runSimulation',
 ];

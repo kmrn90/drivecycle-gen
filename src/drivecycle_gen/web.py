@@ -69,7 +69,7 @@ from drivecycle_gen.scheduler import (
     generate_road_trip,
 )
 from drivecycle_gen.stations import CURATED_STATIONS, StationFinder
-from drivecycle_gen.vehicle import EPA_VEHICLE_SEGMENTS, build_vehicle_spec, trailer_lbs_to_load_factor
+from drivecycle_gen.vehicle import EPA_VEHICLE_SEGMENTS, PHEV_MAX_EV_RANGE_MI, build_vehicle_spec, trailer_lbs_to_load_factor
 from drivecycle_gen.weather import get_corridor_temperature_model, get_temperature_model
 from drivecycle_gen.weather import SEASON_PRESETS, WEATHER_CONDITIONS, get_temperature_model
 
@@ -142,9 +142,6 @@ def _num(
     return val
 
 
-PHEV_MAX_EV_RANGE_MI = 150.0
-
-
 SAME_PLACE_MESSAGE = (
     "The start and the destination are the same place, so there is nothing to drive. "
     "Choose a different destination, or add a stop on the way to make it a round trip."
@@ -204,6 +201,19 @@ def _thermal_kwargs(body: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _own_vehicle_figures(body: dict[str, Any], vehicle_type: str) -> dict[str, Any]:
+    """The weight, road load and battery of the user's own car, each None where the segment's average applies."""
+    a, b, c = (_num(body, key, None) for key in ("road_load_a_lbf", "road_load_b_lbf_per_mph", "road_load_c_lbf_per_mph2"))
+    given = [x is not None for x in (a, b, c)]
+    if any(given) and not all(given):
+        raise ValueError("Road load takes all three figures, A, B and C, or none of them.")
+    return {
+        "test_weight_lbs": _num(body, "test_weight_lbs", None),
+        "road_load_lbf": (a, b, c) if all(given) else None,
+        "battery_kwh": _num(body, "battery_kwh", None) if vehicle_type in ("bev", "phev") else None,
+    }
+
+
 def _dc_plug(body: dict[str, Any]) -> Any:
     """Which fast-charging plugs the car can use; anything unknown means its own plug and an adapter."""
     plug = str(body.get("dc_plug") or "any")
@@ -249,6 +259,13 @@ def _cli_tail(
         tail += f" --plug-in {cadence}"
     if _dc_plug(body) != "any":
         tail += f" --dc-plug {_dc_plug(body)}"
+    own = _own_vehicle_figures(body, str(body.get("vehicle_type", "bev")))
+    if own["test_weight_lbs"] is not None:
+        tail += f" --test-weight-lbs {own['test_weight_lbs']:.6g}"
+    if own["road_load_lbf"] is not None:
+        tail += " --road-load " + ",".join(f"{x:.6g}" for x in own["road_load_lbf"])
+    if own["battery_kwh"] is not None:
+        tail += f" --battery-kwh {own['battery_kwh']:.6g}"
     cruise_over, passing_boost = _speed_settings(body)
     if cruise_over is not None:
         tail += f" --cruise-over-mph {round(cruise_over, 2):g}"
@@ -1107,6 +1124,7 @@ class _StudioState:
             plug_in_cadence=cadence,  # type: ignore[arg-type]
             **_thermal_kwargs(body),
             dc_plug=_dc_plug(body),
+            **_own_vehicle_figures(body, v_type),
         )
         trailer_lbs = _num(body, "trailer_weight_lbs", None, lo=0.0, hi=12000.0)
         trailer_type = str(body.get("trailer_type") or "auto")
@@ -1366,6 +1384,7 @@ class _StudioState:
             plug_in_cadence=cadence,  # type: ignore[arg-type]
             **_thermal_kwargs(body),
             dc_plug=_dc_plug(body),
+            **_own_vehicle_figures(body, v_type),
         )
         trailer_lbs = _num(body, "trailer_weight_lbs", None, lo=0.0, hi=12000.0)
         trailer_type = str(body.get("trailer_type") or "auto")
@@ -1475,6 +1494,7 @@ class _StudioState:
             plug_in_cadence=cadence,  # type: ignore[arg-type]
             **_thermal_kwargs(body),
             dc_plug=_dc_plug(body),
+            **_own_vehicle_figures(body, v_type),
         )
 
         location_mode = str(body.get("location_mode", "region"))

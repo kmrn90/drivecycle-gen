@@ -5969,6 +5969,27 @@ def test_regression_low_severity_web_findings(tmp_path: Path) -> None:
     assert abs(units["typed"]["miles"] - 310.69) < 0.01 and units["typed"]["stop_km"] == 200
     assert units["again"] == {"shown": "311", "stop_shown": "124", "stop_km": 200}
     assert units["round_trip"] == {"shown": "280", "miles": 280}  # switching back and forth does not drift
+    # The figures of the user's own car: blank sends nothing and shows the segment's average
+    own = res["own_car"]
+    blank, given = own["own_blank"], own["own_set"]
+    assert set(blank["sent"].values()) == {None} and blank["cli"] == "" and blank["state"] == "Optional" and blank["weight_used"] == 4000
+    assert blank["hints"] == ["Auto 4000", None, "39.36", "0.2284", "0.01937"] and blank["range_hint"] == "Auto (EPA)"
+    assert given["sent"] == {
+        "test_weight_lbs": 4250, "battery_kwh": 75, "road_load_a_lbf": 27.02, "road_load_b_lbf_per_mph": 0.2873, "road_load_c_lbf_per_mph2": 0.0122
+    }
+    assert given["cli"] == " --test-weight-lbs 4250 --road-load 27.02,0.2873,0.0122 --battery-kwh 75"
+    assert given["state"] == "In use" and given["range_hint"] == "From battery" and given["weight_used"] == 4250 and not given["warn"]
+    # shown in kg and newtons, sent in pounds; switching back and forth changes nothing
+    metric = own["own_metric"]
+    assert metric["shown"][:3] == ["1928", "75", "120.19"] and metric["labels"][:3] == ["Test Weight (kg)", "Usable Battery (kWh)", "A (N)"]
+    assert metric["sent"] == given["sent"] == own["own_back"]["sent"] and own["own_back"]["shown"] == given["shown"]
+    assert abs(own["own_typed_kg"] - 4409.2) < 0.1
+    assert own["own_in_fleet"] == "" and own["own_after_fleet"] == given["cli"]  # kept across a visit to the Fleet tab
+    # two of the three road-load figures are of no use: the page says so and leaves them out of the command
+    assert own["own_two_of_three"]["warn"] and "--road-load" not in own["own_two_of_three"]["cli"]
+    # a gasoline car has no battery to set, and a battery typed for an electric car does not come back later
+    gas = own["own_gas"]
+    assert gas["battery_hidden"] and gas["shown"][1] == "" and gas["cli"] == " --test-weight-lbs 4250 --road-load 27.02,-0.2,0.0122"
     # The driver's own cruising and passing speeds: blank leaves them to the style and sends nothing
     spd = res["speed_settings"]
     assert spd["blank"]["cruise_mph"] is None and spd["blank"]["pass_mph"] is None and spd["blank"]["cli"] == ""
@@ -8635,3 +8656,89 @@ def test_a_night_beside_a_fast_charger_ends_at_85_percent_too(tmp_path: Path) ->
 
     assert 84.0 < night(250.0) <= 85.0
     assert night(11.0) > 99.0  # a slow charger may fill it by the morning
+
+
+def test_a_users_own_car_replaces_the_segment_average(tmp_path: Path, capsys) -> None:
+    """Weight, road load and battery of one particular car, from the simulator up to the app's command line."""
+    import shlex
+
+    import pytest
+
+    from drivecycle_gen import web as web_mod
+    from drivecycle_gen.cli import _build_parser, _vehicle_from_args, _warn_ignored_vehicle_flags
+    from drivecycle_gen.models import DriveCycle, VehicleSpec
+    from drivecycle_gen.vehicle import build_vehicle_spec, estimate_cycle_energy
+
+    slippery = (27.02, 0.2873, 0.0122)  # Tesla Model 3 Long Range RWD in EPA's 2026 list
+    average = build_vehicle_spec("midsize_car", "bev")
+    own = build_vehicle_spec("midsize_car", "bev", test_weight_lbs=4250.0, road_load_lbf=slippery, battery_kwh=75.0)
+    assert (own.etw_lbs, own.road_load_a_lbf, own.road_load_b_lbf_per_mph, own.road_load_c_lbf_per_mph2) == (4250.0, *slippery)
+    assert own.usable_ev_kwh == 75.0 and 300.0 < own.ev_range_mi < 380.0  # the range follows from the battery; EPA rates it 363
+    assert build_vehicle_spec("midsize_car", "bev", battery_kwh=75.0, ev_range_mi=363.0).ev_range_mi == 363.0
+    assert build_vehicle_spec("midsize_car", "bev", road_load_lbf=(29.592, 0.50534, 0.019847)).road_load_c_lbf_per_mph2 == 0.019847
+    # Nothing given, nothing changed; a gasoline car has no battery to set
+    assert build_vehicle_spec("midsize_car", "bev", test_weight_lbs=None, road_load_lbf=None, battery_kwh=None) == average
+    assert build_vehicle_spec("midsize_car", "ice", battery_kwh=75.0) == build_vehicle_spec("midsize_car", "ice")
+
+    # At a steady 70 mph the difference in consumption is the difference in drag
+    n = 1200
+    cruise = DriveCycle(
+        trip_id="c", time_s=np.arange(n, dtype=float), vel_mps=np.full(n, 70.0 * 0.44704), accel_mps2=np.zeros(n), grade_pct=np.zeros(n),
+        ambient_temp_c=np.full(n, 20.0), dt_s=1.0, elevation_m=np.zeros(n),
+    )
+    drag = lambda v: v.road_load_a_lbf + 70.0 * v.road_load_b_lbf_per_mph + 4900.0 * v.road_load_c_lbf_per_mph2  # noqa: E731
+    used = {}
+    for name, car in (("average", average), ("own", own)):
+        used[name] = estimate_cycle_energy(cruise, car)["trip_ev_kwh"]
+    assert used["own"] / used["average"] == pytest.approx(drag(own) / drag(average), abs=0.03) and drag(own) < 0.75 * drag(average)
+
+    # Figures no car has are refused, in words that show the slip
+    for bad, words in (
+        ({"test_weight_lbs": 1500.0}, "test weight must be between 2000 and 10000 lb .907.2 to 4536 kg."),
+        ({"road_load_lbf": (165.0, 0.58, 0.0415)}, "A must be between 10 and 120 lbf .44.48 to 533.8 N."),  # newtons
+        ({"road_load_lbf": (100.0, 1.4, 0.079)}, "drag of 368 lbf at 50 mph"),
+        ({"road_load_lbf": (60.0, -1.0, 0.005)}, "at 50 mph"),
+        ({"road_load_lbf": (30.0, float("nan"), 0.02)}, "B must be"),
+        ({"battery_kwh": 0.0}, "battery size must be"),
+        ({"battery_kwh": 75.0, "ev_range_mi": 40.0}, "do not fit together"),
+        ({"battery_kwh": 75.0, "vehicle_type": "phev"}, "at most 150 miles on the battery"),
+    ):
+        with pytest.raises(ValueError, match=words):
+            build_vehicle_spec(**bad)
+
+    # Every car of a fleet is a variation of the user's, not of the segment's average
+    fleet = generate_fleet(
+        METRO_DETROIT_NORTH, OSMnxRouteProvider(graph=_build_synthetic_detroit_graph()), n_drivers=8, days=1, vehicle=own,
+        weather="detroit_winter", weather_condition="dry", dt_s=1.0, seed=83, workers=1,
+    )
+    cars = [VehicleSpec(**s.manifest.ground_truth["vehicle"]) for s in fleet.schedules.values()]
+    assert len({c.etw_lbs for c in cars}) > 4 and np.mean([c.etw_lbs for c in cars]) == pytest.approx(4250.0, rel=0.05)
+    assert np.mean([drag(c) for c in cars]) == pytest.approx(drag(own), rel=0.15) and np.mean([c.usable_ev_kwh for c in cars]) == pytest.approx(75.0, rel=0.15)
+
+    # The command line
+    parser = _build_parser()
+    flags = ["--segment", "midsize_car", "--test-weight-lbs", "4250", "--road-load", "27.02,0.2873,0.0122", "--battery-kwh", "75"]
+    for cmd in (["trip", "--from", "a", "--to", "b"], ["road-trip", "--from", "a", "--to", "b"], ["fleet"], ["generate"]):
+        assert _vehicle_from_args(parser.parse_args([*cmd, "--vehicle-type", "bev", *flags])) == own
+    assert _vehicle_from_args(parser.parse_args(["fleet", "--test-weight-lbs", "4250"])).etw_lbs == 4250.0  # any one of them is enough
+    with pytest.raises(SystemExit):
+        parser.parse_args(["fleet", "--road-load", "27.02,0.2873"])
+    assert "expected three numbers A,B,C" in capsys.readouterr().err
+    _warn_ignored_vehicle_flags(parser.parse_args(["fleet", "--vehicle-type", "ice", "--battery-kwh", "75"]))
+    assert "--battery-kwh (no plug-in battery) is ignored" in capsys.readouterr().err
+
+    # The app: the same car, the trailer weighed against it, and a command that repeats the run
+    state = _ui_state_with_synthetic_roads(tmp_path)
+    body = {
+        "region": "metro_detroit_north", "origin": {"anchor_id": "royal_oak_home"}, "destination": {"anchor_id": "troy_office"},
+        "datetime": "2026-04-06T07:45", "seed": 5, "vehicle_segment": "midsize_car", "vehicle_type": "bev", "trailer_weight_lbs": 1700,
+        "test_weight_lbs": 4250, "battery_kwh": 75, "road_load_a_lbf": 27.02, "road_load_b_lbf_per_mph": 0.2873, "road_load_c_lbf_per_mph2": 0.0122,
+    }
+    command = state.run_trip(body)["cli_command"].partition("  # ")[0]
+    assert "--load-factor 1.4" in command
+    assert _vehicle_from_args(parser.parse_args(shlex.split(command)[1:])) == own
+    plain = state.run_trip({k: v for k, v in body.items() if not k.startswith(("test_", "road_", "battery"))})["cli_command"]
+    assert not any(flag in plain for flag in ("--test-weight", "--road-load", "--battery"))
+    assert web_mod._own_vehicle_figures({"battery_kwh": 75, "test_weight_lbs": ""}, "ice") == {"test_weight_lbs": None, "road_load_lbf": None, "battery_kwh": None}
+    with pytest.raises(ValueError, match="all three figures"):
+        web_mod._own_vehicle_figures({"road_load_a_lbf": 30, "road_load_c_lbf_per_mph2": 0.02}, "bev")

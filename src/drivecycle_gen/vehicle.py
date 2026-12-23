@@ -347,6 +347,50 @@ def _nominal_wh_per_mi(a_lbf: float, b_lbf_mph: float, c_lbf_mph2: float, eff: f
     return wheel_wh_per_mi / max(eff, 0.15)
 
 
+# A user may give the figures of one particular car instead of its segment's average. The limits lie a little beyond the
+# extremes of the 1,515 cars in EPA's 2026 list: 2,750-9,000 lb, A 16-92, B -0.71-1.05, C 0.010-0.058, and 64-235 lbf at 50 mph.
+TEST_WEIGHT_LBS_RANGE = (2000.0, 10000.0)
+ROAD_LOAD_RANGES = {  # lowest, highest, unit, and the same in newtons and km/h
+    "A": (10.0, 120.0, "lbf", 4.44822, "N"),
+    "B": (-1.0, 1.5, "lbf/mph", 2.76400, "N per km/h"),
+    "C": (0.005, 0.08, "lbf/mph^2", 1.71747, "N per (km/h)^2"),
+}
+ROAD_LOAD_AT_50_MPH_LBF_RANGE = (45.0, 300.0)
+BATTERY_KWH_RANGE = (1.0, 250.0)
+RATED_WH_PER_MI_RANGE = (120.0, 900.0)
+PHEV_MAX_EV_RANGE_MI = 150.0
+
+
+def _check_own_figures(
+    test_weight_lbs: float | None, road_load_lbf: tuple[float, float, float] | None, battery_kwh: float | None
+) -> None:
+    """Refuse figures no car has, in words that help to find the slip (most often a wrong unit)."""
+
+    def check(name: str, val: float, lo: float, hi: float, unit: str, si: float = 0.0, si_unit: str = "") -> None:
+        if not math.isfinite(val) or not lo <= val <= hi:
+            in_si, got_si = (f" ({lo * si:.4g} to {hi * si:.4g} {si_unit})", f" ({val * si:.4g} {si_unit})") if si else ("", "")
+            raise ValueError(f"The {name} must be between {lo:g} and {hi:g} {unit}{in_si}, got {val:g} {unit}{got_si}.")
+
+    if test_weight_lbs is not None:
+        check("test weight", float(test_weight_lbs), *TEST_WEIGHT_LBS_RANGE, "lb", LB_TO_KG, "kg")
+    if battery_kwh is not None:
+        check("battery size", float(battery_kwh), *BATTERY_KWH_RANGE, "kWh")
+    if road_load_lbf is None:
+        return
+    if len(road_load_lbf) != 3:
+        raise ValueError("Road load takes three figures: A, B and C.")
+    for (name, limits), val in zip(ROAD_LOAD_RANGES.items(), road_load_lbf):
+        check(f"road-load figure {name}", float(val), *limits)
+    a, b, c = (float(x) for x in road_load_lbf)
+    at_50 = a + b * 50.0 + c * 2500.0
+    lo, hi = ROAD_LOAD_AT_50_MPH_LBF_RANGE
+    if not lo <= at_50 <= hi or min(a + b * v + c * v * v for v in range(0, 101, 5)) <= 0.0:
+        raise ValueError(
+            f"The road-load figures {a:g}, {b:g} and {c:g} make a drag of {at_50:.0f} lbf at 50 mph; cars have {lo:g} to {hi:g}. "
+            "Check that all three belong to the same car and are in the right unit."
+        )
+
+
 def build_vehicle_spec(
     segment: VehicleSegment = "midsize_suv",
     vehicle_type: VehicleType = "bev",
@@ -363,8 +407,16 @@ def build_vehicle_spec(
     aux_cold_scale: float = 1.0,
     aux_hot_scale: float = 1.0,
     dc_plug: Literal["any", "ccs", "nacs"] = "any",
+    test_weight_lbs: float | None = None,
+    road_load_lbf: tuple[float, float, float] | None = None,
+    battery_kwh: float | None = None,
 ) -> VehicleSpec:
-    """Create a VehicleSpec backed by MY2026 EPA segment road-load & test-weight statistics."""
+    """Create a VehicleSpec backed by MY2026 EPA segment road-load & test-weight statistics.
+
+    `test_weight_lbs`, `road_load_lbf` (EPA's target coefficients A, B and C) and `battery_kwh` (usable) replace the
+    segment's average with the figures of one car. The segment still decides how efficient an engine is. A battery
+    without a range gives the range, and a range without a battery the battery.
+    """
     if segment not in EPA_VEHICLE_SEGMENTS:
         raise KeyError(f"Unknown vehicle segment {segment!r}. Available: {sorted(EPA_VEHICLE_SEGMENTS)}")
     st = EPA_VEHICLE_SEGMENTS[segment]
@@ -383,6 +435,28 @@ def build_vehicle_spec(
         a = st.a_lbf_median
         b = st.b_lbf_per_mph_median
         c = st.c_lbf_per_mph2_median
+
+    _check_own_figures(test_weight_lbs, road_load_lbf, battery_kwh)
+    if test_weight_lbs is not None:
+        etw = float(test_weight_lbs)
+    if road_load_lbf is not None:
+        a, b, c = (float(x) for x in road_load_lbf)
+    own_battery_kwh = float(battery_kwh) if battery_kwh is not None and vehicle_type in ("bev", "phev") else None
+    if own_battery_kwh is not None:
+        if ev_range_mi is None:
+            ev_range_mi = own_battery_kwh * 1000.0 / _nominal_wh_per_mi(a, b, c, eff=0.83)
+            if vehicle_type == "phev" and ev_range_mi > PHEV_MAX_EV_RANGE_MI:
+                raise ValueError(
+                    f"A battery of {own_battery_kwh:g} kWh would take this plug-in hybrid {ev_range_mi:.0f} miles; they go at most "
+                    f"{PHEV_MAX_EV_RANGE_MI:g} miles on the battery. Enter its own battery size, or choose Battery EV."
+                )
+        wh_per_mi = own_battery_kwh * 1000.0 / max(float(ev_range_mi), 1e-6)
+        lo, hi = RATED_WH_PER_MI_RANGE
+        if not lo <= wh_per_mi <= hi:
+            raise ValueError(
+                f"A battery of {own_battery_kwh:g} kWh and a range of {float(ev_range_mi):.0f} miles do not fit together: that is "
+                f"{wh_per_mi:.0f} Wh per mile, and electric cars use {lo:g} to {hi:g}. Leave one of the two empty."
+            )
 
     if vehicle_type == "bev":
         ev_rng = st.default_bev_range_mi if ev_range_mi is None else float(ev_range_mi)
@@ -419,6 +493,8 @@ def build_vehicle_spec(
         reg_soc_cut = 1.01
 
     usable_ev_kwh = round((ev_rng * _nominal_wh_per_mi(a, b, c, eff=0.83)) / 1000.0, 2) if ev_rng > 0.0 else 0.0
+    if own_battery_kwh is not None:
+        usable_ev_kwh = round(own_battery_kwh, 2)
     # The tank follows from the rated range, so it uses the same engine calibration as the fuel burn
     if vehicle_type in ("hybrid", "phev"):
         # In mixed city/highway driving about 47% of the fuel is burned at city speeds
@@ -436,9 +512,9 @@ def build_vehicle_spec(
         segment=segment,
         vehicle_type=vehicle_type,
         etw_lbs=round(etw, 1),
-        road_load_a_lbf=round(a, 2),
-        road_load_b_lbf_per_mph=round(b, 4),
-        road_load_c_lbf_per_mph2=round(c, 5),
+        road_load_a_lbf=round(a, 2 if road_load_lbf is None else 4),  # a user's own figures keep their decimals
+        road_load_b_lbf_per_mph=round(b, 4 if road_load_lbf is None else 6),
+        road_load_c_lbf_per_mph2=round(c, 5 if road_load_lbf is None else 7),
         ev_range_mi=round(ev_rng, 1),
         fuel_range_mi=round(fl_rng, 1),
         usable_ev_kwh=usable_ev_kwh,

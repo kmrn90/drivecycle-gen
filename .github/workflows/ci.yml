@@ -26,7 +26,8 @@ jobs:
 
   launchers:
     # Installs through each double-click launcher, opens a page's connection, closes it, and expects the app to
-    # stop: first with pip, then with uv
+    # stop: first with pip, then with uv. Not on a Mac: GitHub is often short of Mac machines, and waiting for one held
+    # up publishing the site. The Mac launcher only starts launch.sh, which is tested here on Linux.
     name: launcher (${{ matrix.os }})
     runs-on: ${{ matrix.os }}-latest
     timeout-minutes: 25
@@ -35,7 +36,6 @@ jobs:
       matrix:
         include:
           - { os: ubuntu, file: launch.sh }
-          - { os: macos, file: Launch DriveCycle Studio.command }
           - { os: windows, file: Launch DriveCycle Studio.bat }
     steps:
       - name: Checkout

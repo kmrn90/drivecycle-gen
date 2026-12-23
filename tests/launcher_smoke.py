@@ -2,7 +2,7 @@
 
     python tests/launcher_smoke.py "Launch DriveCycle Studio.command"
 
-Not a pytest test: the first start downloads the dependencies. CI runs it on Linux, macOS and Windows.
+Not a pytest test: the first start downloads the dependencies. CI runs it on Linux and Windows; on a Mac, run it by hand after a change to a launcher.
 """
 
 from __future__ import annotations
