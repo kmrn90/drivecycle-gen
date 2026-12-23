@@ -29,13 +29,14 @@ classifiers = [
     "Programming Language :: Python :: 3.12",
     "Topic :: Scientific/Engineering",
 ]
+# Each stays below its next major version, which may change what this package relies on. Raise a limit after the tests pass with it.
 dependencies = [
-    "networkx>=3.2",
-    "numpy>=1.26",
-    "osmnx>=2.0",
-    "pydantic>=2.7",
-    "requests>=2.31",
-    "scipy>=1.11",
+    "networkx>=3.2,<4",
+    "numpy>=1.26,<3",
+    "osmnx>=2.0,<3",
+    "pydantic>=2.7,<3",
+    "requests>=2.31,<3",
+    "scipy>=1.11,<2",
 ]
 
 [project.urls]
