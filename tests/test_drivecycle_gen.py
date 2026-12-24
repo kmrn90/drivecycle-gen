@@ -4039,6 +4039,8 @@ def test_demo_data_was_built_from_the_current_simulator(tmp_path: Path) -> None:
     (root / "docs" / "demo_data.json").write_text(json.dumps({"backend_fingerprint": built_from}))
     assert fp.check_demo_data(root) == (True, f"demo_data.json matches the simulator source ({built_from[:12]}).")
     (root / "README.md").write_text("docs do not affect results\n")
+    (root / "src" / "drivecycle_gen" / "data").mkdir(parents=True)
+    (root / "src" / "drivecycle_gen" / "data" / "README.md").write_text("docs do not affect results\n")
     (root / "src" / "drivecycle_gen" / "._kinematics.py").write_bytes(b"\x00macOS metadata")
     assert fp.check_demo_data(root)[0] is True
     (root / "src" / "drivecycle_gen" / "kinematics.py").write_text("SPEED = 2\n")
@@ -6982,7 +6984,7 @@ def test_bundled_station_lists_are_complete_small_and_searchable() -> None:
 
     fuel, fast = station_list("fuel"), station_list("ev_dc_fast")
     assert len(fuel) > 120_000 and len(fast) > 12_000
-    assert sum((DATA_DIR / f).stat().st_size for files in LIST_FILES.values() for f in files.values()) < 8_000_000
+    assert sum((DATA_DIR / f).stat().st_size for files in LIST_FILES.values() for f in files.values() if (DATA_DIR / f).exists()) < 8_000_000
     slow = station_list("ev_l2")
     assert len(slow) > 50_000 and sum(s.lodging for s in slow.near(39.74, -104.99, 40.0)) >= 5
     assert all(3.0 <= s.power_kw <= 19.5 and s.station_type == "ev_l2" for s in slow.near(39.74, -104.99, 40.0))
@@ -7005,7 +7007,7 @@ def test_bundled_station_lists_are_complete_small_and_searchable() -> None:
               "Mexicali": (32.62, -115.45), "Matamoros": (25.85, -97.5), "Nassau": (25.05, -77.35), "Bermuda": (32.3, -64.78), "Havana": (23.11, -82.37)}
     assert all(covers("ev_dc_fast", *at) and covers("ev_l2", *at) for at in ours.values())
     assert not any(covers("ev_dc_fast", *at) for at in theirs.values())
-    assert "OpenStreetMap contributors" in (DATA_DIR / "README.md").read_text()
+    assert "OpenStreetMap contributors" in (Path(__file__).resolve().parents[1] / "THIRD_PARTY_NOTICES.md").read_text()
 
 
 def test_station_list_files_keep_what_the_sources_say(tmp_path: Path) -> None:
@@ -7152,15 +7154,15 @@ def test_european_trips_use_the_bundled_lists_without_any_request(tmp_path: Path
 def test_charger_registers_add_to_openstreetmap_without_listing_a_site_twice(tmp_path: Path, monkeypatch) -> None:
     import drivecycle_gen.station_lists as sl
 
-    # The bundled lists: much more than OpenStreetMap alone, in each of the three countries
-    for area, spot, least in (("germany", (50.11, 8.68), 100), ("france", (45.76, 4.84), 60), ("switzerland", (47.38, 8.54), 40)):
+    # The bundled lists: much more than OpenStreetMap alone, in Germany and France (Swiss register files are not bundled)
+    for area, spot, least in (("germany", (50.11, 8.68), 100), ("france", (45.76, 4.84), 60)):
         found = sl.stations_near("ev_dc_fast", *spot, 15.0)
         register = [c for c in found if c.source == sl.REGISTERS[area]]
         assert len(register) >= least and all(20.0 <= c.power_kw <= 400.0 and "CCS2" in c.plugs and c.name for c in register)
         alone = sl.station_list("ev_dc_fast", "europe").near(*spot, 15.0)
         assert len(found) > 1.3 * len(alone) and len({c.id for c in found}) == len(found)
         assert all(2.0 <= c.power_kw <= 22.0 and "Type 2" in c.plugs for c in sl.stations_near("ev_l2", *spot, 3.0) if c.source == sl.REGISTERS[area])
-    assert set(sl.REGISTERS.values()) < set(sl.list_dates())
+    assert {"bnetza", "irve"} < set(sl.list_dates())
 
     # Where the lists still have gaps: not in Germany and France, even right at the border
     towns = {"Kehl": (48.57, 7.81), "Strasbourg": (48.58, 7.75), "Ajaccio": (41.93, 8.74), "Basel": (47.55, 7.59), "Salzburg": (47.80, 13.04), "Turin": (45.07, 7.69), "Denver": (39.74, -104.99)}
@@ -7174,7 +7176,9 @@ def test_charger_registers_add_to_openstreetmap_without_listing_a_site_twice(tmp
         return {"lat": lat, "lon": 9.0, "name": name, "brand": name, "power_kw": power, "ports": 2, "plugs": list(plugs), **more}
 
     for name in {f for files in sl.LIST_FILES.values() for f in files.values()} | {sl.REGISTER_AREA_FILE}:
-        (tmp_path / name).write_bytes((sl.DATA_DIR / name).read_bytes())
+        src = sl.DATA_DIR / name
+        if src.exists():
+            (tmp_path / name).write_bytes(src.read_bytes())
     sl.write_list(tmp_path / "fast_chargers_eu.npz", [
         site(53.0, "Same"), site(53.1, "Only here"), site(53.2, "Supercharger", ("CCS2", "Tesla")), site(53.3, "Tesla twice", ("Tesla",))], "2026-12-20")
     sl.write_list(tmp_path / "fast_chargers_de.npz", [
@@ -7196,8 +7200,8 @@ def test_charger_registers_add_to_openstreetmap_without_listing_a_site_twice(tmp
         (inn,) = sl.stations_near("ev_l2", 53.0, 9.0, 5.0)
         assert (inn.name, inn.source, inn.lodging, inn.power_kw) == ("Town works", "bnetza", True, 22.0)
 
-        # The register files may be deleted (the Swiss ones have to be for commercial use): OpenStreetMap is left
-        for name in ("fast_chargers_de.npz", "level2_chargers_de.npz", "fast_chargers_ch.npz"):
+        # The register files may be deleted: OpenStreetMap is left
+        for name in ("fast_chargers_de.npz", "level2_chargers_de.npz"):
             (tmp_path / name).unlink()
         forget()
         assert {c.name for c in sl.stations_near("ev_dc_fast", 53.15, 9.0, 40.0)} == {"Same", "Only here", "Supercharger", "Tesla twice"}
@@ -7397,7 +7401,7 @@ def test_driver_looks_ahead_and_picks_among_the_chargers_in_reach(tmp_path: Path
     gt, names, *_ = drive([_charger("Too far", 480.0)])
     search = gt["station_search"]
     assert gt["completed"] is False and names == []
-    assert (search["live"], search["complete"], search["no_charger_in_reach"], set(search["list_dates"])) == (True, True, True, {"afdc", "osm_list", "osm_eu", "bnetza", "irve", "bfe"})
+    assert (search["live"], search["complete"], search["no_charger_in_reach"], set(search["list_dates"])) == (True, True, True, {"afdc", "osm_list", "osm_eu", "bnetza", "irve"})
     assert search["partial_list"] is False
     # A gap too long for the car: it gets as far as it can, without charging again and again before the gap
     gt, names, *_ = drive([_charger("Before gap", 170.0), _charger("Too far", 700.0)], edges=13)

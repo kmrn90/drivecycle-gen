@@ -24,7 +24,7 @@ DEMO_DATA = REPO_ROOT / "docs" / "demo_data.json"
 def fingerprint_files(repo_root: Path = REPO_ROOT) -> list[Path]:
     """Every file that decides what the demo data contains: the package source and the build script."""
     pkg = repo_root / "src" / "drivecycle_gen"
-    files = [p for p in pkg.rglob("*") if p.is_file() and "__pycache__" not in p.parts and p.suffix != ".pyc"]
+    files = [p for p in pkg.rglob("*") if p.is_file() and "__pycache__" not in p.parts and p.suffix not in (".pyc", ".md")]
     # macOS writes "._name" companion files on some external drives; they are not source.
     files = [p for p in files if not p.name.startswith("._") and p.name != ".DS_Store"]
     files.append(repo_root / "scripts" / "build_demo_data.py")
